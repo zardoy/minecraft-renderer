@@ -92,6 +92,14 @@ export type GlobalBufferStats = {
   legacyBlend: GlobalBufferSlotStats | null
 }
 
+/** How a sign, head or banner object can be reused by a re-mesh of its section (see ChunkMeshManager.reusableBlockEntities). */
+interface BlockEntityReuse {
+  kind: 'sign' | 'head' | 'banner'
+  posKey: string
+  signature: string
+  entity: unknown
+}
+
 export class ChunkMeshManager {
   private static readonly REBASE_THRESHOLD = 65536
 
@@ -900,6 +908,46 @@ export class ChunkMeshManager {
    */
   private deferredTextureReleases: Array<[(texture: THREE.Texture) => void, THREE.Texture]> | undefined
 
+  /**
+   * Signs, heads and banners of the section being re-meshed, by `${kind}|${posKey}`. A re-mesh (light update, neighbour chunk) rebuilt
+   * all of them: new meshes and new materials, whose program parameters three.js computes again on the first draw. With 100 banners
+   * around a spawn that was ~20 new materials per second and most of the remaining program lookups on a Mali-G57 phone. One with the
+   * same block entity object (bot.world keeps it until the server changes it), position, rotation and light is moved to the new section.
+   */
+  private reusableBlockEntities: Map<string, THREE.Object3D> | undefined
+
+  private stashReusableBlockEntities(container: THREE.Object3D | undefined) {
+    if (!container || !this.reusableBlockEntities) return
+    for (const child of [...container.children]) {
+      const reuse = child.userData.blockEntityReuse as BlockEntityReuse | undefined
+      if (!reuse) continue
+      container.remove(child)
+      this.reusableBlockEntities.set(`${reuse.kind}|${reuse.posKey}`, child)
+    }
+  }
+
+  private takeReusableBlockEntity(kind: BlockEntityReuse['kind'], posKey: string, signature: string, entity: unknown): THREE.Object3D | undefined {
+    const key = `${kind}|${posKey}`
+    const object = this.reusableBlockEntities?.get(key)
+    if (!object) return undefined
+    const reuse = object.userData.blockEntityReuse as BlockEntityReuse
+    if (reuse.signature !== signature || reuse.entity !== entity) return undefined
+    this.reusableBlockEntities!.delete(key)
+    return object
+  }
+
+  private disposeBlockEntityObject(object: THREE.Object3D) {
+    const reuse = object.userData.blockEntityReuse as BlockEntityReuse | undefined
+    const withTextures = object as THREE.Object3D & { bannerMaterial?: THREE.MeshBasicMaterial; bannerTexture?: THREE.Texture; signTexture?: THREE.Texture }
+    if (withTextures.bannerMaterial) this.blockEntityLightRegistry.unregister(withTextures.bannerMaterial)
+    if (withTextures.bannerTexture) this.releaseBlockEntityTexture(releaseBannerTexture, withTextures.bannerTexture)
+    if (withTextures.signTexture) this.releaseBlockEntityTexture(releaseSignTexture, withTextures.signTexture)
+    this.worldRenderer.sceneOrigin.removeAndUntrackAll(object)
+    object.removeFromParent()
+    // sign and banner textures are shared (released above), head skins belong to the head
+    disposeObject(object, reuse?.kind === 'head')
+  }
+
   private releaseBlockEntityTexture(release: (texture: THREE.Texture) => void, texture: THREE.Texture) {
     if (this.deferredTextureReleases) this.deferredTextureReleases.push([release, texture])
     else release(texture)
@@ -907,11 +955,17 @@ export class ChunkMeshManager {
 
   updateSection(sectionKey: string, geometryData: MesherGeometryOutput): SectionObject | null {
     const outer = this.deferredTextureReleases === undefined
-    if (outer) this.deferredTextureReleases = []
+    if (outer) {
+      this.deferredTextureReleases = []
+      this.reusableBlockEntities = new Map()
+    }
     try {
       return this.updateSectionInner(sectionKey, geometryData)
     } finally {
       if (outer) {
+        const leftovers = this.reusableBlockEntities!
+        this.reusableBlockEntities = undefined
+        for (const object of leftovers.values()) this.disposeBlockEntityObject(object)
         const releases = this.deferredTextureReleases!
         this.deferredTextureReleases = undefined
         for (const [release, texture] of releases) release(texture)
@@ -1043,9 +1097,16 @@ export class ChunkMeshManager {
         for (const [posKey, { isWall, isHanging, rotation }] of Object.entries(geometryData.signs)) {
           const signBlockEntity = this.worldRenderer.blockEntities[posKey]
           if (!signBlockEntity) continue
+          const signature = `${isWall}|${isHanging}|${rotation}`
+          const reused = this.takeReusableBlockEntity('sign', posKey, signature, signBlockEntity)
+          if (reused) {
+            signsContainer.add(reused)
+            continue
+          }
           const [x, y, z] = posKey.split(',')
           const sign = this.signHeadsRenderer.renderSign(new Vec3(+x, +y, +z), rotation, isWall, isHanging, nbt.simplify(signBlockEntity))
           if (!sign) continue
+          sign.userData.blockEntityReuse = { kind: 'sign', posKey, signature, entity: signBlockEntity } satisfies BlockEntityReuse
           signsContainer.add(sign)
         }
         sectionObject.add(signsContainer)
@@ -1059,9 +1120,16 @@ export class ChunkMeshManager {
         for (const [posKey, { isWall, rotation }] of Object.entries(geometryData.heads)) {
           const headBlockEntity = this.worldRenderer.blockEntities[posKey]
           if (!headBlockEntity) continue
+          const signature = `${isWall}|${rotation}`
+          const reused = this.takeReusableBlockEntity('head', posKey, signature, headBlockEntity)
+          if (reused) {
+            headsContainer.add(reused)
+            continue
+          }
           const [x, y, z] = posKey.split(',')
           const head = this.signHeadsRenderer.renderHead(new Vec3(+x, +y, +z), rotation, isWall, nbt.simplify(headBlockEntity))
           if (!head) continue
+          head.userData.blockEntityReuse = { kind: 'head', posKey, signature, entity: headBlockEntity } satisfies BlockEntityReuse
           headsContainer.add(head)
         }
         sectionObject.add(headsContainer)
@@ -1078,6 +1146,12 @@ export class ChunkMeshManager {
           const { isWall, rotation, blockName, blockLightNorm = 0, skyLightNorm = 1 } = bannerMeta
           const bannerBlockEntity = this.worldRenderer.blockEntities[posKey]
           if (!bannerBlockEntity) continue
+          const signature = `${isWall}|${rotation}|${blockName}|${blockLightNorm}|${skyLightNorm}`
+          const reused = this.takeReusableBlockEntity('banner', posKey, signature, bannerBlockEntity)
+          if (reused) {
+            bannersContainer.add(reused)
+            continue
+          }
           const [x, y, z] = posKey.split(',')
           const bannerTexture = getBannerTexture(this.worldRenderer, blockName, nbt.simplify(bannerBlockEntity))
           if (!bannerTexture) continue
@@ -1090,6 +1164,7 @@ export class ChunkMeshManager {
               skyLightNorm
             })
           }
+          banner.userData.blockEntityReuse = { kind: 'banner', posKey, signature, entity: bannerBlockEntity } satisfies BlockEntityReuse
           const { x: bwx, y: bwy, z: bwz } = banner.position
           this.worldRenderer.sceneOrigin.track(banner)
           banner.position.set(bwx, bwy, bwz)
@@ -1238,6 +1313,11 @@ export class ChunkMeshManager {
           if (idx !== -1) list.splice(idx, 1)
           if (list.length === 0) delete this.waitingChunksToDisplay[chunkKey]
         }
+      }
+      if (opts?.forRemesh) {
+        this.stashReusableBlockEntities(sectionObject.signsContainer)
+        this.stashReusableBlockEntities(sectionObject.headsContainer)
+        this.stashReusableBlockEntities(sectionObject.bannersContainer)
       }
       // Cleanup banner textures before disposing
       if (sectionObject.bannersContainer) {
