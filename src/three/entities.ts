@@ -46,6 +46,7 @@ import {
   isRideableMinecartEntityName
 } from './entity/interpolationPolicy'
 import { getMesh } from './entity/EntityMesh'
+import { createFixedNameTagMaterial, createNameTagSpriteMaterial } from './entity/entityMaterials'
 import {
   HORSE_HEAD_ANIMATION_USER_DATA_KEY,
   HORSE_HEAD_RIG_USER_DATA_KEY,
@@ -281,13 +282,12 @@ const addNametag = (entity, options: { fontFamily: string }, mesh, version: stri
   let nameTag: THREE.Object3D
   if (entity.nameTagFixed) {
     const geometry = new THREE.PlaneGeometry()
-    const material = new THREE.MeshBasicMaterial({ map: tex })
-    material.transparent = true
+    const material = createFixedNameTagMaterial(tex)
     nameTag = new THREE.Mesh(geometry, material)
     nameTag.rotation.set(entity.pitch, THREE.MathUtils.degToRad(entity.yaw + 180), 0)
     nameTag.position.y += entity.height + 0.3
   } else {
-    const spriteMat = new THREE.SpriteMaterial({ map: tex })
+    const spriteMat = createNameTagSpriteMaterial(tex)
     nameTag = new THREE.Sprite(spriteMat)
     nameTag.position.y += entity.height + 0.6
   }
@@ -1804,19 +1804,30 @@ export class Entities {
     const bedrockParentName = `bone_${hand}item`
     const itemName = `custom_item_${hand}`
 
+    // Every metadata update of the entity comes here with the same equipment: keep the item mesh while the item and the
+    // loaded textures are the same.
+    const itemKey = item ? equipmentItemKey(item, this.worldRenderer.resourcesManager.currentResources) : undefined
+    const keyStore = entityMesh.userData as Record<string, unknown>
+    const keyName = `${itemName}_key`
+    if (keyStore[keyName] === itemKey) return
+    keyStore[keyName] = itemKey
+
     // remove existing item
+    const existing: THREE.Object3D[] = []
     entityMesh.traverse(c => {
-      if (c.name === itemName) {
-        c.removeFromParent()
-        if (c['additionalCleanup']) c['additionalCleanup']()
-      }
+      if (c.name === itemName) existing.push(c)
     })
+    for (const c of existing) {
+      c.removeFromParent()
+      if (c['additionalCleanup']) c['additionalCleanup']()
+    }
     if (!item) return
 
     const itemObject = this.getItemMesh(item, {
       'minecraft:display_context': 'thirdperson'
     })
     if (itemObject?.mesh) {
+      let added = false
       entityMesh.traverse(c => {
         if (c.name.toLowerCase() === bedrockParentName || c.name === `${hand}Arm`) {
           const group = new THREE.Object3D()
@@ -1848,8 +1859,14 @@ export class Entities {
 
           group.name = itemName
           c.add(group)
+          added = true
         }
       })
+      if (!added) {
+        // no hand bone yet (model still loading): free the mesh and try again on the next update
+        itemObject.cleanup?.()
+        keyStore[keyName] = undefined
+      }
     }
   }
 
@@ -1992,6 +2009,30 @@ export class Entities {
       }
     }
   }
+}
+
+const resourceIds = new WeakMap<object, number>()
+let nextResourceId = 1
+/** What decides the look of a held item: the item itself (with its components / NBT) and the loaded resources. */
+function equipmentItemKey(item: NonNullable<EquipmentItem>, resources: object | undefined): string {
+  let resourceId = 0
+  if (resources) {
+    resourceId = resourceIds.get(resources) ?? 0
+    if (!resourceId) {
+      resourceId = nextResourceId++
+      resourceIds.set(resources, resourceId)
+    }
+  }
+  const anyItem = item as { name?: string; type?: number; itemId?: number; metadata?: number; nbt?: unknown; components?: unknown }
+  let extra = ''
+  if (anyItem.nbt || anyItem.components) {
+    try {
+      extra = JSON.stringify([anyItem.nbt ?? null, anyItem.components ?? null])
+    } catch {
+      extra = String(Math.random())
+    }
+  }
+  return `${resourceId}|${anyItem.name}|${anyItem.type ?? anyItem.itemId}|${anyItem.metadata ?? ''}|${extra}`
 }
 
 function getGeneralEntitiesMetadata(

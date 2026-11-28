@@ -893,7 +893,33 @@ export class ChunkMeshManager {
     return poolEntry
   }
 
+  /**
+   * Sign and banner textures released by a re-mesh. The re-mesh cleans the old section first and builds the new one after it: releasing
+   * right away dropped the shared textures to zero users, so the new section drew the sign text (640x280 canvas) or banner again and
+   * uploaded it, for every re-mesh of a section with signs or banners (light updates, neighbouring chunks arriving).
+   */
+  private deferredTextureReleases: Array<[(texture: THREE.Texture) => void, THREE.Texture]> | undefined
+
+  private releaseBlockEntityTexture(release: (texture: THREE.Texture) => void, texture: THREE.Texture) {
+    if (this.deferredTextureReleases) this.deferredTextureReleases.push([release, texture])
+    else release(texture)
+  }
+
   updateSection(sectionKey: string, geometryData: MesherGeometryOutput): SectionObject | null {
+    const outer = this.deferredTextureReleases === undefined
+    if (outer) this.deferredTextureReleases = []
+    try {
+      return this.updateSectionInner(sectionKey, geometryData)
+    } finally {
+      if (outer) {
+        const releases = this.deferredTextureReleases!
+        this.deferredTextureReleases = undefined
+        for (const [release, texture] of releases) release(texture)
+      }
+    }
+  }
+
+  private updateSectionInner(sectionKey: string, geometryData: MesherGeometryOutput): SectionObject | null {
     const hasOpaque = geometryData.positions.length > 0
     const hasBlend = (geometryData.blend?.positions.length ?? 0) > 0
     const hasLegacy = hasOpaque || hasBlend
@@ -1221,10 +1247,11 @@ export class ChunkMeshManager {
             this.blockEntityLightRegistry.unregister(banner.bannerMaterial)
           }
           if (banner.bannerTexture) {
-            releaseBannerTexture(banner.bannerTexture)
+            this.releaseBlockEntityTexture(releaseBannerTexture, banner.bannerTexture)
           }
         }
-        this.disposeContainer(sectionObject.bannersContainer)
+        // the banner textures are shared (released above), only the meshes go
+        this.disposeContainer(sectionObject.bannersContainer, false)
       }
       if (!opts?.forRemesh) {
         this.globalBlockBuffer?.removeSection(sectionKey)
@@ -1238,7 +1265,7 @@ export class ChunkMeshManager {
       if (sectionObject.signsContainer) {
         for (const child of sectionObject.signsContainer.children) {
           const sign = child as THREE.Group & { signTexture?: THREE.Texture }
-          if (sign.signTexture) releaseSignTexture(sign.signTexture)
+          if (sign.signTexture) this.releaseBlockEntityTexture(releaseSignTexture, sign.signTexture)
         }
         this.disposeContainer(sectionObject.signsContainer, false)
       }

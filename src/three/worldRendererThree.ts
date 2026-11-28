@@ -1,3 +1,4 @@
+import { clearUnusedItemGeometries } from './itemMesh'
 import * as THREE from 'three'
 import { Vec3 } from 'vec3'
 import nbt from 'prismarine-nbt'
@@ -768,6 +769,8 @@ export class WorldRendererThree extends WorldRendererCommon {
     if (oldItemsTexture) {
       oldItemsTexture.dispose()
     }
+    // cached 3D item meshes cut from the old atlases
+    clearUnusedItemGeometries()
 
     await super.updateAssetsData()
     this.onAllTexturesLoaded()
@@ -1512,7 +1515,7 @@ export class WorldRendererThree extends WorldRendererCommon {
     this.blockEffects.setBlockEmission(needsBlockEmission(postEffects))
     this.blockEffects.setColorGrading(this.worldRendererConfig.colorGrading)
     this.syncSectionFade(start)
-    this.shaderWarmup.update(this.renderer, this.scene, cam)
+    this.shaderWarmup.update(this.renderer, this.scene, cam, this.material)
     if (this.postProcessing.begin(this.renderer, postEffects)) {
       this.renderer.render(this.scene, cam)
       this.postProcessing.afterWorld(this.renderer, this.updatePostFrameInfo(cam))

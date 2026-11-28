@@ -27,6 +27,7 @@ export class RainModule implements RendererModuleController {
   private readonly tempQuaternion = new THREE.Quaternion()
   private readonly tempScale = new THREE.Vector3()
   private readonly configUnsubs: Array<() => void> = []
+  private readonly frameHeightmaps = new Map<number, Int16Array | undefined>()
 
   constructor(private readonly worldRenderer: WorldRendererThree) {
     this.configUnsubs.push(
@@ -68,7 +69,10 @@ export class RainModule implements RendererModuleController {
 
     const { dummy, tempPosition: position, tempQuaternion: quaternion, tempScale: scale } = this
 
-    // Cache chunk key lookup to avoid redundant Map.get and string allocation
+    // Heightmap per chunk, looked up once per frame: neighbouring particles are rarely in the same chunk, and building the string key
+    // for each one was the third biggest allocation of the main thread while it rained (Mali-G57 phone)
+    const frameHeightmaps = this.frameHeightmaps
+    frameHeightmaps.clear()
     let prevChunkX = NaN
     let prevChunkZ = NaN
     let cachedHeightmap: Int16Array | undefined
@@ -92,7 +96,13 @@ export class RainModule implements RendererModuleController {
       const chunkX = Math.floor(worldX / 16)
       const chunkZ = Math.floor(worldZ / 16)
       if (chunkX !== prevChunkX || chunkZ !== prevChunkZ) {
-        cachedHeightmap = heightmaps[`${chunkX},${chunkZ}`]
+        // chunk coordinates stay far below 2^21 in both directions, so the pair fits a double exactly
+        const numericKey = chunkX * 4_194_304 + chunkZ
+        cachedHeightmap = frameHeightmaps.get(numericKey)
+        if (cachedHeightmap === undefined && !frameHeightmaps.has(numericKey)) {
+          cachedHeightmap = heightmaps[`${chunkX},${chunkZ}`]
+          frameHeightmaps.set(numericKey, cachedHeightmap)
+        }
         prevChunkX = chunkX
         prevChunkZ = chunkZ
       }
