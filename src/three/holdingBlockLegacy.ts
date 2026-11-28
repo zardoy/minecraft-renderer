@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { HandScene } from './handScene'
 import * as tweenJs from '@tweenjs/tween.js'
 import { WorldBlockProvider } from 'mc-assets/dist/worldBlockProvider'
 import { BlockModel } from 'mc-assets'
@@ -50,6 +51,7 @@ export default class HoldingBlockLegacy implements IHoldingBlock {
       }
     | undefined = undefined
   cameraGroup = new THREE.Mesh()
+  private readonly handScene = new HandScene()
   objectOuterGroup = new THREE.Group() // 3
   objectInnerGroup = new THREE.Group() // 4
   holdingBlockInnerGroup = new THREE.Group() // 5
@@ -174,17 +176,14 @@ export default class HoldingBlockLegacy implements IHoldingBlock {
 
     this.blockSwapAnimation?.switcher.update()
 
-    const scene = new THREE.Scene()
-    scene.add(this.cameraGroup)
+    const scene = this.handScene.prepare(this.cameraGroup, ambientLight, directionalLight)
     // if (this.camera.aspect !== originalCamera.aspect) {
     //   this.camera.aspect = originalCamera.aspect
     //   this.camera.updateProjectionMatrix()
     // }
     this.updateCameraGroup()
-    scene.add(ambientLight.clone())
-    scene.add(directionalLight.clone())
 
-    const viewerSize = renderer.getSize(new THREE.Vector2())
+    const viewerSize = this.handScene.getViewerSize(renderer)
     const minSize = Math.min(viewerSize.width, viewerSize.height)
     const x = viewerSize.width - minSize
 
@@ -498,6 +497,7 @@ export default class HoldingBlockLegacy implements IHoldingBlock {
     this.swingAnimator = undefined
     this.blockSwapAnimation?.switcher.forceFinish()
     this.blockSwapAnimation = undefined
+    this.handScene.dispose()
     disposeObject(this.cameraGroup, true)
     disposeObject(this.objectOuterGroup, true)
     disposeObject(this.objectInnerGroup, true)

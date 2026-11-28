@@ -22,10 +22,7 @@ export class RainModule implements RendererModuleController {
   private material?: THREE.MeshBasicMaterial
   private particles: RainParticleData[] = []
   private enabled = false
-  private readonly dummy = new THREE.Matrix4()
   private readonly tempPosition = new THREE.Vector3()
-  private readonly tempQuaternion = new THREE.Quaternion()
-  private readonly tempScale = new THREE.Vector3()
   private readonly configUnsubs: Array<() => void> = []
   private readonly frameHeightmaps = new Map<number, Int16Array | undefined>()
 
@@ -67,7 +64,10 @@ export class RainModule implements RendererModuleController {
 
     const heightmaps = this.worldRenderer.reactiveState.world.heightmaps
 
-    const { dummy, tempPosition: position, tempQuaternion: quaternion, tempScale: scale } = this
+    const { tempPosition: position } = this
+    // particles only move (no rotation or scale): read and write the translation of each instance matrix directly, a decompose and
+    // compose per particle per frame was most of the rain's cost on a phone
+    const matrices = this.instancedMesh.instanceMatrix.array as Float32Array
 
     // Heightmap per chunk, looked up once per frame: neighbouring particles are rarely in the same chunk, and building the string key
     // for each one was the third biggest allocation of the main thread while it rained (Mali-G57 phone)
@@ -79,8 +79,8 @@ export class RainModule implements RendererModuleController {
 
     for (let i = 0; i < PARTICLE_COUNT; i++) {
       const particle = this.particles[i]
-      this.instancedMesh.getMatrixAt(i, dummy)
-      dummy.decompose(position, quaternion, scale)
+      const m = i * 16
+      position.set(matrices[m + 12]!, matrices[m + 13]!, matrices[m + 14]!)
 
       position.addScaledVector(particle.velocity, deltaTime)
 
@@ -122,8 +122,9 @@ export class RainModule implements RendererModuleController {
         particle.despawnOffset = Math.random() * 0.5
       }
 
-      dummy.compose(position, quaternion, scale)
-      this.instancedMesh.setMatrixAt(i, dummy)
+      matrices[m + 12] = position.x
+      matrices[m + 13] = position.y
+      matrices[m + 14] = position.z
     }
 
     this.instancedMesh.instanceMatrix.needsUpdate = true
