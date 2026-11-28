@@ -1094,6 +1094,7 @@ export class ChunkMeshManager {
       if (Object.keys(geometryData.signs).length > 0) {
         const signsContainer = new THREE.Group()
         signsContainer.name = 'signs'
+        signsContainer.matrixAutoUpdate = false
         for (const [posKey, { isWall, isHanging, rotation }] of Object.entries(geometryData.signs)) {
           const signBlockEntity = this.worldRenderer.blockEntities[posKey]
           if (!signBlockEntity) continue
@@ -1117,6 +1118,7 @@ export class ChunkMeshManager {
       if (Object.keys(geometryData.heads).length > 0) {
         const headsContainer = new THREE.Group()
         headsContainer.name = 'heads'
+        headsContainer.matrixAutoUpdate = false
         for (const [posKey, { isWall, rotation }] of Object.entries(geometryData.heads)) {
           const headBlockEntity = this.worldRenderer.blockEntities[posKey]
           if (!headBlockEntity) continue
@@ -1140,6 +1142,7 @@ export class ChunkMeshManager {
       if (Object.keys(geometryData.banners).length > 0) {
         const bannersContainer = new THREE.Group()
         bannersContainer.name = 'banners'
+        bannersContainer.matrixAutoUpdate = false
         sectionObject.bannersContainer = bannersContainer
         sectionObject.add(bannersContainer)
         for (const [posKey, bannerMeta] of Object.entries(geometryData.banners)) {
@@ -1166,7 +1169,13 @@ export class ChunkMeshManager {
           }
           banner.userData.blockEntityReuse = { kind: 'banner', posKey, signature, entity: bannerBlockEntity } satisfies BlockEntityReuse
           const { x: bwx, y: bwy, z: bwz } = banner.position
-          this.worldRenderer.sceneOrigin.track(banner)
+          // static: matrices computed once (and again when the scene origin moves), not composed every frame
+          for (const child of banner.children) {
+            child.matrixAutoUpdate = false
+            child.updateMatrix()
+          }
+          banner.matrixAutoUpdate = false
+          this.worldRenderer.sceneOrigin.track(banner, { updateMatrix: true })
           banner.position.set(bwx, bwy, bwz)
           bannersContainer.add(banner)
         }
@@ -1995,7 +2004,11 @@ class SignHeadsRenderer {
     const height = (isHanging ? 10 : 8) / 16
     const heightOffset = (isHanging ? 0 : isWall ? 4.333 : 9.333) / 16
     const textPosition = height / 2 + heightOffset
-    this.worldRendererThree.sceneOrigin.track(group)
+    // static: matrices computed once (and again when the scene origin moves), not composed every frame
+    mesh.matrixAutoUpdate = false
+    mesh.updateMatrix()
+    group.matrixAutoUpdate = false
+    this.worldRendererThree.sceneOrigin.track(group, { updateMatrix: true })
     group.position.set(position.x + 0.5, position.y + textPosition, position.z + 0.5)
     return group
   }

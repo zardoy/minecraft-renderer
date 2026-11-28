@@ -1637,10 +1637,12 @@ export class WorldRendererThree extends WorldRendererCommon {
       // move head model down as armor have a different offset than blocks
       mesh.position.y -= 23 / 16
       group.add(mesh)
-      this.sceneOrigin.track(group)
-      group.position.set(position.x + 0.5, position.y + 0.045, position.z + 0.5)
       group.rotation.set(0, -THREE.MathUtils.degToRad(rotation * (isWall ? 90 : 45 / 2)), 0)
       group.scale.set(0.8, 0.8, 0.8)
+      // static: the group's matrix is computed once (and again when the scene origin moves), not composed every frame
+      group.matrixAutoUpdate = false
+      this.sceneOrigin.track(group, { updateMatrix: true })
+      group.position.set(position.x + 0.5, position.y + 0.045, position.z + 0.5)
       return group
     } catch (err) {
       console.error('Error decoding player texture:', err)
