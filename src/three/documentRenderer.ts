@@ -17,7 +17,8 @@ import type { GraphicsBackendConfig, GraphicsInitOptions } from '../graphicsBack
 import { gpuPreferenceToWebGLPowerPreference } from '../three/menuBackground/gpuPreference'
 import { WorldRendererConfig } from '../graphicsBackend'
 import { releaseWebGLRenderer } from '../lib/webglLifecycle'
-import { AdaptiveResolution } from './adaptiveResolution'
+import { AdaptiveResolution, WEAK_GPU_START_SCALE } from './adaptiveResolution'
+import { isWeakMobileGpu, readGpuRenderer } from '../graphicsBackend/gpuTier'
 
 // ============================================================================
 // Types (co-located with implementation)
@@ -242,6 +243,8 @@ export class DocumentRenderer {
   private renderedFps = 0
   private fpsInterval: any
   private readonly adaptiveResolution = new AdaptiveResolution()
+  /** weak mobile GPU: adaptive resolution starts below full (see WEAK_GPU_START_SCALE), applied once the device pixel ratio is known */
+  private pendingStartScale: number | undefined
   private externalDevicePixelRatio: number | undefined
   private pixelRatioDirty = false
   /** pixel ratio to apply in the next `sizeUpdated` (see `updatePixelRatio`) */
@@ -297,6 +300,7 @@ export class DocumentRenderer {
     }
 
     this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace
+    if (isWeakMobileGpu(readGpuRenderer(this.renderer.getContext()))) this.pendingStartScale = WEAK_GPU_START_SCALE
 
     if (!externalCanvas) {
       this.updatePixelRatio()
@@ -358,6 +362,11 @@ export class DocumentRenderer {
 
   updatePixelRatio(): void {
     if (typeof window === 'undefined' && this.externalDevicePixelRatio === undefined) return
+    if (this.pendingStartScale !== undefined) {
+      // first time the device pixel ratio is known (in the render worker it comes from the page)
+      if (this.config.adaptiveResolution) this.adaptiveResolution.setStartScale(this.pendingStartScale, this.basePixelRatio())
+      this.pendingStartScale = undefined
+    }
     if (!this.config.adaptiveResolution && this.adaptiveResolution.scale !== 1) this.adaptiveResolution.reset()
     const pixelRatio = Math.round(this.basePixelRatio() * this.adaptiveResolution.scale * 100) / 100
     if (pixelRatio === (this.pendingPixelRatio ?? this.renderer.getPixelRatio())) return
