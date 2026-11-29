@@ -17,6 +17,7 @@ import type { GraphicsBackendConfig, GraphicsInitOptions } from '../graphicsBack
 import { gpuPreferenceToWebGLPowerPreference } from '../three/menuBackground/gpuPreference'
 import { WorldRendererConfig } from '../graphicsBackend'
 import { releaseWebGLRenderer } from '../lib/webglLifecycle'
+import { FrameLimiter } from './frameLimiter'
 import { AdaptiveResolution, WEAK_GPU_START_SCALE } from './adaptiveResolution'
 import { isWeakMobileGpu, readGpuRenderer } from '../graphicsBackend/gpuTier'
 
@@ -231,7 +232,7 @@ export class DocumentRenderer {
   readonly renderer: THREE.WebGLRenderer
   private animationFrameId?: number
   readonly timeoutId?: number
-  private lastRenderTime = 0
+  private readonly frameLimiter = new FrameLimiter()
 
   // Size tracking - optimized to only update on resize
   private previousCanvasWidth = 0
@@ -440,7 +441,7 @@ export class DocumentRenderer {
   }
 
   private startRenderLoop(): void {
-    const animate = () => {
+    const animate = (rafTime?: number) => {
       if (this.disconnected) return
 
       // Schedule next frame based on rendering mode
@@ -457,17 +458,9 @@ export class DocumentRenderer {
         return
       }
 
-      // Handle FPS limiting (for requestAnimationFrame mode)
-      if (!this.config.timeoutRendering && this.config.fpsLimit) {
-        const now = performance.now()
-        const elapsed = now - this.lastRenderTime
-        const fpsInterval = 1000 / this.config.fpsLimit
-
-        if (elapsed < fpsInterval) {
-          return
-        }
-
-        this.lastRenderTime = now - (elapsed % fpsInterval)
+      // FPS limit (requestAnimationFrame mode), see frameLimiter.ts
+      if (!this.config.timeoutRendering && !this.frameLimiter.shouldRender(rafTime ?? performance.now(), this.config.fpsLimit)) {
+        return
       }
 
       const frameStart = performance.now()
