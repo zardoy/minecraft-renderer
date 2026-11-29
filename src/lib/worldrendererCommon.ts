@@ -19,7 +19,7 @@ import {
   MesherMainEvent,
   SECTION_HEIGHT
 } from '../mesher-shared/shared'
-import { classifyRemesh, noteDirtyReason, sectionTrace, setSectionTraceEnabled, traceSection } from './sectionTrace'
+import { classifyRemesh, classifyUnchangedRemesh, noteDirtyReason, sectionTrace, setSectionTraceEnabled, traceSection } from './sectionTrace'
 import { RangeSkippedSections } from './rangeSkippedSections'
 import { chunkPos } from './simpleUtils'
 import { addNewStat, MC_RENDERER_DEBUG_OVERLAY_CLASS, removeAllStats, updatePanesVisibility, updateStatText } from './ui/newStats'
@@ -207,6 +207,13 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
    */
   readonly blockChangedSections = new Set<string>()
   /**
+   * Id of the mesher geometry each section shows. Sent with every remesh request, so the mesher can answer `unchanged` instead of the same
+   * mesh again (`mesherUnchangedReplies`).
+   */
+  readonly installedGeometryIds = new Map<string, number>()
+  /** sections whose next mesh must come in full (an `unchanged` reply did not match what is shown) */
+  private readonly forceGeometrySections = new Set<string>()
+  /**
    * State last applied per block position, for recent changes only (bounded). The server confirming a block the client already placed or
    * broke sets the same state again a few ms later; re-meshing for it doubled the work of every placement. Cleared for a column when its
    * data is replaced or unloaded.
@@ -266,6 +273,8 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
   backendInfoReport = '-'
   chunksFullInfo = '-'
   workerCustomHandleTime = 0
+  /** geometry array bytes received from the mesher, and not sent because the mesh was unchanged (debug stat) */
+  readonly geometryBytes = { received: 0, skipped: 0 }
 
   get version() {
     return this.displayOptions.version
@@ -555,6 +564,8 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     this.sectionDirtyPendingArgs.clear()
     this.sectionDirtyLightMeta.clear()
     this.blockChangedSections.clear()
+    this.installedGeometryIds.clear()
+    this.forceGeometrySections.clear()
     this.recentBlockStates.clear()
     this.lightCoordinator.clearPendingMesherState()
     this.reactiveState.world.mesherWork = false
@@ -743,7 +754,9 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     this.mesherLogReader?.workerMessageReceived(data.type, data)
     const staleOwnerGeometry = this.lightCoordinator.rejectStaleOwnerGeometry(data)
     if (sectionTrace.enabled && data.type === 'geometry') {
-      const { change, because } = classifyRemesh(data.key, (data as { geometry?: Record<string, unknown> }).geometry, staleOwnerGeometry)
+      const { change, because } = (data as { unchanged?: boolean }).unchanged
+        ? classifyUnchangedRemesh(data.key, staleOwnerGeometry)
+        : classifyRemesh(data.key, (data as { geometry?: Record<string, unknown> }).geometry, staleOwnerGeometry)
       traceSection(data.key, {
         e: 'geometry',
         change,
@@ -786,6 +799,8 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
       this.logWorkerWork(() => `-> ${data.workerIndex} geometry ${data.key} ${JSON.stringify({ dataSize: JSON.stringify(data).length })}`)
       this.geometryReceiveCount[data.workerIndex] ??= 0
       this.geometryReceiveCount[data.workerIndex]++
+      const { bytes, unchanged } = data as { bytes?: number; unchanged?: boolean }
+      if (typeof bytes === 'number') this.geometryBytes[unchanged ? 'skipped' : 'received'] += bytes
       const chunkCoords = data.key.split(',').map(Number)
       this.lastChunkDistance = Math.max(...this.getDistance(new Vec3(chunkCoords[0], 0, chunkCoords[2])))
     }
@@ -1268,6 +1283,12 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     }
     for (const key of this.blockChangedSections) {
       if (key.startsWith(`${x},`) && key.endsWith(`,${z}`)) this.blockChangedSections.delete(key)
+    }
+    for (const key of this.installedGeometryIds.keys()) {
+      if (key.startsWith(`${x},`) && key.endsWith(`,${z}`)) this.installedGeometryIds.delete(key)
+    }
+    for (const key of this.forceGeometrySections) {
+      if (key.startsWith(`${x},`) && key.endsWith(`,${z}`)) this.forceGeometrySections.delete(key)
     }
     for (let i = 0; i < this.workers.length; i++) {
       this.toWorkerMessagesQueue[i] ??= []
@@ -1796,6 +1817,17 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     }
   }
 
+  /**
+   * The mesher said a section's mesh is unchanged, but the mesh it compared with is not the one shown (it was replaced or dropped meanwhile):
+   * ask for the full mesh again.
+   */
+  requestFullGeometry(key: string) {
+    const [x, y, z] = key.split(',').map(Number)
+    if (!this.loadedChunks[`${x},${z}`]) return
+    this.forceGeometrySections.add(key)
+    this._dispatchDirtyImmediate(new Vec3(x!, y!, z!), true, false)
+  }
+
   /** the column's blocks were replaced (new chunk data) or unloaded: a later change to the same state must be applied again */
   private forgetRecentBlockStates(columnX: number, columnZ: number) {
     if (this.recentBlockStates.size === 0) return
@@ -1884,6 +1916,12 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
           }
         : {}),
       ...ownerVersions,
+      ...(value && this.worldRendererConfig.mesherUnchangedReplies
+        ? {
+            installedGeometryId: this.installedGeometryIds.get(key) ?? null,
+            ...(this.forceGeometrySections.delete(key) ? { forceGeometry: true as const } : {})
+          }
+        : {}),
       ...(this.lightCoordinator.nextDirtyUrgent ? { urgent: true as const } : {}),
       ...(traceIds
         ? {
@@ -1989,6 +2027,8 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     this.sectionDirtyPendingArgs.clear()
     this.sectionDirtyLightMeta.clear()
     this.blockChangedSections.clear()
+    this.installedGeometryIds.clear()
+    this.forceGeometrySections.clear()
     this.recentBlockStates.clear()
 
     setClientLightTraceConfigListener(undefined)

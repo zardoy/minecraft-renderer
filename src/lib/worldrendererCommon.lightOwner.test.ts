@@ -956,4 +956,35 @@ describe('WorldRendererCommon client light owner spawn', () => {
       vi.useRealTimers()
     }
   })
+
+  test('remesh requests carry the geometry the section shows, and a forced full request once', () => {
+    const renderer = createRenderer(false, 1)
+    renderer.initWorkers(1)
+    renderer.forceCallFromMesherReplayer = true
+    renderer.loadedChunks['0,0'] = true
+    const mesh = renderer.workers[0] as { postMessage: ReturnType<typeof vi.fn> }
+    const dirties = () => mesh.postMessage.mock.calls.map(call => call[0]).filter((message: { type?: string }) => message?.type === 'dirty')
+
+    renderer.setSectionDirty(new Vec3(0, 64, 0), true)
+    expect(dirties().at(-1)).toMatchObject({ installedGeometryId: null })
+    expect(dirties().at(-1)?.forceGeometry).toBeUndefined()
+
+    renderer.installedGeometryIds.set('0,64,0', 7)
+    renderer.requestFullGeometry('0,64,0')
+    expect(dirties().at(-1)).toMatchObject({ installedGeometryId: 7, forceGeometry: true })
+
+    mesh.postMessage.mockClear()
+    ;(renderer as unknown as { _dispatchDirtyImmediate: (pos: Vec3, value: boolean, change: boolean) => void })._dispatchDirtyImmediate(
+      new Vec3(0, 64, 0),
+      true,
+      false
+    )
+    expect(dirties()).toHaveLength(1)
+    expect(dirties()[0]).toMatchObject({ installedGeometryId: 7 })
+    expect(dirties()[0]?.forceGeometry).toBeUndefined()
+
+    renderer.worldRendererConfig.mesherUnchangedReplies = false
+    renderer.requestFullGeometry('0,64,0')
+    expect(dirties().at(-1)?.installedGeometryId).toBeUndefined()
+  })
 })

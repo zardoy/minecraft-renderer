@@ -37,6 +37,7 @@ import { beginTickWasmParseCache, endTickWasmParseCache, getOrConvertTickWasmPar
 import { clearTopologyPostCache, clearTopologyPostCacheColumn, getOrComputeTopologyPost } from './mesherWasmTopologyPostCache'
 import { selectColumnGroupsForTick } from './mesherWasmColumnTickSelect'
 import { PendingChunkBuffer } from './mesherWasmChunkBuffer'
+import { fingerprintGeometry, SentGeometryTracker } from './sentGeometry'
 import {
   PendingNeighborHealTracker,
   SIDE_NEIGHBOR_OFFSETS,
@@ -457,6 +458,8 @@ const parsedV16Cache = new Map<string, ParsedV16Entry>()
 
 const pendingChunks = new PendingChunkBuffer()
 const pendingNeighborHeal = new PendingNeighborHealTracker()
+/** checksum of the last geometry sent per section, to answer `unchanged` instead of resending the same mesh (see sentGeometry.ts) */
+const sentGeometry = new SentGeometryTracker()
 let blindMeshWarnCount = 0
 const BLIND_MESH_WARN_LIMIT = 5
 
@@ -989,6 +992,8 @@ const handleMessage = async (data: any) => {
           urgentSections.add(key)
           meshTickScheduler.kick()
         } else if (!data.value) urgentSections.delete(key)
+        if (data.value) sentGeometry.noteRequest(key, data.installedGeometryId, data.forceGeometry)
+        else sentGeometry.forget(key)
       }
       if (typeof data.lightPublicationVersion === 'number') {
         const sectionHeight = getSectionHeight()
@@ -1079,6 +1084,7 @@ const handleMessage = async (data: any) => {
       world.removeColumn(data.x, data.z)
       world.customBlockModels.delete(`${data.x},${data.z}`)
       pendingNeighborHeal.clearColumn(data.x, data.z)
+      sentGeometry.forgetColumn(data.x, data.z)
       requestTracker.clearColumn(data.x, data.z)
       clearTopologyPostCacheColumn(data.x, data.z)
       for (const key of [...dirtySections.keys()]) {
@@ -1286,6 +1292,7 @@ const handleMessage = async (data: any) => {
       incomingUpdateLightV16Cache.clear()
       pendingChunks.clear()
       pendingNeighborHeal.clear()
+      sentGeometry.clear()
       blindMeshWarnCount = 0
       globalVar.mcData = null
       globalVar.loadedData = null
@@ -1998,10 +2005,28 @@ async function processColumnTickInner() {
           geometry.banners = banners
         }
         const versionMeta = takeGeometryVersionMeta(key, sx, sz, usedLightColumns)
-        // urgent (block change): the main thread handles it ahead of queued chunk-load results
-        postMessage({ type: 'geometry', key, geometry, workerIndex, ...versionMeta, ...(selectedUrgent.has(key) ? { urgent: true } : {}) }, transferable)
+        const urgentFlag = selectedUrgent.has(key) ? { urgent: true as const } : {}
+        const decision = sentGeometry.enabled
+          ? sentGeometry.decide(
+              key,
+              fingerprintGeometry({
+                ...geometry,
+                meta: { signs, heads, banners, visibilitySet: sectionVisibilitySet, blocksCount: geometry.blocksCount, indicesCount: geometry.indicesCount }
+              })
+            )
+          : null
+        // bytes of the arrays (debug stat: what an unchanged reply saves)
+        const bytes = transferable.reduce((sum: number, buffer: ArrayBuffer) => sum + buffer.byteLength, 0)
+        if (decision?.unchanged) {
+          // the renderer shows exactly this mesh already: versions only, no arrays to transfer or rebuild
+          postMessage({ type: 'geometry', key, unchanged: true, sameAs: decision.sameAs, bytes, workerIndex, ...versionMeta, ...urgentFlag })
+        } else {
+          // urgent (block change): the main thread handles it ahead of queued chunk-load results
+          postMessage({ type: 'geometry', key, geometry, geometryId: decision?.geometryId, bytes, workerIndex, ...versionMeta, ...urgentFlag }, transferable)
+        }
       } else if (hadError) {
         const errorGeometry = makeEmptyColumnGeometry(sx, sy, sz, sectionHeight, true)
+        sentGeometry.forget(key)
         const versionMeta = takeGeometryVersionMeta(key, sx, sz, usedLightColumns)
         postMessage({ type: 'geometry', key, geometry: errorGeometry, workerIndex, ...versionMeta, ...(selectedUrgent.has(key) ? { urgent: true } : {}) })
       }

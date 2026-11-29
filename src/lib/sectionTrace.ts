@@ -47,7 +47,7 @@ type Signature = { geometry: number; shading: number }
 
 const lastSignature = new Map<string, Signature>()
 const requestedBecause = new Map<string, Set<string>>()
-const remeshCounts = { total: 0, first: 0, identical: 0, shading: 0, geometry: 0, dropped: 0 }
+const remeshCounts = { total: 0, first: 0, identical: 0, shading: 0, geometry: 0, dropped: 0, unchangedReplies: 0 }
 const remeshByReason = new Map<string, Record<RemeshChange, number>>()
 
 /** A remesh of `key` was asked for because of `reason` (column load, neighbour load, neighbour data arrived, block change, light...). */
@@ -117,7 +117,35 @@ export const classifyRemesh = (key: string, geometry: GeometryLike | undefined, 
   return { change, because }
 }
 
+/** The mesher answered `unchanged`: an identical remesh (the mesh on screen stays), counted like one plus as a reply without arrays. */
+export const classifyUnchangedRemesh = (key: string, dropped: boolean): { change: RemeshChange; because: string } => {
+  const because = [...(requestedBecause.get(key) ?? [])].sort().join('+') || 'unknown'
+  requestedBecause.delete(key)
+  remeshCounts.total++
+  remeshCounts.identical++
+  remeshCounts.unchangedReplies++
+  if (dropped) remeshCounts.dropped++
+  let row = remeshByReason.get(because)
+  if (!row) {
+    row = { first: 0, identical: 0, shading: 0, geometry: 0 }
+    remeshByReason.set(because, row)
+  }
+  row.identical++
+  return { change: 'identical', because }
+}
+
 export const getRemeshStats = () => ({ ...remeshCounts, byReason: Object.fromEntries(remeshByReason) })
+
+const installedSignatures = new Map<string, string>()
+const signatureText = (signature: Signature) => `${signature.geometry.toString(36)}:${signature.shading.toString(36)}`
+
+/** The renderer installed this mesh for the section (what is on screen, unlike the newest mesh received, which may have been dropped). */
+export const noteInstalledSignature = (key: string, geometry: GeometryLike | undefined) => {
+  if (!sectionTrace.enabled) return
+  installedSignatures.set(key, signatureText(geometrySignature(geometry)))
+}
+
+export const getInstalledSignatures = (): Record<string, string> => Object.fromEntries(installedSignatures)
 
 /** Checksum of the newest mesh of each section ("geometry:shading"), to check that two runs of the same replay end with the same world. */
 export const getSectionSignatures = (): Record<string, string> =>
@@ -125,6 +153,7 @@ export const getSectionSignatures = (): Record<string, string> =>
 
 export const resetRemeshStats = () => {
   lastSignature.clear()
+  installedSignatures.clear()
   requestedBecause.clear()
   remeshByReason.clear()
   for (const key of Object.keys(remeshCounts) as Array<keyof typeof remeshCounts>) remeshCounts[key] = 0

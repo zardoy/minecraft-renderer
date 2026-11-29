@@ -12,6 +12,7 @@ import { sunDirectionFromTime, sunShadowStrength } from './sunShadowMath'
 import { rawLightAtEyes } from './vignetteMath'
 import { sectionPos } from '../lib/simpleUtils'
 import { WorldRendererCommon } from '../lib/worldrendererCommon'
+import { noteInstalledSignature, sectionTrace } from '../lib/sectionTrace'
 import { calculateSkyLightSimple } from '../lib/skyLight'
 import { addNewStat, MC_RENDERER_DEBUG_OVERLAY_CLASS } from '../lib/ui/newStats'
 import { MesherGeometryOutput } from '../mesher-shared/shared'
@@ -154,7 +155,7 @@ export class WorldRendererThree extends WorldRendererCommon {
    */
   camera!: THREE.PerspectiveCamera
   renderTimeAvg = 0
-  private pendingSectionUpdates = new Map<string, { geometry: MesherGeometryOutput; key: string; type: string; urgent?: boolean }>()
+  private pendingSectionUpdates = new Map<string, { geometry: MesherGeometryOutput; key: string; type: string; urgent?: boolean; geometryId?: number }>()
   /**
    * Per-section buffering timestamps for `applyPendingSectionUpdates`.
    * Each section gets its own deadline so a continuous stream of updates
@@ -971,9 +972,20 @@ export class WorldRendererThree extends WorldRendererCommon {
     this.chunkMeshManager.finishChunkDisplay(chunkKey)
   }
 
+  /** time spent installing buffered section meshes (debug, `getSectionsDebugState`) */
+  sectionFlushMs = 0
+
   private applyPendingSectionUpdates() {
     if (this.pendingSectionUpdates.size === 0) return
+    const flushStart = performance.now()
+    try {
+      this.applyPendingSectionUpdatesInner()
+    } finally {
+      this.sectionFlushMs += performance.now() - flushStart
+    }
+  }
 
+  private applyPendingSectionUpdatesInner() {
     const now = performance.now()
     // Face-adjacent buffered sections are installed as one group: a lone
     // install would show the neighbour's faces still culled against the old
@@ -1023,6 +1035,7 @@ export class WorldRendererThree extends WorldRendererCommon {
 
       if (!this.loadedChunks[chunkKey] || !this.active) {
         this.chunkMeshManager.releaseSection(update.key)
+        this.installedGeometryIds.delete(update.key)
         continue
       }
 
@@ -1034,6 +1047,7 @@ export class WorldRendererThree extends WorldRendererCommon {
       this.lightCoordinator.acknowledgeAcceptedTopology(update)
       if (decision.keepCovering) this.lightCoordinator.maybeDispatchCoveringRemesh(update.key)
 
+      this.noteInstalledGeometry(update.key, update.geometryId, update.geometry)
       if (!this.chunkMeshManager.sectionHasRenderableContent(update.geometry)) {
         this.chunkMeshManager.releaseSection(update.key)
         this.chunkMeshManager.registerSectionOcclusion(update.key, update.geometry)
@@ -1054,7 +1068,14 @@ export class WorldRendererThree extends WorldRendererCommon {
     }
   }
 
-  handleWorkerMessage(data: { geometry: MesherGeometryOutput; key; type }): void {
+  /** which mesher geometry the section shows now (undefined: one without an id, so the mesher must send the next in full) */
+  private noteInstalledGeometry(key: string, geometryId: number | undefined, geometry: MesherGeometryOutput) {
+    if (sectionTrace.enabled) noteInstalledSignature(key, geometry as unknown as Parameters<typeof noteInstalledSignature>[1])
+    if (typeof geometryId === 'number') this.installedGeometryIds.set(key, geometryId)
+    else this.installedGeometryIds.delete(key)
+  }
+
+  handleWorkerMessage(data: { geometry: MesherGeometryOutput; key; type; geometryId?: number; unchanged?: boolean; sameAs?: number }): void {
     if (data.type === 'geometry') {
       const chunkCoords = data.key.split(',')
       const chunkKey = `${chunkCoords[0]},${chunkCoords[2]}`
@@ -1075,6 +1096,13 @@ export class WorldRendererThree extends WorldRendererCommon {
       this.lightCoordinator.acknowledgeAcceptedTopology(data)
       if (decision.keepCovering) this.lightCoordinator.maybeDispatchCoveringRemesh(data.key)
 
+      if (data.unchanged) {
+        // the mesher made the same mesh the section shows: keep it. If what is shown is not the mesh it compared with (replaced or dropped
+        // meanwhile, or a newer one is buffered), ask for the full mesh.
+        if (this.installedGeometryIds.get(data.key) !== data.sameAs || this.pendingSectionUpdates.has(data.key)) this.requestFullGeometry(data.key)
+        return
+      }
+
       if (this.sectionObjects[data.key]) {
         this.pendingSectionUpdates.set(data.key, data)
         // Per-section deadline: only set if we don't already have one, so
@@ -1092,6 +1120,7 @@ export class WorldRendererThree extends WorldRendererCommon {
         return
       }
 
+      this.noteInstalledGeometry(data.key, data.geometryId, data.geometry)
       if (!this.chunkMeshManager.sectionHasRenderableContent(data.geometry)) {
         this.chunkMeshManager.releaseSection(data.key)
         this.chunkMeshManager.registerSectionOcclusion(data.key, data.geometry)
