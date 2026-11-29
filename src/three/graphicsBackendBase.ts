@@ -5,6 +5,7 @@
  * and off-thread implementations.
  */
 
+import { getSectionTrace, setSectionTraceEnabled } from '../lib/sectionTrace'
 import * as THREE from 'three'
 import { Vec3 } from 'vec3'
 import type { GraphicsBackend, GraphicsInitOptions, DisplayWorldOptions, UpdateCameraOptions } from '../graphicsBackend'
@@ -93,6 +94,28 @@ export const getBackendMethods = (worldRenderer: WorldRendererThree): any => {
       // Forward parsed/raw map_chunk + update_light packets from the
       // web-client to WASM mesher workers (and the light owner when flagged).
       worldRenderer.feedChunkPacket(payload)
+    },
+    /** Turns the per-section meshing trace on or off (see `sectionTrace.ts`); needed for the off-thread renderer, which cannot read the page URL. */
+    setSectionTrace(enabled: boolean) {
+      setSectionTraceEnabled(enabled)
+    },
+    /**
+     * Per section (not per column): which sections have a mesh in the scene, which count as finished, which still wait for the mesher, and the
+     * trace of recent events per section when it is on. A section with terrain but no mesh that is neither waiting nor finished is a hole.
+     */
+    getSectionsDebugState() {
+      return {
+        meshed: Object.keys(worldRenderer.sectionObjects),
+        finished: Object.keys(worldRenderer.finishedSections),
+        waiting: [...worldRenderer.sectionsWaiting.entries()],
+        trace: getSectionTrace(),
+        // light engine: relights it did itself (no trusted server light before the blocks), publications so far, columns it was given
+        lightEngine: {
+          fallbackRelights: worldRenderer.lightCoordinator.session?.fallbackRelights ?? null,
+          publicationVersion: worldRenderer.lightCoordinator.session?.gate.lastVersion ?? null,
+          columnsIngested: worldRenderer.columnsIngestedForLight
+        }
+      }
     },
     getChunksDebugState() {
       const loadedSectionsChunks: Record<string, true> = {}

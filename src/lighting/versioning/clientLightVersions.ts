@@ -77,6 +77,24 @@ export function shouldAcceptVersionedMesh(
   return true
 }
 
+/**
+ * How many light-stale meshes of one section in a row are thrown away. The next one is shown anyway: a mesh with slightly older light is
+ * better than none, and the covering remesh keeps being requested until fresh light arrives. Without this a section whose replacement mesh
+ * comes back stale again (the mesher worker has not applied the newer light yet) stayed missing for good (seen as holes in loaded chunks).
+ */
+export const MAX_DROPPED_STALE_MESHES_PER_SECTION = 1
+
+/** A mesh refused only because its light is older than required: session, column, topology and world generation all match. */
+export function isRejectedOnlyForStaleLight(
+  mesh: Parameters<typeof shouldAcceptVersionedMesh>[0],
+  required: MeshSectionLightRequirement | null | undefined,
+  opts: Parameters<typeof shouldAcceptVersionedMesh>[2]
+): boolean {
+  if (required == null) return false
+  if (shouldAcceptVersionedMesh(mesh, required, opts)) return false
+  return shouldAcceptVersionedMesh(mesh, { ...required, requiredVersion: 0 }, opts)
+}
+
 export function isOwnerGeometryLightStale(mesh: { lightPublicationVersion?: number }, required: MeshSectionLightRequirement | null | undefined): boolean {
   return required != null && mesh.lightPublicationVersion != null && mesh.lightPublicationVersion < required.requiredVersion
 }
