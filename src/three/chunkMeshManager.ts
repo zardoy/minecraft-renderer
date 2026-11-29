@@ -21,7 +21,7 @@ import {
   setLegacyLightmapParams,
   type RenderOrigin
 } from './shaders/legacyBlockShader'
-import { sectionIntersectsFrustum, setupLegacySectionMatrix, updateLegacySectionCullState } from './legacySectionCull'
+import { sectionBoxInFrustum, setupLegacySectionMatrix, updateLegacySectionCullState } from './legacySectionCull'
 import { GlobalBlockBuffer } from './globalBlockBuffer'
 import { buildVisibleCubeSpans } from './cubeDrawSpans'
 import { GlobalLegacyBuffer, type LegacySectionGeometry, type VisibleSectionSpan } from './globalLegacyBuffer'
@@ -92,6 +92,14 @@ export type GlobalBufferStats = {
   legacyBlend: GlobalBufferSlotStats | null
 }
 
+/** How a sign, head or banner object can be reused by a re-mesh of its section (see ChunkMeshManager.reusableBlockEntities). */
+interface BlockEntityReuse {
+  kind: 'sign' | 'head' | 'banner'
+  posKey: string
+  signature: string
+  entity: unknown
+}
+
 export class ChunkMeshManager {
   private static readonly REBASE_THRESHOLD = 65536
 
@@ -140,7 +148,9 @@ export class ChunkMeshManager {
   private readonly _visibleSectionSpans: Array<{ key: string; distSq: number }> = []
   /** Sections with geometry in global legacy opaque and/or blend buffers — cull/raycast scan only these. */
   private readonly legacyCullSections = new Map<string, { worldX: number; worldY: number; worldZ: number }>()
-  private _lastCullFingerprint = ''
+  /** numbers the visible draw spans depend on (see updateSectionCullAndSort); unchanged = nothing to rebuild */
+  private _lastCullFingerprintNumbers: number[] = []
+  private readonly _cullFingerprint: number[] = []
   private lastBufferStateKey = ''
   /** Drives per-frame cull + span rebuild; cleared after updateSectionCullAndSort. */
   cullDirty = true
@@ -517,23 +527,14 @@ export class ChunkMeshManager {
     const visible = this._visibleSectionSpans
     visible.length = 0
 
-    for (const [sectionKey] of this.legacyCullSections) {
+    for (const sectionKey of this.legacyCullSections.keys()) {
       const sectionObject = this.sectionObjects[sectionKey]
       if (!sectionObject?.visible || sectionObject.worldX === undefined) continue
-      const { visible: inFrustum, distSq } = sectionIntersectsFrustum(
-        sectionObject.worldX,
-        sectionObject.worldY ?? 0,
-        sectionObject.worldZ ?? 0,
-        cameraWorldX,
-        cameraWorldY,
-        cameraWorldZ,
-        this._legacyCullFrustum,
-        this._legacyCullBox,
-        this._legacyCullBoxMin,
-        this._legacyCullBoxMax
-      )
-      if (inFrustum) {
-        visible.push({ key: sectionKey, distSq })
+      const dx = sectionObject.worldX - cameraWorldX
+      const dy = (sectionObject.worldY ?? 0) - cameraWorldY
+      const dz = (sectionObject.worldZ ?? 0) - cameraWorldZ
+      if (sectionBoxInFrustum(dx, dy, dz, this._legacyCullFrustum, this._legacyCullBox, this._legacyCullBoxMin, this._legacyCullBoxMax)) {
+        visible.push({ key: sectionKey, distSq: dx * dx + dy * dy + dz * dz })
       }
     }
 
@@ -573,7 +574,6 @@ export class ChunkMeshManager {
         opaqueVisible.push(entry)
       }
     }
-    opaqueKeys.sort()
 
     const blendVisible = visible.filter(v => blendBuf?.hasSection(v.key))
     blendVisible.sort((a, b) => b.distSq - a.distSq)
@@ -581,7 +581,8 @@ export class ChunkMeshManager {
     this._visibleBlendKeys = blendKeys
 
     const cubeVisibleKeys: string[] = []
-    const visibleSlots: Array<{ start: number; count: number }> = []
+    // draw slots are only needed when the spans are rebuilt (below), not on every frame
+    const cubeDrawKeys: string[] = []
     if (gb) {
       gb.forEachSectionSlot((key, slot) => {
         const sectionObject = this.sectionObjects[key]
@@ -591,21 +592,13 @@ export class ChunkMeshManager {
         if (!entry) {
           return
         }
-        const { visible: inFrustum, distSq } = sectionIntersectsFrustum(
-          entry.sectionCenterX,
-          entry.sectionCenterY,
-          entry.sectionCenterZ,
-          cameraWorldX,
-          cameraWorldY,
-          cameraWorldZ,
-          this._legacyCullFrustum,
-          this._legacyCullBox,
-          this._legacyCullBoxMin,
-          this._legacyCullBoxMax
-        )
-        if (!inFrustum) {
+        const dx = entry.sectionCenterX - cameraWorldX
+        const dy = entry.sectionCenterY - cameraWorldY
+        const dz = entry.sectionCenterZ - cameraWorldZ
+        if (!sectionBoxInFrustum(dx, dy, dz, this._legacyCullFrustum, this._legacyCullBox, this._legacyCullBoxMin, this._legacyCullBoxMax)) {
           return
         }
+        const distSq = dx * dx + dy * dy + dz * dz
         if (applyOcclusionFilter && !occlusionVisible.has(key)) {
           return
         }
@@ -614,43 +607,53 @@ export class ChunkMeshManager {
           cubeFading.push({ key, distSq })
           return
         }
-        const drawStart = gb.getSectionDrawStart(key)
-        const drawCount = gb.getSectionDrawCount(key)
-        if (drawStart !== undefined && drawCount !== undefined) {
-          visibleSlots.push({ start: drawStart, count: drawCount })
-        }
+        cubeDrawKeys.push(key)
       })
     }
-    cubeVisibleKeys.sort()
     this._fadeRecheckAtMs = minFadeLeft === Infinity ? Infinity : fadeNowMs + minFadeLeft * 1000
 
-    const occlusionFp = smartCull ? String(this.sectionOcclusionCull.getVersion()) : 'off'
-    const fingerprint = [
-      opaqueKeys.join(','),
-      blendKeys.join(','),
-      cubeVisibleKeys.join(','),
-      occlusionFp,
-      applyOcclusionFilter ? '1' : '0',
+    // What the draw spans depend on, as numbers: joining every visible key into one string (and sorting the key lists for it) on every
+    // frame was one of the biggest main-thread allocations on a phone. Key sets are hashed order-independently (two independent 32-bit
+    // hashes per set), the blend list in its draw order.
+    const fp = this._cullFingerprint
+    fp.length = 0
+    pushKeySetHash(fp, opaqueKeys)
+    pushKeyListHash(fp, blendKeys)
+    pushKeySetHash(fp, cubeVisibleKeys)
+    pushKeySetHash(fp, legacyFading, e => e.key)
+    pushKeySetHash(fp, cubeFading, e => e.key)
+    fp.push(
+      smartCull ? this.sectionOcclusionCull.getVersion() : -1,
+      applyOcclusionFilter ? 1 : 0,
       opaqueBuf?.getLayoutVersion() ?? 0,
       blendBuf?.getLayoutVersion() ?? 0,
       gb?.getLayoutVersion() ?? 0,
       opaqueBuf?.getUploadEpoch() ?? 0,
       blendBuf?.getUploadEpoch() ?? 0,
-      gb?.getUploadEpoch() ?? 0,
-      legacyFading.map(e => e.key).join(','),
-      cubeFading.map(e => e.key).join(',')
-    ].join('|')
+      gb?.getUploadEpoch() ?? 0
+    )
+    const last = this._lastCullFingerprintNumbers
+    let fingerprintSame = last.length === fp.length
+    for (let i = 0; fingerprintSame && i < fp.length; i++) fingerprintSame = last[i] === fp[i]
 
-    if (fingerprint === this._lastCullFingerprint && !this.hasPendingBufferWork()) {
+    if (fingerprintSame && !this.hasPendingBufferWork()) {
       this.updatePooledLegacyCullState(cameraWorldX, cameraWorldY, cameraWorldZ, applyOcclusionFilter, occlusionVisible)
       return
     }
-    this._lastCullFingerprint = fingerprint
+    this._lastCullFingerprintNumbers = fp.slice()
 
     opaqueBuf?.updateDrawSpans(opaqueVisible, 'opaque')
     blendBuf?.updateDrawSpans(visible, 'sortedBlend')
 
     if (gb) {
+      const visibleSlots: Array<{ start: number; count: number }> = []
+      for (const key of cubeDrawKeys) {
+        const drawStart = gb.getSectionDrawStart(key)
+        const drawCount = gb.getSectionDrawCount(key)
+        if (drawStart !== undefined && drawCount !== undefined) {
+          visibleSlots.push({ start: drawStart, count: drawCount })
+        }
+      }
       const spans = buildVisibleCubeSpans(
         visibleSlots,
         gb.getHighWatermark(),
@@ -893,7 +896,79 @@ export class ChunkMeshManager {
     return poolEntry
   }
 
+  /**
+   * Sign and banner textures released by a re-mesh. The re-mesh cleans the old section first and builds the new one after it: releasing
+   * right away dropped the shared textures to zero users, so the new section drew the sign text (640x280 canvas) or banner again and
+   * uploaded it, for every re-mesh of a section with signs or banners (light updates, neighbouring chunks arriving).
+   */
+  private deferredTextureReleases: Array<[(texture: THREE.Texture) => void, THREE.Texture]> | undefined
+
+  /**
+   * Signs, heads and banners of the section being re-meshed, by `${kind}|${posKey}`. A re-mesh (light update, neighbour chunk) rebuilt
+   * all of them: new meshes and new materials, whose program parameters three.js computes again on the first draw. With 100 banners
+   * around a spawn that was ~20 new materials per second and most of the remaining program lookups on a Mali-G57 phone. One with the
+   * same block entity object (bot.world keeps it until the server changes it), position, rotation and light is moved to the new section.
+   */
+  private reusableBlockEntities: Map<string, THREE.Object3D> | undefined
+
+  private stashReusableBlockEntities(container: THREE.Object3D | undefined) {
+    if (!container || !this.reusableBlockEntities) return
+    for (const child of [...container.children]) {
+      const reuse = child.userData.blockEntityReuse as BlockEntityReuse | undefined
+      if (!reuse) continue
+      container.remove(child)
+      this.reusableBlockEntities.set(`${reuse.kind}|${reuse.posKey}`, child)
+    }
+  }
+
+  private takeReusableBlockEntity(kind: BlockEntityReuse['kind'], posKey: string, signature: string, entity: unknown): THREE.Object3D | undefined {
+    const key = `${kind}|${posKey}`
+    const object = this.reusableBlockEntities?.get(key)
+    if (!object) return undefined
+    const reuse = object.userData.blockEntityReuse as BlockEntityReuse
+    if (reuse.signature !== signature || reuse.entity !== entity) return undefined
+    this.reusableBlockEntities!.delete(key)
+    return object
+  }
+
+  private disposeBlockEntityObject(object: THREE.Object3D) {
+    const reuse = object.userData.blockEntityReuse as BlockEntityReuse | undefined
+    const withTextures = object as THREE.Object3D & { bannerMaterial?: THREE.MeshBasicMaterial; bannerTexture?: THREE.Texture; signTexture?: THREE.Texture }
+    if (withTextures.bannerMaterial) this.blockEntityLightRegistry.unregister(withTextures.bannerMaterial)
+    if (withTextures.bannerTexture) this.releaseBlockEntityTexture(releaseBannerTexture, withTextures.bannerTexture)
+    if (withTextures.signTexture) this.releaseBlockEntityTexture(releaseSignTexture, withTextures.signTexture)
+    this.worldRenderer.sceneOrigin.removeAndUntrackAll(object)
+    object.removeFromParent()
+    // sign and banner textures are shared (released above), head skins belong to the head
+    disposeObject(object, reuse?.kind === 'head')
+  }
+
+  private releaseBlockEntityTexture(release: (texture: THREE.Texture) => void, texture: THREE.Texture) {
+    if (this.deferredTextureReleases) this.deferredTextureReleases.push([release, texture])
+    else release(texture)
+  }
+
   updateSection(sectionKey: string, geometryData: MesherGeometryOutput): SectionObject | null {
+    const outer = this.deferredTextureReleases === undefined
+    if (outer) {
+      this.deferredTextureReleases = []
+      this.reusableBlockEntities = new Map()
+    }
+    try {
+      return this.updateSectionInner(sectionKey, geometryData)
+    } finally {
+      if (outer) {
+        const leftovers = this.reusableBlockEntities!
+        this.reusableBlockEntities = undefined
+        for (const object of leftovers.values()) this.disposeBlockEntityObject(object)
+        const releases = this.deferredTextureReleases!
+        this.deferredTextureReleases = undefined
+        for (const [release, texture] of releases) release(texture)
+      }
+    }
+  }
+
+  private updateSectionInner(sectionKey: string, geometryData: MesherGeometryOutput): SectionObject | null {
     const hasOpaque = geometryData.positions.length > 0
     const hasBlend = (geometryData.blend?.positions.length ?? 0) > 0
     const hasLegacy = hasOpaque || hasBlend
@@ -1014,12 +1089,20 @@ export class ChunkMeshManager {
       if (Object.keys(geometryData.signs).length > 0) {
         const signsContainer = new THREE.Group()
         signsContainer.name = 'signs'
+        signsContainer.matrixAutoUpdate = false
         for (const [posKey, { isWall, isHanging, rotation }] of Object.entries(geometryData.signs)) {
           const signBlockEntity = this.worldRenderer.blockEntities[posKey]
           if (!signBlockEntity) continue
+          const signature = `${isWall}|${isHanging}|${rotation}`
+          const reused = this.takeReusableBlockEntity('sign', posKey, signature, signBlockEntity)
+          if (reused) {
+            signsContainer.add(reused)
+            continue
+          }
           const [x, y, z] = posKey.split(',')
           const sign = this.signHeadsRenderer.renderSign(new Vec3(+x, +y, +z), rotation, isWall, isHanging, nbt.simplify(signBlockEntity))
           if (!sign) continue
+          sign.userData.blockEntityReuse = { kind: 'sign', posKey, signature, entity: signBlockEntity } satisfies BlockEntityReuse
           signsContainer.add(sign)
         }
         sectionObject.add(signsContainer)
@@ -1030,12 +1113,20 @@ export class ChunkMeshManager {
       if (Object.keys(geometryData.heads).length > 0) {
         const headsContainer = new THREE.Group()
         headsContainer.name = 'heads'
+        headsContainer.matrixAutoUpdate = false
         for (const [posKey, { isWall, rotation }] of Object.entries(geometryData.heads)) {
           const headBlockEntity = this.worldRenderer.blockEntities[posKey]
           if (!headBlockEntity) continue
+          const signature = `${isWall}|${rotation}`
+          const reused = this.takeReusableBlockEntity('head', posKey, signature, headBlockEntity)
+          if (reused) {
+            headsContainer.add(reused)
+            continue
+          }
           const [x, y, z] = posKey.split(',')
           const head = this.signHeadsRenderer.renderHead(new Vec3(+x, +y, +z), rotation, isWall, nbt.simplify(headBlockEntity))
           if (!head) continue
+          head.userData.blockEntityReuse = { kind: 'head', posKey, signature, entity: headBlockEntity } satisfies BlockEntityReuse
           headsContainer.add(head)
         }
         sectionObject.add(headsContainer)
@@ -1046,12 +1137,19 @@ export class ChunkMeshManager {
       if (Object.keys(geometryData.banners).length > 0) {
         const bannersContainer = new THREE.Group()
         bannersContainer.name = 'banners'
+        bannersContainer.matrixAutoUpdate = false
         sectionObject.bannersContainer = bannersContainer
         sectionObject.add(bannersContainer)
         for (const [posKey, bannerMeta] of Object.entries(geometryData.banners)) {
           const { isWall, rotation, blockName, blockLightNorm = 0, skyLightNorm = 1 } = bannerMeta
           const bannerBlockEntity = this.worldRenderer.blockEntities[posKey]
           if (!bannerBlockEntity) continue
+          const signature = `${isWall}|${rotation}|${blockName}|${blockLightNorm}|${skyLightNorm}`
+          const reused = this.takeReusableBlockEntity('banner', posKey, signature, bannerBlockEntity)
+          if (reused) {
+            bannersContainer.add(reused)
+            continue
+          }
           const [x, y, z] = posKey.split(',')
           const bannerTexture = getBannerTexture(this.worldRenderer, blockName, nbt.simplify(bannerBlockEntity))
           if (!bannerTexture) continue
@@ -1064,8 +1162,15 @@ export class ChunkMeshManager {
               skyLightNorm
             })
           }
+          banner.userData.blockEntityReuse = { kind: 'banner', posKey, signature, entity: bannerBlockEntity } satisfies BlockEntityReuse
           const { x: bwx, y: bwy, z: bwz } = banner.position
-          this.worldRenderer.sceneOrigin.track(banner)
+          // static: matrices computed once (and again when the scene origin moves), not composed every frame
+          for (const child of banner.children) {
+            child.matrixAutoUpdate = false
+            child.updateMatrix()
+          }
+          banner.matrixAutoUpdate = false
+          this.worldRenderer.sceneOrigin.track(banner, { updateMatrix: true })
           banner.position.set(bwx, bwy, bwz)
           bannersContainer.add(banner)
         }
@@ -1213,6 +1318,11 @@ export class ChunkMeshManager {
           if (list.length === 0) delete this.waitingChunksToDisplay[chunkKey]
         }
       }
+      if (opts?.forRemesh) {
+        this.stashReusableBlockEntities(sectionObject.signsContainer)
+        this.stashReusableBlockEntities(sectionObject.headsContainer)
+        this.stashReusableBlockEntities(sectionObject.bannersContainer)
+      }
       // Cleanup banner textures before disposing
       if (sectionObject.bannersContainer) {
         for (const child of sectionObject.bannersContainer.children) {
@@ -1221,10 +1331,11 @@ export class ChunkMeshManager {
             this.blockEntityLightRegistry.unregister(banner.bannerMaterial)
           }
           if (banner.bannerTexture) {
-            releaseBannerTexture(banner.bannerTexture)
+            this.releaseBlockEntityTexture(releaseBannerTexture, banner.bannerTexture)
           }
         }
-        this.disposeContainer(sectionObject.bannersContainer)
+        // the banner textures are shared (released above), only the meshes go
+        this.disposeContainer(sectionObject.bannersContainer, false)
       }
       if (!opts?.forRemesh) {
         this.globalBlockBuffer?.removeSection(sectionKey)
@@ -1238,7 +1349,7 @@ export class ChunkMeshManager {
       if (sectionObject.signsContainer) {
         for (const child of sectionObject.signsContainer.children) {
           const sign = child as THREE.Group & { signTexture?: THREE.Texture }
-          if (sign.signTexture) releaseSignTexture(sign.signTexture)
+          if (sign.signTexture) this.releaseBlockEntityTexture(releaseSignTexture, sign.signTexture)
         }
         this.disposeContainer(sectionObject.signsContainer, false)
       }
@@ -1786,7 +1897,10 @@ export class ChunkMeshManager {
    */
   updateSectionsVisibility(): void {
     const cameraPos = this.worldRenderer.cameraSectionPos
-    for (const [sectionKey, sectionObject] of Object.entries(this.sectionObjects)) {
+    const objects = this.sectionObjects
+    // every frame: for..in instead of Object.entries (an array per section per frame was a top main-thread allocation)
+    for (const sectionKey in objects) {
+      const sectionObject = objects[sectionKey]!
       // Don't override "Batch Chunks Display" hiding — those sections must
       // stay invisible until their chunk finishes meshing.
       if (sectionObject._waitingForChunkDisplay) {
@@ -1888,8 +2002,45 @@ class SignHeadsRenderer {
     const height = (isHanging ? 10 : 8) / 16
     const heightOffset = (isHanging ? 0 : isWall ? 4.333 : 9.333) / 16
     const textPosition = height / 2 + heightOffset
-    this.worldRendererThree.sceneOrigin.track(group)
+    // static: matrices computed once (and again when the scene origin moves), not composed every frame
+    mesh.matrixAutoUpdate = false
+    mesh.updateMatrix()
+    group.matrixAutoUpdate = false
+    this.worldRendererThree.sceneOrigin.track(group, { updateMatrix: true })
     group.position.set(position.x + 0.5, position.y + textPosition, position.z + 0.5)
     return group
   }
+}
+
+/** FNV-1a and a second multiplicative hash of a string, without allocating. */
+function hashKey(key: string, seed: number, mul: number): number {
+  let h = seed
+  for (let i = 0; i < key.length; i++) {
+    h ^= key.charCodeAt(i)
+    h = Math.imul(h, mul)
+  }
+  return h >>> 0
+}
+
+/** Order-independent hash of a set of keys: count, and sums of two independent per-key hashes (32 bits each). */
+function pushKeySetHash<T>(out: number[], items: readonly T[], keyOf?: (item: T) => string) {
+  let a = 0
+  let b = 0
+  for (const item of items) {
+    const key = keyOf ? keyOf(item) : (item as unknown as string)
+    a = (a + hashKey(key, 2_166_136_261, 16_777_619)) >>> 0
+    b = (b + hashKey(key, 0x9e_37_79_b9, 0x85_eb_ca_6b)) >>> 0
+  }
+  out.push(items.length, a, b)
+}
+
+/** Order-dependent hash of a key list (two independent 32-bit hashes). */
+function pushKeyListHash(out: number[], keys: readonly string[]) {
+  let a = 2_166_136_261
+  let b = 0x9e_37_79_b9
+  for (const key of keys) {
+    a = Math.imul(a ^ hashKey(key, 2_166_136_261, 16_777_619), 16_777_619) >>> 0
+    b = Math.imul(b ^ hashKey(key, 0x9e_37_79_b9, 0x85_eb_ca_6b), 0x85_eb_ca_6b) >>> 0
+  }
+  out.push(keys.length, a, b)
 }
