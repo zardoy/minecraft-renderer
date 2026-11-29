@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { HandScene } from './handScene'
 import * as tweenJs from '@tweenjs/tween.js'
 import { WorldBlockProvider } from 'mc-assets/dist/worldBlockProvider'
 import { BlockModel } from 'mc-assets'
@@ -97,6 +98,7 @@ export default class HoldingBlock implements IHoldingBlock {
       }
     | undefined = undefined
   cameraGroup = new THREE.Mesh()
+  private readonly handScene = new HandScene()
   armTransformGroup = new THREE.Group()
   camera = new THREE.PerspectiveCamera(70, 1, 0.05, 100)
   equipProgress = 0 // 0 = fully visible, 1 = hidden
@@ -203,6 +205,7 @@ export default class HoldingBlock implements IHoldingBlock {
     this.swingAnimator = undefined
     this.blockSwapAnimation?.switcher.forceFinish()
     this.blockSwapAnimation = undefined
+    this.handScene.dispose()
     disposeObject(this.cameraGroup, true)
     if (this.holdingBlock && this.holdingBlock !== this.playerHand) {
       disposeObject(this.holdingBlock, true)
@@ -260,9 +263,8 @@ export default class HoldingBlock implements IHoldingBlock {
 
     this.blockSwapAnimation?.switcher.update()
 
-    const scene = new THREE.Scene()
-    scene.add(this.cameraGroup)
-    const viewerSize = renderer.getSize(new THREE.Vector2())
+    const scene = this.handScene.prepare(this.cameraGroup, ambientLight, directionalLight)
+    const viewerSize = this.handScene.getViewerSize(renderer)
     const isPortrait = viewerSize.height > viewerSize.width
 
     if (isPortrait) {
@@ -280,8 +282,6 @@ export default class HoldingBlock implements IHoldingBlock {
     }
 
     this.updateCameraGroup()
-    scene.add(ambientLight.clone())
-    scene.add(directionalLight.clone())
 
     // Mirror the scene for offhand by scaling
     const { offHandDisplay } = this

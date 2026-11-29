@@ -314,6 +314,8 @@ export function loadOwnerLightTables(version: string): { emission: Uint8Array; o
 export class ClientLightOwnerSession {
   readonly worker: Worker
   gate: PublicationGate = { acceptedGeneration: 1, lastVersion: 0 }
+  /** Columns the engine relit itself because no trusted server light reached it before their blocks (reported with every step reply). */
+  fallbackRelights = 0
   readonly requiredLightBySection = new Map<string, MeshSectionLightRequirement>()
   private stepScheduled = false
   private latestEditGeneration = 0
@@ -470,6 +472,7 @@ export class ClientLightOwnerSession {
       this.lifecycle = 'ready'
     }
     if (data.type === 'stepped') {
+      if (typeof data.fallbackRelights === 'number') this.fallbackRelights = data.fallbackRelights
       if (data.publication) this.applyPublication(data.publication)
       if (data.remaining !== true && typeof data.stepGeneration === 'number') this.onOwnerIdle?.(data.stepGeneration)
     }

@@ -24,6 +24,16 @@ export function detectGpuRenderer(): string | undefined {
   return cachedRenderer ?? undefined
 }
 
+/** Renderer string of an existing context (unmasked when the browser allows it): works in a worker too. */
+export function readGpuRenderer(gl: WebGLRenderingContext | WebGL2RenderingContext): string | undefined {
+  try {
+    const info = gl.getExtension('WEBGL_debug_renderer_info')
+    return String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER) ?? '') || undefined
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Low and mid-range mobile GPUs, by renderer string: Mali-4xx / Mali-T / Mali-G below G77, Adreno below 640, PowerVR, and software
  * renderers. Newer Mali (G77+, Immortalis), Adreno 640+ and Apple GPUs keep the full defaults (Auto resolution covers the rest).
@@ -45,6 +55,11 @@ export function isWeakMobileGpu(renderer: string | undefined): boolean {
 export function weakGpuDefaults(weak: boolean) {
   return {
     sunShadows: (weak ? 'off' : 'normal') as 'off' | 'normal' | 'soft',
-    colorGrading: (weak ? 'off' : 'warm') as 'off' | 'warm' | 'cinematic' | 'vivid'
+    colorGrading: (weak ? 'off' : 'warm') as 'off' | 'warm' | 'cinematic' | 'vivid',
+    /**
+     * One mesher worker instead of two: on a Mali-G57 phone (8 cores) the second worker competed with the main thread, a 20 s walk over
+     * chunk borders ran at 21-28 FPS with 62-71 frames over 50 ms, with one worker 29-36 FPS and 28
+     */
+    rendererWorldPerformance: (weak ? 'low-energy' : 'normal') as 'low-energy' | 'normal' | 'maximum'
   }
 }

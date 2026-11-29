@@ -13,6 +13,7 @@ import {
   elemFaces,
   buildElementRotation,
   buildRotationMatrix,
+  aoLayerOffset,
   faceLightCellOffset,
   matmul3,
   matmulmat3,
@@ -172,14 +173,21 @@ function sampleChannelLightAt(world: World, pos: Vec3): { block: number; sky: nu
   return world.getChannelLightNorm(pos)
 }
 
+/**
+ * Smooth light of one face corner: the average of the face's light cell and its three neighbours in the same layer.
+ * `lightCell` (see faceLightCellOffset) picks the layer: the neighbour layer for a face on the block boundary, the block's
+ * own layer for an inset face. Sampling the neighbour layer for an inset face (a ladder in a 1x1 shaft: the opposite wall)
+ * averaged four solid cells and rendered the face black.
+ */
 function smoothChannelLightAt(
   world: World,
   cursor: Vec3,
   faceDir: [number, number, number],
+  lightCell: readonly [number, number, number],
   cornerOffset: [number, number, number],
   faceIdx: number
 ): { block: number; sky: number } {
-  const neighbor = cursor.offset(faceDir[0], faceDir[1], faceDir[2])
+  const neighbor = cursor.offset(lightCell[0], lightCell[1], lightCell[2])
   const base = sampleChannelLightAt(world, neighbor)
 
   if (!world.config.smoothLighting) {
@@ -947,9 +955,10 @@ export function renderWasmOutputToGeometry(
               const side1Dir = matmul3(globalMatrix, [dx * mask1[0], dy * mask1[1], dz * mask1[2]])
               const side2Dir = matmul3(globalMatrix, [dx * mask2[0], dy * mask2[1], dz * mask2[2]])
 
-              const cornerDirI: [number, number, number] = [Math.round(cornerDir[0]), Math.round(cornerDir[1]), Math.round(cornerDir[2])]
-              const side1DirI: [number, number, number] = [Math.round(side1Dir[0]), Math.round(side1Dir[1]), Math.round(side1Dir[2])]
-              const side2DirI: [number, number, number] = [Math.round(side2Dir[0]), Math.round(side2Dir[1]), Math.round(side2Dir[2])]
+              // AO neighbours sit in the same layer as the light cell: the block's own layer for an inset face
+              const cornerDirI = aoLayerOffset(cornerDir, faceDir, lightCell)
+              const side1DirI = aoLayerOffset(side1Dir, faceDir, lightCell)
+              const side2DirI = aoLayerOffset(side2Dir, faceDir, lightCell)
 
               const side1 = world.getBlock(cursor.offset(side1DirI[0], side1DirI[1], side1DirI[2]))
               const side2 = world.getBlock(cursor.offset(side2DirI[0], side2DirI[1], side2DirI[2]))
@@ -964,7 +973,7 @@ export function renderWasmOutputToGeometry(
 
               const cornerDirL = matmul3(globalMatrix, [dx, dy, dz])
               const cornerOffsetI: [number, number, number] = [Math.round(cornerDirL[0]), Math.round(cornerDirL[1]), Math.round(cornerDirL[2])]
-              const channels = smoothChannelLightAt(world, cursor, faceDir, cornerOffsetI, faceIdx ?? 0)
+              const channels = smoothChannelLightAt(world, cursor, faceDir, lightCell, cornerOffsetI, faceIdx ?? 0)
               skyLightNorm = channels.sky
               blockLightNorm = channels.block
             } else {

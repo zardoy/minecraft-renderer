@@ -19,6 +19,8 @@ import {
   MesherMainEvent,
   SECTION_HEIGHT
 } from '../mesher-shared/shared'
+import { sectionTrace, traceSection } from './sectionTrace'
+import { RangeSkippedSections } from './rangeSkippedSections'
 import { chunkPos } from './simpleUtils'
 import { addNewStat, MC_RENDERER_DEBUG_OVERLAY_CLASS, removeAllStats, updatePanesVisibility, updateStatText } from './ui/newStats'
 import { getPlayerStateUtils } from '../graphicsBackend/playerState'
@@ -99,6 +101,10 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
 
   // loading sections (chunks)
   sectionsWaiting = new Map<string, number>()
+  /** Columns handed to the light engine so far (compare with the engine's fallback relights in `getSectionsDebugState`) */
+  columnsIngestedForLight = 0
+  /** Remesh requests dropped for being out of the camera chunk's range, sent again when the camera chunk changes (see `RangeSkippedSections`) */
+  private readonly rangeSkipped = new RangeSkippedSections()
   /** Diagnostics: last few `addColumn` calls per chunk key (time + whether it was a light update). */
   columnLoadLog = new Map<string, Array<{ time: number; light: boolean }>>()
 
@@ -535,6 +541,7 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
   }
   private clearMesherPendingState() {
     this.sectionsWaiting.clear()
+    this.rangeSkipped.clear()
     this.columnLoadLog.clear()
     this.toWorkerMessagesQueue = {}
     this.queueAwaited = false
@@ -732,6 +739,15 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     }
     this.mesherLogReader?.workerMessageReceived(data.type, data)
     const staleOwnerGeometry = this.lightCoordinator.rejectStaleOwnerGeometry(data)
+    if (sectionTrace.enabled && data.type === 'geometry') {
+      traceSection(data.key, {
+        e: 'geometry',
+        dropped: staleOwnerGeometry,
+        indices: (data as { geometry?: { indicesCount?: number } }).geometry?.indicesCount,
+        lightVersion: data.lightPublicationVersion,
+        worker: data.workerIndex
+      })
+    }
     if (staleOwnerGeometry && data.type === 'geometry' && isClientLightTraceEnabled()) {
       recordClientLightTrace({
         phase: 'reject',
@@ -773,6 +789,10 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
       const rejectedFinish = this.lightCoordinator.consumeRejectedFinish(data.key)
       if (!this.sectionsWaiting.has(data.key)) {
         console.debug(`sectionFinished for non-outstanding section ${data.key} (viewDistance=${this.viewDistance})`)
+        if (sectionTrace.enabled) traceSection(data.key, { e: 'finished-no-request', rejectedFinish, worker: data.workerIndex })
+        // The mesher meshed this section on its own (for example after update_light) and its mesh was thrown away: no request of ours is
+        // behind it, so nothing else would ask for the covering mesh and the section stayed empty until something dirtied it again
+        if (rejectedFinish) this.lightCoordinator.maybeDispatchCoveringRemesh(data.key)
         return
       }
       this.sectionsWaiting.set(data.key, this.sectionsWaiting.get(data.key)! - 1)
@@ -780,10 +800,19 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
         this.sectionsWaiting.delete(data.key)
         // nothing in flight any more (an empty result never reaches the mesh manager, which clears it otherwise)
         this.blockChangedSections.delete(data.key)
-        if (!rejectedFinish) {
+        if (!rejectedFinish && !this.lightCoordinator.holdFinishForStaleMesh(data.key)) {
           this.lightCoordinator.forgetCovering(data.key)
           this.finishedSections[data.key] = true
         }
+      }
+      if (sectionTrace.enabled) {
+        traceSection(data.key, {
+          e: 'finished',
+          rejectedFinish,
+          waitingAfter: this.sectionsWaiting.get(data.key) ?? 0,
+          marked: !!this.finishedSections[data.key],
+          worker: data.workerIndex
+        })
       }
       if (rejectedFinish) {
         this.lightCoordinator.maybeDispatchCoveringRemesh(data.key)
@@ -966,6 +995,23 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
       this.lastViewerChunkGridZ = gridZ
       this.sendWorkers({ type: 'viewerChunkPosition', x: gridX, z: gridZ } as WorkerSend)
       this.onViewerChunkPositionChanged()
+      this.replayRangeSkippedSections()
+    }
+  }
+
+  /** Sends again the remesh requests that were dropped for being out of range and are in range of the camera's chunk now. */
+  private replayRangeSkippedSections() {
+    if (!this.workers.length || this.rangeSkipped.size === 0) return
+    const ready = this.rangeSkipped.takeInRange(
+      (x, z) => {
+        const [dx, dz] = this.getDistance(new Vec3(x, 0, z))
+        return dx <= this.viewDistance && dz <= this.viewDistance
+      },
+      (x, z) => !!this.loadedChunks[`${x},${z}`]
+    )
+    for (const section of ready) {
+      if (sectionTrace.enabled) traceSection(`${section.x},${section.y},${section.z}`, { e: 'dirty-replayed' })
+      this.setSectionDirty(new Vec3(section.x, section.y, section.z))
     }
   }
 
@@ -1149,6 +1195,7 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     } catch {}
     this.cameraCollisionBlockCache.ingestColumn(x, z, column)
     this.rendererLightCache.ingestColumn(x, z, column)
+    this.columnsIngestedForLight++
     this.lightCoordinator.session?.ingestColumn({
       chunkX: x,
       chunkZ: z,
@@ -1190,6 +1237,7 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
   removeColumn(x, z, opts?: { preserveClientLight?: boolean }) {
     this.forgetRecentBlockStates(x, z)
     delete this.loadedChunks[`${x},${z}`]
+    this.rangeSkipped.forgetColumn(x, z)
     this.columnLoadLog.delete(`${x},${z}`)
     // Cancel any pending heightmap debounce for this chunk
     const debounceKey = `${x},${z}`
@@ -1657,7 +1705,25 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
 
     const distance = this.getDistance(pos)
     // todo shouldnt we check loadedChunks instead?
-    if (!this.workers.length || distance[0] > this.viewDistance || distance[1] > this.viewDistance) return
+    if (!this.workers.length) return
+    if (distance[0] > this.viewDistance || distance[1] > this.viewDistance) {
+      if (value) {
+        const sectionHeight = this.getSectionHeight()
+        if (sectionTrace.enabled) {
+          const x = Math.floor(pos.x / 16) * 16
+          const z = Math.floor(pos.z / 16) * 16
+          traceSection(`${x},${Math.floor(pos.y / sectionHeight) * sectionHeight},${z}`, {
+            e: 'dirty-skipped',
+            distance,
+            viewerChunk: chunkPos(this.viewerChunkPosition!),
+            viewDistance: this.viewDistance,
+            columnLoaded: !!this.loadedChunks[`${x},${z}`]
+          })
+        }
+        this.rangeSkipped.add(Math.floor(pos.x / 16) * 16, Math.floor(pos.y / sectionHeight) * sectionHeight, Math.floor(pos.z / 16) * 16)
+      }
+      return
+    }
 
     // When unloading chunks (value=false) — always immediate, no throttle
     if (!value) {
@@ -1784,6 +1850,7 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     // is always dispatched to the same worker
     const hash = this.getWorkerNumber(pos, useChangeWorker && (this.mesherLogger.active || this.worldRendererConfig.dedicatedChangeWorker))
     this.sectionsWaiting.set(key, (this.sectionsWaiting.get(key) ?? 0) + 1)
+    if (sectionTrace.enabled) traceSection(key, { e: 'dirty', waiting: this.sectionsWaiting.get(key), worker: hash, value })
     this.sectionDirtyLightMeta ??= new Map()
     const { lightMeta, ownerVersions, traceIds } = this.lightCoordinator.describeDirty(pos, key)
     const dirtyMessage = {
@@ -1928,6 +1995,7 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     this.finishedChunks = {}
     this.finishedSections = {}
     this.sectionsWaiting.clear()
+    this.rangeSkipped.clear()
     this.queuedChunks.clear()
     this.blockStateModelInfo.clear()
 
