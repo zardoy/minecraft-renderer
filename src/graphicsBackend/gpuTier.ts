@@ -60,6 +60,11 @@ export function weakGpuDefaults(weak: boolean) {
      * One mesher worker instead of two: on a Mali-G57 phone (8 cores) the second worker competed with the main thread, a 20 s walk over
      * chunk borders ran at 21-28 FPS with 62-71 frames over 50 ms, with one worker 29-36 FPS and 28
      */
-    rendererWorldPerformance: (weak ? 'low-energy' : 'normal') as 'low-energy' | 'normal' | 'maximum'
+    rendererWorldPerformance: (weak ? 'low-energy' : 'normal') as 'low-energy' | 'normal' | 'maximum',
+    /**
+     * 60 FPS cap: on a Mali-G57 phone with a 90 Hz screen Chrome ran the off-thread renderer at uneven rates (up to 120 FPS at moments),
+     * every frame competing with chunk work; capped at 60 the same play looked smooth (user report, 2026-11-29)
+     */
+    frameLimit: (weak ? 60 : false) as number | false
   }
 }

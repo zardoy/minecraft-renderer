@@ -100,7 +100,7 @@ export const RENDERER_DEFAULT_OPTIONS = {
   showChunkBorders: false as boolean,
   renderEntities: true as boolean,
   renderDebug: 'basic' as 'none' | 'basic' | 'advanced',
-  frameLimit: false as number | false,
+  frameLimit: GPU_DEFAULTS.frameLimit,
   /** canvas pixel ratio: auto = at most 2x and lowered while the GPU can't keep up (phones report 3x) */
   renderResolution: 'auto' as 'auto' | 'native' | '2x' | '1.5x' | '1x',
   backgroundRendering: '20fps' as 'full' | '20fps' | '5fps',
