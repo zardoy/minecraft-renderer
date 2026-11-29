@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { sortIndicesByKeyDesc } from '../lib/utils/sortIndicesByKeyDesc'
 import {
   createLegacyMultiDrawScratch,
   detectLegacyMultiDrawCaps,
@@ -697,15 +698,11 @@ export class GlobalLegacyBuffer {
       const dz = wz - camZ
       distSq[p] = dx * dx + dy * dy + dz * dz
     }
-    const orderView = order.subarray(0, slotCount)
-    orderView.sort((a, b) => {
-      const d = distSq[b]! - distSq[a]!
-      if (d !== 0) return d
-      return a - b
-    })
+    // farthest first, ties by quad order (in place, no allocation)
+    sortIndicesByKeyDesc(order, slotCount, distSq)
 
     for (let k = 0; k < slotCount; k++) {
-      const src = orderView[k]!
+      const src = order[k]!
       const srcVertBase = (slotStart + src) * VERTS_PER_QUAD
       const dstIdxBase = (slotStart + k) * INDICES_PER_QUAD
       const tmplBase = (slotStart + src) * INDICES_PER_QUAD

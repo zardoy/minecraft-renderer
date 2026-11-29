@@ -282,6 +282,91 @@ export function extractItemTextureToCanvas(sourceTexture: THREE.Texture<HTMLImag
   return canvas
 }
 
+interface SharedItemGeometry {
+  key: string
+  geometry: THREE.BufferGeometry
+  texture: THREE.Texture
+  refs: number
+}
+
+/**
+ * 3D item geometry and texture, shared by every mesh of the same item texture region. Building one reads the pixels back from a
+ * canvas (`getImageData`) and uploads a new texture, which was a visible part of the long frames on phones: entity metadata
+ * updates, dropped items and item frames in newly loaded chunks rebuilt it every time.
+ */
+const sharedItemGeometries = new Map<string, SharedItemGeometry>()
+/** Entries no mesh uses any more, oldest first. Kept for a while so switching items back and forth does not rebuild them. */
+const unusedItemGeometries = new Set<SharedItemGeometry>()
+const MAX_UNUSED_ITEM_GEOMETRIES = 64
+
+const disposeSharedItemGeometry = (entry: SharedItemGeometry) => {
+  sharedItemGeometries.delete(entry.key)
+  unusedItemGeometries.delete(entry)
+  entry.geometry.dispose()
+  entry.texture.dispose()
+}
+
+export function acquireSharedItemGeometry(
+  sourceTexture: THREE.Texture<HTMLImageElement | ImageBitmap>,
+  textureInfo: ItemTextureInfo,
+  depth: number
+): { geometry: THREE.BufferGeometry; texture: THREE.Texture; release: () => void } {
+  const { u, v, sizeX, sizeY } = textureInfo
+  // the source image is part of the key: a texture reload keeps the texture object but replaces its image
+  const image = sourceTexture.image as object | undefined
+  const key = `${sourceTexture.uuid}|${image ? imageId(image) : 0}|${u}|${v}|${sizeX}|${sizeY}|${depth}`
+  let entry: SharedItemGeometry | undefined = sharedItemGeometries.get(key)
+  if (!entry) {
+    const canvas = extractItemTextureToCanvas(sourceTexture, textureInfo)
+    const { geometry } = create3DItemMesh(canvas, { depth })
+    const texture = new THREE.CanvasTexture(canvas)
+    texture.magFilter = THREE.NearestFilter
+    texture.minFilter = THREE.NearestFilter
+    texture.wrapS = texture.wrapT = THREE.ClampToEdgeWrapping
+    texture.flipY = false
+    texture.needsUpdate = true
+    entry = { key, geometry, texture, refs: 0 }
+    sharedItemGeometries.set(key, entry)
+  }
+  const acquired: SharedItemGeometry = entry
+  acquired.refs++
+  unusedItemGeometries.delete(acquired)
+  let released = false
+  return {
+    geometry: acquired.geometry,
+    texture: acquired.texture,
+    release() {
+      if (released) return
+      released = true
+      acquired.refs--
+      if (acquired.refs > 0 || sharedItemGeometries.get(acquired.key) !== acquired) return
+      unusedItemGeometries.add(acquired)
+      if (unusedItemGeometries.size > MAX_UNUSED_ITEM_GEOMETRIES) {
+        disposeSharedItemGeometry(unusedItemGeometries.values().next().value!)
+      }
+    }
+  }
+}
+
+/** Drops every cached item geometry that no mesh uses (for example after the textures changed). */
+export function clearUnusedItemGeometries() {
+  for (const entry of [...unusedItemGeometries]) disposeSharedItemGeometry(entry)
+}
+
+/** Number of cached item geometries, used and unused (for tests and debugging). */
+export const sharedItemGeometryCount = () => sharedItemGeometries.size
+
+const imageIds = new WeakMap<object, number>()
+let nextImageId = 1
+const imageId = (image: object) => {
+  let id = imageIds.get(image)
+  if (id === undefined) {
+    id = nextImageId++
+    imageIds.set(image, id)
+  }
+  return id
+}
+
 /**
  * Creates either a 2D or 3D item mesh based on parameters
  */
@@ -326,34 +411,26 @@ export function createItemMesh(
   if (use3D) {
     // Try to create 3D mesh
     try {
-      const canvas = extractItemTextureToCanvas(sourceTexture as THREE.Texture<HTMLImageElement | ImageBitmap>, textureInfo)
-      const { geometry } = create3DItemMesh(canvas, { depth })
+      const shared = acquireSharedItemGeometry(sourceTexture as THREE.Texture<HTMLImageElement | ImageBitmap>, textureInfo, depth)
 
-      // Create texture from canvas for the 3D mesh
-      const itemsTexture = new THREE.CanvasTexture(canvas)
-      itemsTexture.magFilter = THREE.NearestFilter
-      itemsTexture.minFilter = THREE.NearestFilter
-      itemsTexture.wrapS = itemsTexture.wrapT = THREE.ClampToEdgeWrapping
-      itemsTexture.flipY = false
-      itemsTexture.needsUpdate = true
-
+      // one material per mesh: entity lighting changes material.color per entity
       const material = new THREE.MeshStandardMaterial({
-        map: itemsTexture,
+        map: shared.texture,
         side: THREE.DoubleSide,
         transparent: true,
-        alphaTest: 0.1
+        alphaTest: 0.1,
+        // see SINGLE_PASS_NOTE in entity/entityMaterials.ts
+        forceSinglePass: true
       })
 
-      const mesh = new THREE.Mesh(geometry, material)
+      const mesh = new THREE.Mesh(shared.geometry, material)
 
       return {
         mesh,
-        itemsTexture,
+        itemsTexture: shared.texture,
         cleanup() {
-          itemsTexture.dispose()
-          geometry.dispose()
-          if (material.map) material.map.dispose()
           material.dispose()
+          shared.release()
         }
       }
     } catch (error) {
@@ -427,7 +504,8 @@ export function createItemMeshFromCanvas(canvas: HTMLCanvasElement, options: Cre
     map: colorTexture,
     side: THREE.DoubleSide,
     transparent: true,
-    alphaTest: 0.1
+    alphaTest: 0.1,
+    forceSinglePass: true
   })
 
   return new THREE.Mesh(geometry, material)
