@@ -19,7 +19,7 @@ import {
   MesherMainEvent,
   SECTION_HEIGHT
 } from '../mesher-shared/shared'
-import { sectionTrace, traceSection } from './sectionTrace'
+import { classifyRemesh, noteDirtyReason, sectionTrace, traceSection } from './sectionTrace'
 import { RangeSkippedSections } from './rangeSkippedSections'
 import { chunkPos } from './simpleUtils'
 import { addNewStat, MC_RENDERER_DEBUG_OVERLAY_CLASS, removeAllStats, updatePanesVisibility, updateStatText } from './ui/newStats'
@@ -103,6 +103,8 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
   sectionsWaiting = new Map<string, number>()
   /** Columns handed to the light engine so far (compare with the engine's fallback relights in `getSectionsDebugState`) */
   columnsIngestedForLight = 0
+  /** Why the remesh requests made right now are made (for the section trace only) */
+  private dirtyReason = 'other'
   /** Remesh requests dropped for being out of the camera chunk's range, sent again when the camera chunk changes (see `RangeSkippedSections`) */
   private readonly rangeSkipped = new RangeSkippedSections()
   /** Diagnostics: last few `addColumn` calls per chunk key (time + whether it was a light update). */
@@ -740,8 +742,11 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     this.mesherLogReader?.workerMessageReceived(data.type, data)
     const staleOwnerGeometry = this.lightCoordinator.rejectStaleOwnerGeometry(data)
     if (sectionTrace.enabled && data.type === 'geometry') {
+      const { change, because } = classifyRemesh(data.key, (data as { geometry?: Record<string, unknown> }).geometry, staleOwnerGeometry)
       traceSection(data.key, {
         e: 'geometry',
+        change,
+        because,
         dropped: staleOwnerGeometry,
         indices: (data as { geometry?: { indicesCount?: number } }).geometry?.indicesCount,
         lightVersion: data.lightPublicationVersion,
@@ -929,9 +934,11 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
 
     if (data.type === 'neighborDataArrived') {
       const sectionHeight = this.getSectionHeight()
+      this.dirtyReason = 'neighbor-data-arrived'
       for (let y = this.worldMinYRender; y < this.worldMaxYRender; y += sectionHeight) {
         this.setSectionDirty(new Vec3(data.x, y, data.z))
       }
+      this.dirtyReason = 'other'
     }
   }
 
@@ -1214,14 +1221,17 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
 
     for (let y = this.worldMinYRender; y < this.worldMaxYRender; y += sectionHeight) {
       const loc = new Vec3(x, y, z)
+      this.dirtyReason = isLightUpdate ? 'column-light-update' : 'column-own'
       this.setSectionDirty(loc)
       if (this.neighborChunkUpdates && (!isLightUpdate || this.worldRendererConfig.smoothLighting)) {
+        this.dirtyReason = isLightUpdate ? 'neighbor-of-light-update' : 'neighbor-of-new-column'
         this.setSectionDirty(loc.offset(-CHUNK_SIZE, 0, 0))
         this.setSectionDirty(loc.offset(CHUNK_SIZE, 0, 0))
         this.setSectionDirty(loc.offset(0, 0, -CHUNK_SIZE))
         this.setSectionDirty(loc.offset(0, 0, CHUNK_SIZE))
       }
     }
+    this.dirtyReason = 'other'
   }
 
   markAsLoaded(x, z) {
@@ -1736,6 +1746,12 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     const key = `${Math.floor(pos.x / CHUNK_SIZE) * CHUNK_SIZE},${Math.floor(pos.y / sectionHeight) * sectionHeight},${Math.floor(pos.z / CHUNK_SIZE) * CHUNK_SIZE}`
     // useChangeWorker is set only for block changes
     if (useChangeWorker) this.blockChangedSections.add(key)
+    if (sectionTrace.enabled) {
+      noteDirtyReason(
+        key,
+        this.lightCoordinator.nextDirtyLightMeta.lightPublicationVersion == null ? (useChangeWorker ? 'block-change' : this.dirtyReason) : 'light-publication'
+      )
+    }
 
     this.sectionDirtyLightMeta ??= new Map()
     if (this.lightCoordinator.nextDirtyLightMeta.lightPublicationVersion != null) {
