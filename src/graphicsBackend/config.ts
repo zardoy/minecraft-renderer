@@ -15,6 +15,8 @@ export const defaultWorldRendererConfig = {
 
   // Debug settings
   showChunkBorders: false,
+  /** Per-section meshing trace and remesh counters from the first mesh on (`getSectionsDebugState`); costs a checksum per mesh. */
+  debugSectionTrace: false,
   enableDebugOverlay: false,
   debugWasmPerf: false,
   debugModelVariant: undefined as undefined | number[],
@@ -62,6 +64,11 @@ export const defaultWorldRendererConfig = {
    * everywhere), so singleplayer looks fullbright with this on until the generator computes real light.
    */
   trustColumnLight: true,
+  /**
+   * The mesher answers `unchanged` (no arrays) when a remesh comes out identical to the mesh the section shows, so the renderer skips the
+   * transfer, the buffer rebuild and the GPU upload. About 45% of remeshes while walking are identical. Off = every remesh is sent in full.
+   */
+  mesherUnchangedReplies: true,
 
   // Rendering engine settings
   /** Face shading: vanilla Minecraft vs higher-contrast client look */

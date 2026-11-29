@@ -5,7 +5,7 @@
  * and off-thread implementations.
  */
 
-import { getSectionTrace, setSectionTraceEnabled } from '../lib/sectionTrace'
+import { getInstalledSignatures, getRemeshStats, getSectionSignatures, getSectionTrace, setSectionTraceEnabled } from '../lib/sectionTrace'
 import * as THREE from 'three'
 import { Vec3 } from 'vec3'
 import type { GraphicsBackend, GraphicsInitOptions, DisplayWorldOptions, UpdateCameraOptions } from '../graphicsBackend'
@@ -100,6 +100,15 @@ export const getBackendMethods = (worldRenderer: WorldRendererThree): any => {
       setSectionTraceEnabled(enabled)
     },
     /**
+     * Debug: remeshes every loaded section in full from the mesher's current data and returns how many it asked for. With the trace on,
+     * compare `signatures` before and after: a section whose mesh changes was showing a stale mesh.
+     */
+    remeshAllSectionsForDebug() {
+      const keys = Object.keys(worldRenderer.finishedSections)
+      for (const key of keys) worldRenderer.requestFullGeometry(key)
+      return keys.length
+    },
+    /**
      * Per section (not per column): which sections have a mesh in the scene, which count as finished, which still wait for the mesher, and the
      * trace of recent events per section when it is on. A section with terrain but no mesh that is neither waiting nor finished is a hole.
      */
@@ -109,6 +118,24 @@ export const getBackendMethods = (worldRenderer: WorldRendererThree): any => {
         finished: Object.keys(worldRenderer.finishedSections),
         waiting: [...worldRenderer.sectionsWaiting.entries()],
         trace: getSectionTrace(),
+        // every mesh after the first of a section: identical to the previous one, only shading changed, or geometry changed; by what asked for it
+        remesh: getRemeshStats(),
+        // checksum of the newest mesh per section (with the trace on): same replay, same world -> same checksums
+        signatures: getSectionSignatures(),
+        // checksum of the mesh each section shows (installed), for the stale check after remeshAllSectionsForDebug
+        installedSignatures: getInstalledSignatures(),
+        // render side: time handling mesher results (new sections install here) and installing buffered remeshes
+        renderSide: {
+          handleMs: Math.round(worldRenderer.workerCustomHandleTime),
+          flushMs: Math.round(worldRenderer.sectionFlushMs),
+          geometryMB: +(worldRenderer.geometryBytes.received / 1e6).toFixed(1),
+          skippedMB: +(worldRenderer.geometryBytes.skipped / 1e6).toFixed(1)
+        },
+        // time the mesher workers spent on the sections they finished
+        mesherWork: {
+          sections: worldRenderer.workersProcessAverageTimeCount,
+          ms: Math.round(worldRenderer.workersProcessAverageTime * worldRenderer.workersProcessAverageTimeCount)
+        },
         // light engine: relights it did itself (no trusted server light before the blocks), publications so far, columns it was given
         lightEngine: {
           fallbackRelights: worldRenderer.lightCoordinator.session?.fallbackRelights ?? null,

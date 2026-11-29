@@ -540,3 +540,61 @@ describe('pending bypass', () => {
     renderer.chunkMeshManager.dispose()
   })
 })
+
+describe('mesher unchanged replies', () => {
+  test('an unchanged reply keeps the mesh the section shows (no rebuild)', () => {
+    const renderer = createWorldRendererThree()
+    loadColumn(renderer, 0, 0)
+    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', geometry: makeSolidGeometry('0,64,0'), geometryId: 41 })
+    const shown = renderer.sectionObjects['0,64,0']
+    expect(shown).toBeDefined()
+    expect(renderer.installedGeometryIds.get('0,64,0')).toBe(41)
+    const requestFull = vi.spyOn(renderer, 'requestFullGeometry').mockImplementation(() => {})
+
+    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', unchanged: true, sameAs: 41 } as never)
+    flushPendingGeometry(renderer)
+
+    expect(renderer.sectionObjects['0,64,0']).toBe(shown)
+    expect(requestFull).not.toHaveBeenCalled()
+    renderer.chunkMeshManager.dispose()
+  })
+
+  test('an unchanged reply about a mesh that is not the one shown asks for the full mesh', () => {
+    const renderer = createWorldRendererThree()
+    loadColumn(renderer, 0, 0)
+    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', geometry: makeSolidGeometry('0,64,0'), geometryId: 41 })
+    const requestFull = vi.spyOn(renderer, 'requestFullGeometry').mockImplementation(() => {})
+
+    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', unchanged: true, sameAs: 40 } as never)
+    expect(requestFull).toHaveBeenCalledWith('0,64,0')
+    renderer.chunkMeshManager.dispose()
+  })
+
+  test('an unchanged reply while a newer mesh is buffered asks for the full mesh', () => {
+    const renderer = createWorldRendererThree()
+    loadColumn(renderer, 0, 0)
+    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', geometry: makeSolidGeometry('0,64,0'), geometryId: 41 })
+    // an existing section's next mesh is buffered until the group flush
+    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', geometry: makeEmptyGeometry('0,64,0', ALL_OPEN), geometryId: 42 })
+    const requestFull = vi.spyOn(renderer, 'requestFullGeometry').mockImplementation(() => {})
+    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', unchanged: true, sameAs: 41 } as never)
+    expect(requestFull).toHaveBeenCalledWith('0,64,0')
+    renderer.chunkMeshManager.dispose()
+  })
+
+  test('the installed id follows the group flush and is forgotten with the column', () => {
+    const renderer = createWorldRendererThree()
+    loadColumn(renderer, 0, 0)
+    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', geometry: makeSolidGeometry('0,64,0'), geometryId: 41 })
+    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', geometry: makeEmptyGeometry('0,64,0', ALL_OPEN), geometryId: 42 })
+    expect(renderer.installedGeometryIds.get('0,64,0')).toBe(41)
+    flushPendingGeometry(renderer)
+    expect(renderer.installedGeometryIds.get('0,64,0')).toBe(42)
+    // a mesh without an id (legacy mesher): the next one must come in full
+    renderer.handleWorkerMessage({ type: 'geometry', key: '0,80,0', geometry: makeSolidGeometry('0,80,0') })
+    expect(renderer.installedGeometryIds.has('0,80,0')).toBe(false)
+    renderer.removeColumn(0, 0)
+    expect(renderer.installedGeometryIds.size).toBe(0)
+    renderer.chunkMeshManager.dispose()
+  })
+})

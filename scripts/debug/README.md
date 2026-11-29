@@ -46,3 +46,12 @@ Events of a section, oldest first (each has a time `t` in ms of the renderer's c
 - A mesh the mesher made on its own, dropped for an older world generation, with the replacement never requested.
 - Requests dropped by the view distance guard while the camera's chunk was one step off, never sent again.
 - Not a bug: at render distance 1 chunks two steps away are not loaded (a tree canopy can float where its trunk is in an unloaded chunk).
+
+## 4. Count wasted remeshes and stale meshes
+
+- `debugSectionTrace: true` in the renderer config turns the trace on from the first mesh (the off-thread renderer can't read the page URL).
+- `getSectionsDebugState().remesh` counts every mesh after a section's first one as `identical`, `shading` (only light/AO changed) or
+  `geometry`, by what asked for it (`byReason`), and `unchangedReplies` (the mesher answered `unchanged` instead of resending the same mesh).
+  `renderSide` has the geometry megabytes received and skipped and the time spent installing meshes; `mesherWork` the mesher time.
+- Stale check: save `installedSignatures` (a checksum of the mesh each section shows), call `remeshAllSectionsForDebug()`, wait until meshing
+  settles and compare again. A section whose checksum changed was showing a mesh that no longer matches its data.

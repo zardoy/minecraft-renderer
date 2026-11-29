@@ -19,7 +19,7 @@ import {
   MesherMainEvent,
   SECTION_HEIGHT
 } from '../mesher-shared/shared'
-import { sectionTrace, traceSection } from './sectionTrace'
+import { classifyRemesh, classifyUnchangedRemesh, noteDirtyReason, sectionTrace, setSectionTraceEnabled, traceSection } from './sectionTrace'
 import { RangeSkippedSections } from './rangeSkippedSections'
 import { chunkPos } from './simpleUtils'
 import { addNewStat, MC_RENDERER_DEBUG_OVERLAY_CLASS, removeAllStats, updatePanesVisibility, updateStatText } from './ui/newStats'
@@ -103,6 +103,8 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
   sectionsWaiting = new Map<string, number>()
   /** Columns handed to the light engine so far (compare with the engine's fallback relights in `getSectionsDebugState`) */
   columnsIngestedForLight = 0
+  /** Why the remesh requests made right now are made (for the section trace only) */
+  private dirtyReason = 'other'
   /** Remesh requests dropped for being out of the camera chunk's range, sent again when the camera chunk changes (see `RangeSkippedSections`) */
   private readonly rangeSkipped = new RangeSkippedSections()
   /** Diagnostics: last few `addColumn` calls per chunk key (time + whether it was a light update). */
@@ -205,6 +207,13 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
    */
   readonly blockChangedSections = new Set<string>()
   /**
+   * Id of the mesher geometry each section shows. Sent with every remesh request, so the mesher can answer `unchanged` instead of the same
+   * mesh again (`mesherUnchangedReplies`).
+   */
+  readonly installedGeometryIds = new Map<string, number>()
+  /** sections whose next mesh must come in full (an `unchanged` reply did not match what is shown) */
+  private readonly forceGeometrySections = new Set<string>()
+  /**
    * State last applied per block position, for recent changes only (bounded). The server confirming a block the client already placed or
    * broke sets the same state again a few ms later; re-meshing for it doubled the work of every placement. Cleared for a column when its
    * data is replaced or unloaded.
@@ -264,6 +273,8 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
   backendInfoReport = '-'
   chunksFullInfo = '-'
   workerCustomHandleTime = 0
+  /** geometry array bytes received from the mesher, and not sent because the mesh was unchanged (debug stat) */
+  readonly geometryBytes = { received: 0, skipped: 0 }
 
   get version() {
     return this.displayOptions.version
@@ -285,6 +296,7 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     this.playerStateReactive = displayOptions.playerStateReactive!
     this.playerStateUtils = getPlayerStateUtils(this.playerStateReactive)
     this.reactiveState = displayOptions.rendererState!
+    if (this.worldRendererConfig.debugSectionTrace) setSectionTraceEnabled(true)
     maybeEnableClientLightTraceFromLocation()
     if (isClientLightTraceEnabled()) bumpClientLightTraceSessionEpoch()
     setClientLightTraceConfigListener(() => {
@@ -552,6 +564,8 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     this.sectionDirtyPendingArgs.clear()
     this.sectionDirtyLightMeta.clear()
     this.blockChangedSections.clear()
+    this.installedGeometryIds.clear()
+    this.forceGeometrySections.clear()
     this.recentBlockStates.clear()
     this.lightCoordinator.clearPendingMesherState()
     this.reactiveState.world.mesherWork = false
@@ -740,8 +754,13 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     this.mesherLogReader?.workerMessageReceived(data.type, data)
     const staleOwnerGeometry = this.lightCoordinator.rejectStaleOwnerGeometry(data)
     if (sectionTrace.enabled && data.type === 'geometry') {
+      const { change, because } = (data as { unchanged?: boolean }).unchanged
+        ? classifyUnchangedRemesh(data.key, staleOwnerGeometry)
+        : classifyRemesh(data.key, (data as { geometry?: Record<string, unknown> }).geometry, staleOwnerGeometry)
       traceSection(data.key, {
         e: 'geometry',
+        change,
+        because,
         dropped: staleOwnerGeometry,
         indices: (data as { geometry?: { indicesCount?: number } }).geometry?.indicesCount,
         lightVersion: data.lightPublicationVersion,
@@ -780,6 +799,8 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
       this.logWorkerWork(() => `-> ${data.workerIndex} geometry ${data.key} ${JSON.stringify({ dataSize: JSON.stringify(data).length })}`)
       this.geometryReceiveCount[data.workerIndex] ??= 0
       this.geometryReceiveCount[data.workerIndex]++
+      const { bytes, unchanged } = data as { bytes?: number; unchanged?: boolean }
+      if (typeof bytes === 'number') this.geometryBytes[unchanged ? 'skipped' : 'received'] += bytes
       const chunkCoords = data.key.split(',').map(Number)
       this.lastChunkDistance = Math.max(...this.getDistance(new Vec3(chunkCoords[0], 0, chunkCoords[2])))
     }
@@ -929,9 +950,11 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
 
     if (data.type === 'neighborDataArrived') {
       const sectionHeight = this.getSectionHeight()
+      this.dirtyReason = 'neighbor-data-arrived'
       for (let y = this.worldMinYRender; y < this.worldMaxYRender; y += sectionHeight) {
         this.setSectionDirty(new Vec3(data.x, y, data.z))
       }
+      this.dirtyReason = 'other'
     }
   }
 
@@ -1214,14 +1237,17 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
 
     for (let y = this.worldMinYRender; y < this.worldMaxYRender; y += sectionHeight) {
       const loc = new Vec3(x, y, z)
+      this.dirtyReason = isLightUpdate ? 'column-light-update' : 'column-own'
       this.setSectionDirty(loc)
       if (this.neighborChunkUpdates && (!isLightUpdate || this.worldRendererConfig.smoothLighting)) {
+        this.dirtyReason = isLightUpdate ? 'neighbor-of-light-update' : 'neighbor-of-new-column'
         this.setSectionDirty(loc.offset(-CHUNK_SIZE, 0, 0))
         this.setSectionDirty(loc.offset(CHUNK_SIZE, 0, 0))
         this.setSectionDirty(loc.offset(0, 0, -CHUNK_SIZE))
         this.setSectionDirty(loc.offset(0, 0, CHUNK_SIZE))
       }
     }
+    this.dirtyReason = 'other'
   }
 
   markAsLoaded(x, z) {
@@ -1257,6 +1283,12 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     }
     for (const key of this.blockChangedSections) {
       if (key.startsWith(`${x},`) && key.endsWith(`,${z}`)) this.blockChangedSections.delete(key)
+    }
+    for (const key of this.installedGeometryIds.keys()) {
+      if (key.startsWith(`${x},`) && key.endsWith(`,${z}`)) this.installedGeometryIds.delete(key)
+    }
+    for (const key of this.forceGeometrySections) {
+      if (key.startsWith(`${x},`) && key.endsWith(`,${z}`)) this.forceGeometrySections.delete(key)
     }
     for (let i = 0; i < this.workers.length; i++) {
       this.toWorkerMessagesQueue[i] ??= []
@@ -1736,6 +1768,12 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     const key = `${Math.floor(pos.x / CHUNK_SIZE) * CHUNK_SIZE},${Math.floor(pos.y / sectionHeight) * sectionHeight},${Math.floor(pos.z / CHUNK_SIZE) * CHUNK_SIZE}`
     // useChangeWorker is set only for block changes
     if (useChangeWorker) this.blockChangedSections.add(key)
+    if (sectionTrace.enabled) {
+      noteDirtyReason(
+        key,
+        this.lightCoordinator.nextDirtyLightMeta.lightPublicationVersion == null ? (useChangeWorker ? 'block-change' : this.dirtyReason) : 'light-publication'
+      )
+    }
 
     this.sectionDirtyLightMeta ??= new Map()
     if (this.lightCoordinator.nextDirtyLightMeta.lightPublicationVersion != null) {
@@ -1777,6 +1815,17 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
 
       this.openSectionDirtyWindow(key)
     }
+  }
+
+  /**
+   * The mesher said a section's mesh is unchanged, but the mesh it compared with is not the one shown (it was replaced or dropped meanwhile):
+   * ask for the full mesh again.
+   */
+  requestFullGeometry(key: string) {
+    const [x, y, z] = key.split(',').map(Number)
+    if (!this.loadedChunks[`${x},${z}`]) return
+    this.forceGeometrySections.add(key)
+    this._dispatchDirtyImmediate(new Vec3(x!, y!, z!), true, false)
   }
 
   /** the column's blocks were replaced (new chunk data) or unloaded: a later change to the same state must be applied again */
@@ -1867,6 +1916,12 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
           }
         : {}),
       ...ownerVersions,
+      ...(value && this.worldRendererConfig.mesherUnchangedReplies
+        ? {
+            installedGeometryId: this.installedGeometryIds.get(key) ?? null,
+            ...(this.forceGeometrySections.delete(key) ? { forceGeometry: true as const } : {})
+          }
+        : {}),
       ...(this.lightCoordinator.nextDirtyUrgent ? { urgent: true as const } : {}),
       ...(traceIds
         ? {
@@ -1972,6 +2027,8 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     this.sectionDirtyPendingArgs.clear()
     this.sectionDirtyLightMeta.clear()
     this.blockChangedSections.clear()
+    this.installedGeometryIds.clear()
+    this.forceGeometrySections.clear()
     this.recentBlockStates.clear()
 
     setClientLightTraceConfigListener(undefined)

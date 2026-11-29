@@ -1,5 +1,5 @@
 import { Vec3 } from 'vec3'
-import { sectionTrace, traceSection } from '../../lib/sectionTrace'
+import { noteDirtyReason, sectionTrace, traceSection } from '../../lib/sectionTrace'
 import type { WorldRendererConfig } from '../../graphicsBackend/config'
 import type { PlayerStateReactive } from '../../playerState/playerState'
 import type { MesherMainEvent } from '../../mesher-shared/shared'
@@ -397,6 +397,7 @@ export class ClientLightCoordinator {
       if (sectionTrace.enabled) traceSection(key, { e: 'covering-skipped', requiredVersion: required.requiredVersion })
       return
     }
+    if (sectionTrace.enabled) noteDirtyReason(key, 'light-covering')
     const replacement = coveringReplacementForReject({ accepted: false, required })
     const [x, y, z] = key.split(',').map(Number)
     if (replacement && Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z) && this.host.loadedChunks[`${x},${z}`]) {
