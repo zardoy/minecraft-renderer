@@ -5,7 +5,7 @@
  * and off-thread implementations.
  */
 
-import { getRemeshStats, getSectionTrace, setSectionTraceEnabled } from '../lib/sectionTrace'
+import { getRemeshStats, getSectionSignatures, getSectionTrace, setSectionTraceEnabled } from '../lib/sectionTrace'
 import * as THREE from 'three'
 import { Vec3 } from 'vec3'
 import type { GraphicsBackend, GraphicsInitOptions, DisplayWorldOptions, UpdateCameraOptions } from '../graphicsBackend'
@@ -111,6 +111,13 @@ export const getBackendMethods = (worldRenderer: WorldRendererThree): any => {
         trace: getSectionTrace(),
         // every mesh after the first of a section: identical to the previous one, only shading changed, or geometry changed; by what asked for it
         remesh: getRemeshStats(),
+        // checksum of the newest mesh per section (with the trace on): same replay, same world -> same checksums
+        signatures: getSectionSignatures(),
+        // time the mesher workers spent on the sections they finished
+        mesherWork: {
+          sections: worldRenderer.workersProcessAverageTimeCount,
+          ms: Math.round(worldRenderer.workersProcessAverageTime * worldRenderer.workersProcessAverageTimeCount)
+        },
         // light engine: relights it did itself (no trusted server light before the blocks), publications so far, columns it was given
         lightEngine: {
           fallbackRelights: worldRenderer.lightCoordinator.session?.fallbackRelights ?? null,

@@ -119,6 +119,10 @@ export const classifyRemesh = (key: string, geometry: GeometryLike | undefined, 
 
 export const getRemeshStats = () => ({ ...remeshCounts, byReason: Object.fromEntries(remeshByReason) })
 
+/** Checksum of the newest mesh of each section ("geometry:shading"), to check that two runs of the same replay end with the same world. */
+export const getSectionSignatures = (): Record<string, string> =>
+  Object.fromEntries([...lastSignature].map(([key, signature]) => [key, `${signature.geometry.toString(36)}:${signature.shading.toString(36)}`]))
+
 export const resetRemeshStats = () => {
   lastSignature.clear()
   requestedBecause.clear()
