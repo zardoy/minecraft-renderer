@@ -108,7 +108,13 @@ export const getBackendMethods = (worldRenderer: WorldRendererThree): any => {
         meshed: Object.keys(worldRenderer.sectionObjects),
         finished: Object.keys(worldRenderer.finishedSections),
         waiting: [...worldRenderer.sectionsWaiting.entries()],
-        trace: getSectionTrace()
+        trace: getSectionTrace(),
+        // light engine: relights it did itself (no trusted server light before the blocks), publications so far, columns it was given
+        lightEngine: {
+          fallbackRelights: worldRenderer.lightCoordinator.session?.fallbackRelights ?? null,
+          publicationVersion: worldRenderer.lightCoordinator.session?.gate.lastVersion ?? null,
+          columnsIngested: worldRenderer.columnsIngestedForLight
+        }
       }
     },
     getChunksDebugState() {

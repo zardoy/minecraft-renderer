@@ -100,6 +100,8 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
 
   // loading sections (chunks)
   sectionsWaiting = new Map<string, number>()
+  /** Columns handed to the light engine so far (compare with the engine's fallback relights in `getSectionsDebugState`) */
+  columnsIngestedForLight = 0
   /** Remesh requests dropped for being out of the camera chunk's range, sent again when the camera chunk changes (see `RangeSkippedSections`) */
   private readonly rangeSkipped = new RangeSkippedSections()
   /** Diagnostics: last few `addColumn` calls per chunk key (time + whether it was a light update). */
@@ -1182,6 +1184,7 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     } catch {}
     this.cameraCollisionBlockCache.ingestColumn(x, z, column)
     this.rendererLightCache.ingestColumn(x, z, column)
+    this.columnsIngestedForLight++
     this.lightCoordinator.session?.ingestColumn({
       chunkX: x,
       chunkZ: z,
