@@ -57,19 +57,24 @@ export class ShaderWarmup {
     this.materials.push(nameTagSprite, nameTagFixed)
     this.group.add(new THREE.Sprite(nameTagSprite), new THREE.Mesh(this.geometry, nameTagFixed))
     for (const receiveShadow of [false, true]) {
-      // player skins: opaque layers with alpha test, the biased ones with the log depth patch (createPlayerObject.ts)
-      const player = new PlayerObject()
-      configurePlayerSkinMaterials(player)
-      player.skin.map = this.texture
-      player.cape.visible = false
-      player.elytra.visible = false
+      // player skins: opaque layers with alpha test, the biased ones with the log depth patch (createPlayerObject.ts). Both with the skin
+      // texture and without: a player that comes into view is drawn before its skin has loaded (that variant compiled 50-65 ms on a
+      // Mali-G57 every time a player appeared, and was released again when the player left)
+      const players = [true, false].map(withSkin => {
+        const player = new PlayerObject()
+        configurePlayerSkinMaterials(player)
+        if (withSkin) player.skin.map = this.texture
+        player.cape.visible = false
+        player.elytra.visible = false
+        return player
+      })
       // mobs and armour: skinned meshes
       const mob = new THREE.SkinnedMesh(this.skinnedGeometry, createEntityMaterial())
       ;(mob.material as THREE.MeshLambertMaterial).map = this.texture
       const bone = new THREE.Bone()
       mob.add(bone)
       mob.bind(new THREE.Skeleton([bone]))
-      for (const object of [player, mob]) {
+      for (const object of [...players, mob]) {
         object.traverse(child => {
           child.receiveShadow = receiveShadow
           child.castShadow = receiveShadow
