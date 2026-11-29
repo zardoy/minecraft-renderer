@@ -36,6 +36,7 @@ Events of a section, oldest first (each has a time `t` in ms of the renderer's c
 | `geometry`            | a mesh came back (`dropped: true` = the light coordinator threw it away, `indices` = its size)                     |
 | `rejected`            | why a mesh was dropped: what the section requires (`required`) against what the mesh carries (`mesh`)              |
 | `covering`            | the renderer decided whether to ask for a replacement mesh (`dispatch`)                                            |
+| `covering-skipped`    | not asked again: the replacement for this same light requirement already came back short and a mesh is shown       |
 | `finished`            | the mesher answered a request (`waitingAfter`, `marked` = the section now counts as finished)                      |
 | `finished-no-request` | an answer arrived with nothing in flight (the mesher meshed the section on its own)                                |
 
