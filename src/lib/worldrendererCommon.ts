@@ -18,6 +18,7 @@ import {
   MesherMainEvent,
   SECTION_HEIGHT
 } from '../mesher-shared/shared'
+import { RangeSkippedSections } from './rangeSkippedSections'
 import { chunkPos } from './simpleUtils'
 import { addNewStat, MC_RENDERER_DEBUG_OVERLAY_CLASS, removeAllStats, updatePanesVisibility, updateStatText } from './ui/newStats'
 import { getPlayerStateUtils } from '../graphicsBackend/playerState'
@@ -98,6 +99,8 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
 
   // loading sections (chunks)
   sectionsWaiting = new Map<string, number>()
+  /** Remesh requests dropped for being out of the camera chunk's range, sent again when the camera chunk changes (see `RangeSkippedSections`) */
+  private readonly rangeSkipped = new RangeSkippedSections()
   /** Diagnostics: last few `addColumn` calls per chunk key (time + whether it was a light update). */
   columnLoadLog = new Map<string, Array<{ time: number; light: boolean }>>()
 
@@ -528,6 +531,7 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
   }
   private clearMesherPendingState() {
     this.sectionsWaiting.clear()
+    this.rangeSkipped.clear()
     this.columnLoadLog.clear()
     this.toWorkerMessagesQueue = {}
     this.queueAwaited = false
@@ -763,6 +767,9 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
       const rejectedFinish = this.lightCoordinator.consumeRejectedFinish(data.key)
       if (!this.sectionsWaiting.has(data.key)) {
         console.debug(`sectionFinished for non-outstanding section ${data.key} (viewDistance=${this.viewDistance})`)
+        // The mesher meshed this section on its own (for example after update_light) and its mesh was thrown away: no request of ours is
+        // behind it, so nothing else would ask for the covering mesh and the section stayed empty until something dirtied it again
+        if (rejectedFinish) this.lightCoordinator.maybeDispatchCoveringRemesh(data.key)
         return
       }
       this.sectionsWaiting.set(data.key, this.sectionsWaiting.get(data.key)! - 1)
@@ -770,7 +777,7 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
         this.sectionsWaiting.delete(data.key)
         // nothing in flight any more (an empty result never reaches the mesh manager, which clears it otherwise)
         this.blockChangedSections.delete(data.key)
-        if (!rejectedFinish) {
+        if (!rejectedFinish && !this.lightCoordinator.holdFinishForStaleMesh(data.key)) {
           this.lightCoordinator.forgetCovering(data.key)
           this.finishedSections[data.key] = true
         }
@@ -956,7 +963,21 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
       this.lastViewerChunkGridZ = gridZ
       this.sendWorkers({ type: 'viewerChunkPosition', x: gridX, z: gridZ } as WorkerSend)
       this.onViewerChunkPositionChanged()
+      this.replayRangeSkippedSections()
     }
+  }
+
+  /** Sends again the remesh requests that were dropped for being out of range and are in range of the camera's chunk now. */
+  private replayRangeSkippedSections() {
+    if (!this.workers.length || this.rangeSkipped.size === 0) return
+    const ready = this.rangeSkipped.takeInRange(
+      (x, z) => {
+        const [dx, dz] = this.getDistance(new Vec3(x, 0, z))
+        return dx <= this.viewDistance && dz <= this.viewDistance
+      },
+      (x, z) => !!this.loadedChunks[`${x},${z}`]
+    )
+    for (const section of ready) this.setSectionDirty(new Vec3(section.x, section.y, section.z))
   }
 
   /**
@@ -1178,6 +1199,7 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
 
   removeColumn(x, z, opts?: { preserveClientLight?: boolean }) {
     delete this.loadedChunks[`${x},${z}`]
+    this.rangeSkipped.forgetColumn(x, z)
     this.columnLoadLog.delete(`${x},${z}`)
     // Cancel any pending heightmap debounce for this chunk
     const debounceKey = `${x},${z}`
@@ -1638,7 +1660,14 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
 
     const distance = this.getDistance(pos)
     // todo shouldnt we check loadedChunks instead?
-    if (!this.workers.length || distance[0] > this.viewDistance || distance[1] > this.viewDistance) return
+    if (!this.workers.length) return
+    if (distance[0] > this.viewDistance || distance[1] > this.viewDistance) {
+      if (value) {
+        const sectionHeight = this.getSectionHeight()
+        this.rangeSkipped.add(Math.floor(pos.x / 16) * 16, Math.floor(pos.y / sectionHeight) * sectionHeight, Math.floor(pos.z / 16) * 16)
+      }
+      return
+    }
 
     // When unloading chunks (value=false) — always immediate, no throttle
     if (!value) {
@@ -1899,6 +1928,7 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     this.finishedChunks = {}
     this.finishedSections = {}
     this.sectionsWaiting.clear()
+    this.rangeSkipped.clear()
     this.queuedChunks.clear()
     this.blockStateModelInfo.clear()
 

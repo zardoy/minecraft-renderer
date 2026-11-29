@@ -26,6 +26,8 @@ import {
 import {
   INITIAL_TOPOLOGY_REVISION,
   isOwnerGeometryLightStale,
+  isRejectedOnlyForStaleLight,
+  MAX_DROPPED_STALE_MESHES_PER_SECTION,
   nextTopologyRevision,
   shouldDispatchCoveringRemesh,
   validateMeshResultVersions,
@@ -84,6 +86,12 @@ export class ClientLightCoordinator {
   readonly pendingTopologyBySection = new Map<string, number>()
   readonly pendingCoveringBySection = new Map<string, MeshSectionLightRequirement>()
   readonly rejectedFinishedBySection = new Map<string, number>()
+  /** Light-stale meshes thrown away in a row per section, reset by a mesh with fresh enough light. */
+  readonly droppedStaleMeshesBySection = new Map<string, number>()
+  /** Sections whose last mesh was thrown away as stale and that have shown no mesh since: they must not count as finished. */
+  readonly unshownStaleSections = new Set<string>()
+  /** Messages whose stale light is accepted on purpose (see `MAX_DROPPED_STALE_MESHES_PER_SECTION`), so later checks of the same message agree. */
+  private readonly shownAnywayMeshes = new WeakSet<object>()
   /** Stamp applied to the next dirty dispatch; set only while a publication is being turned into remeshes. */
   nextDirtyLightMeta: DirtyLightMeta = {}
   /** Dispatch the next dirty message ahead of the bulk queue. */
@@ -217,6 +225,8 @@ export class ClientLightCoordinator {
     this.pendingCoveringBySection.clear()
     this.pendingTopologyBySection.clear()
     this.rejectedFinishedBySection.clear()
+    this.droppedStaleMeshesBySection.clear()
+    this.unshownStaleSections.clear()
     this.interactiveSections.clear()
   }
 
@@ -285,38 +295,56 @@ export class ClientLightCoordinator {
     return this.columnIncarnationByColumn.get(columnKey) ?? 1
   }
 
+  private acceptanceInputs(data: OwnerGeometryEvent) {
+    const ownerManaged = this.session?.isReady === true || this.fence.rejectStaleOwnerMeshes
+    const required = data.key ? this.session?.requiredLightForSection(data.key) : undefined
+    const [x, , z] = (data.key ?? '').split(',').map(Number)
+    const mesh = {
+      worldGeneration: data.worldGeneration,
+      lightPublicationVersion: data.lightPublicationVersion,
+      topologyRevision: data.topologyRevision,
+      sessionEpoch: data.sessionEpoch,
+      columnIncarnation: data.columnIncarnation,
+      hadErrors: data.hadErrors ?? data.geometry?.hadErrors,
+      meshMode: data.meshMode
+    }
+    const opts = {
+      ownerManaged,
+      sessionEpoch: this.fence.sessionEpoch,
+      columnIncarnation: Number.isFinite(x) && Number.isFinite(z) ? this.columnIncarnationFor(`${x},${z}`) : undefined
+    }
+    return { ownerManaged, required, mesh, opts }
+  }
+
   evaluateOwnerGeometry(data: OwnerGeometryEvent): { accepted: boolean; keepCovering: boolean } {
     if (data.type !== 'geometry') return { accepted: true, keepCovering: false }
-    const ownerManaged = this.session?.isReady === true || this.fence.rejectStaleOwnerMeshes
+    if (this.shownAnywayMeshes.has(data)) return { accepted: true, keepCovering: true }
+    const { ownerManaged, required, mesh, opts } = this.acceptanceInputs(data)
     if (!ownerManaged && this.session == null) return { accepted: true, keepCovering: false }
     if (data.key) {
       const versions = validateMeshResultVersions({ ...data, key: data.key })
       if (!versions.ok && this.session?.isReady) return { accepted: false, keepCovering: false }
     }
-    const required = data.key ? this.session?.requiredLightForSection(data.key) : undefined
-    const [x, , z] = (data.key ?? '').split(',').map(Number)
-    const accepted = shouldAcceptMeshGeometry(
-      {
-        worldGeneration: data.worldGeneration,
-        lightPublicationVersion: data.lightPublicationVersion,
-        topologyRevision: data.topologyRevision,
-        sessionEpoch: data.sessionEpoch,
-        columnIncarnation: data.columnIncarnation,
-        hadErrors: data.hadErrors ?? data.geometry?.hadErrors,
-        meshMode: data.meshMode
-      },
-      this.session?.gate ?? { acceptedGeneration: 1, lastVersion: 0 },
-      required,
-      {
-        ownerManaged,
-        sessionEpoch: this.fence.sessionEpoch,
-        columnIncarnation: Number.isFinite(x) && Number.isFinite(z) ? this.columnIncarnationFor(`${x},${z}`) : undefined
-      }
-    )
+    const accepted = shouldAcceptMeshGeometry(mesh, this.session?.gate ?? { acceptedGeneration: 1, lastVersion: 0 }, required, opts)
     return {
       accepted,
       keepCovering: accepted && isOwnerGeometryLightStale(data, required)
     }
+  }
+
+  /**
+   * True when a mesh refused for stale light is shown anyway because the section already lost `MAX_DROPPED_STALE_MESHES_PER_SECTION` in
+   * a row. Called once per geometry message. A mesh refused for any other reason (other session, column, edit revision, mesher error) is
+   * never shown.
+   */
+  private shouldShowStaleMeshAnyway(data: OwnerGeometryEvent): boolean {
+    if (!data.key) return false
+    const { required, mesh, opts } = this.acceptanceInputs(data)
+    if (!isRejectedOnlyForStaleLight(mesh, required, opts)) return false
+    const dropped = this.droppedStaleMeshesBySection.get(data.key) ?? 0
+    if (dropped >= MAX_DROPPED_STALE_MESHES_PER_SECTION) return true
+    this.droppedStaleMeshesBySection.set(data.key, dropped + 1)
+    return false
   }
 
   acknowledgeAcceptedTopology(data: { key?: string; topologyRevision?: number }) {
@@ -373,7 +401,7 @@ export class ClientLightCoordinator {
   /** Returns true when the geometry must be dropped. */
   rejectStaleOwnerGeometry(data: MesherMainEvent & OwnerGeometryEvent): boolean {
     if (data.type !== 'geometry') return false
-    const decision = this.evaluateOwnerGeometry(data)
+    let decision = this.evaluateOwnerGeometry(data)
     if (isClientLightProbeSection(data.key)) {
       console.log('[lightProbe:mesh]', {
         time: Date.now(),
@@ -384,16 +412,36 @@ export class ClientLightCoordinator {
         keepCovering: decision.keepCovering
       })
     }
+    if (!decision.accepted && this.shouldShowStaleMeshAnyway(data)) {
+      this.shownAnywayMeshes.add(data)
+      decision = { accepted: true, keepCovering: true }
+    }
     if (!decision.accepted) {
+      if (data.key) this.unshownStaleSections.add(data.key)
       this.noteRejectedOwnerGeometry(data.key, this.session?.requiredLightForSection(data.key), {
         expectLaterFinished: true
       })
       return true
     }
+    if (data.key) {
+      this.unshownStaleSections.delete(data.key)
+      if (!decision.keepCovering) this.droppedStaleMeshesBySection.delete(data.key)
+    }
     this.acknowledgeAcceptedTopology(data)
     if (decision.keepCovering) this.maybeDispatchCoveringRemesh(data.key)
     else this.releaseInteractiveSectionIfLightCommitted(data)
     return false
+  }
+
+  /**
+   * A section's last answer is in and it would count as finished. True when it must not: its newest mesh was thrown away as stale and
+   * nothing was shown since, so it asks for the covering remesh again instead (the replacement it was waiting for was answered by an
+   * earlier request's reply).
+   */
+  holdFinishForStaleMesh(key: string): boolean {
+    if (!this.unshownStaleSections.has(key)) return false
+    this.maybeDispatchCoveringRemesh(key)
+    return (this.host.sectionsWaiting.get(key) ?? 0) > 0
   }
 
   /** `sectionFinished` arrived: true when it answers a geometry we rejected (so the section is not finished yet). */
@@ -477,10 +525,19 @@ export class ClientLightCoordinator {
     }
     const columnKey = `${x},${z}`
     this.columnIncarnationByColumn.set(columnKey, this.columnIncarnationFor(columnKey) + 1)
-    for (const map of [this.topologyRevisionBySection, this.pendingCoveringBySection, this.pendingTopologyBySection, this.rejectedFinishedBySection]) {
+    for (const map of [
+      this.topologyRevisionBySection,
+      this.pendingCoveringBySection,
+      this.pendingTopologyBySection,
+      this.rejectedFinishedBySection,
+      this.droppedStaleMeshesBySection
+    ]) {
       for (const key of [...map.keys()]) {
         if (columnMatches(key, x, z)) map.delete(key)
       }
+    }
+    for (const key of [...this.unshownStaleSections]) {
+      if (columnMatches(key, x, z)) this.unshownStaleSections.delete(key)
     }
   }
 
