@@ -7,6 +7,7 @@ import {
   BlockElement,
   buildElementRotation,
   buildRotationMatrix,
+  aoLayerOffset,
   elemFaces,
   faceLightCellOffset,
   matmul3,
@@ -401,27 +402,20 @@ function renderElement(
         const dx = pos[0] * 2 - 1
         const dy = pos[1] * 2 - 1
         const dz = pos[2] * 2 - 1
-        const cornerDir = matmul3(globalMatrix, [dx, dy, dz])
-        const side1Dir = matmul3(globalMatrix, [dx * mask1[0], dy * mask1[1], dz * mask1[2]])
-        const side2Dir = matmul3(globalMatrix, [dx * mask2[0], dy * mask2[1], dz * mask2[2]])
+        // AO and smooth light neighbours sit in the light cell's layer: the block's own layer for an inset face (a ladder
+        // in a 1x1 shaft must not take the opposite wall's light and occlusion)
+        const layer = (lightCell ?? worldDir) as [number, number, number]
+        const cornerDir = aoLayerOffset(matmul3(globalMatrix, [dx, dy, dz]), worldDir as [number, number, number], layer)
+        const side1Dir = aoLayerOffset(matmul3(globalMatrix, [dx * mask1[0], dy * mask1[1], dz * mask1[2]]), worldDir as [number, number, number], layer)
+        const side2Dir = aoLayerOffset(matmul3(globalMatrix, [dx * mask2[0], dy * mask2[1], dz * mask2[2]]), worldDir as [number, number, number], layer)
         const side1 = world.getBlock(cursor.offset(...side1Dir))
         const side2 = world.getBlock(cursor.offset(...side2Dir))
         const corner = world.getBlock(cursor.offset(...cornerDir))
 
         if (smoothLighting) {
-          const dirVec = new Vec3(...dir)
-          const getVec = (v: Vec3) => {
-            for (const coord of ['x', 'y', 'z']) {
-              if (Math.abs(dirVec[coord]) > 0) v[coord] = 0
-            }
-            return v.plus(dirVec)
-          }
-          const side1LightDir = getVec(new Vec3(...side1Dir))
-          const side2DirLight = getVec(new Vec3(...side2Dir))
-          const cornerLightDir = getVec(new Vec3(...cornerDir))
-          const s1 = world.getChannelLightNorm(cursor.plus(side1LightDir))
-          const s2 = world.getChannelLightNorm(cursor.plus(side2DirLight))
-          const sc = world.getChannelLightNorm(cursor.plus(cornerLightDir))
+          const s1 = world.getChannelLightNorm(cursor.offset(...side1Dir))
+          const s2 = world.getChannelLightNorm(cursor.offset(...side2Dir))
+          const sc = world.getChannelLightNorm(cursor.offset(...cornerDir))
           blockLightNorm = (s1.block + s2.block + sc.block + baseChannels.block) / 4
           skyLightNorm = (s1.sky + s2.sky + sc.sky + baseChannels.sky) / 4
         }

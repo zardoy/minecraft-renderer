@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest'
-import { buildElementRotation, buildRotationMatrix, buildXyzRotationMatrix, elemFaces, faceLightCellOffset, matmul3, vecadd3 } from './modelsGeometryCommon'
+import {
+  aoLayerOffset,
+  buildElementRotation,
+  buildRotationMatrix,
+  buildXyzRotationMatrix,
+  elemFaces,
+  faceLightCellOffset,
+  matmul3,
+  vecadd3
+} from './modelsGeometryCommon'
 
 const origin: [number, number, number] = [8, 8, 8]
 const close = (a: number[], b: number[]) => a.forEach((v, i) => expect(v).toBeCloseTo(b[i], 9))
@@ -97,5 +106,22 @@ describe('faceLightCellOffset', () => {
         ]
       )
     ).toEqual([0, 0, 0])
+  })
+})
+
+describe('aoLayerOffset', () => {
+  it('a boundary face keeps sampling the neighbour layer', () => {
+    // north face (dir -z), corner direction as the meshers build it (normal component included)
+    expect(aoLayerOffset([1, 1, -1], [0, 0, -1], [0, 0, -1])).toEqual([1, 1, -1])
+    expect(aoLayerOffset([-1, 0, -1], [0, 0, -1], [0, 0, -1])).toEqual([-1, 0, -1])
+  })
+
+  it('an inset face (ladder plate) samples its own layer', () => {
+    expect(aoLayerOffset([1, 1, -1], [0, 0, -1], [0, 0, 0])).toEqual([1, 1, 0])
+    expect(aoLayerOffset([0, -1, 1], [0, 0, 1], [0, 0, 0])).toEqual([0, -1, 0])
+  })
+
+  it('rounds rotated directions', () => {
+    expect(aoLayerOffset([0.9999999, 1e-16, -1], [0, 0, -1], [0, 0, 0])).toEqual([1, 0, 0])
   })
 })
