@@ -31,6 +31,13 @@ export interface AdaptiveResolutionOptions {
   ceilingHoldMs?: number
 }
 
+/**
+ * Scale to start from on weak mobile GPUs (graphicsBackend/gpuTier.ts). Starting at full resolution, a Mali-G57 phone (device ratio 2)
+ * stepped down 2 -> 1.7 -> 1.44 -> 1.23 in the first 18 s of play: three canvas and render target reallocations, each a long frame.
+ * It still steps up from here when there is headroom.
+ */
+export const WEAK_GPU_START_SCALE = 0.6
+
 const DEFAULTS: Required<AdaptiveResolutionOptions> = {
   minScale: 0.4,
   minPixelRatio: 1,
@@ -67,6 +74,11 @@ export class AdaptiveResolution {
 
   constructor(options: AdaptiveResolutionOptions = {}) {
     this.opts = { ...DEFAULTS, ...options }
+  }
+
+  /** Before the first frame: start from `scale` instead of full resolution (it can still go up to full). */
+  setStartScale(scale: number, basePixelRatio: number) {
+    this.scale = Math.min(1, Math.max(this.floorFor(basePixelRatio), scale))
   }
 
   reset() {

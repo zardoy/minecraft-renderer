@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { AdaptiveResolution } from './adaptiveResolution'
+import { AdaptiveResolution, WEAK_GPU_START_SCALE } from './adaptiveResolution'
 
 /** feeds `seconds` of frames at a fixed interval; returns the scale after each change */
 const run = (ar: AdaptiveResolution, state: { now: number }, seconds: number, intervalMs: number, cpuMs: number, base = 3) => {
@@ -62,5 +62,18 @@ describe('AdaptiveResolution', () => {
     const state = { now: 0 }
     run(ar, state, 30, 33.3, 4, 1)
     expect(ar.scale).toBe(1)
+  })
+
+  it('starts lower on weak GPUs (never below pixel ratio 1) and raises from there when there is headroom', () => {
+    const ar = new AdaptiveResolution()
+    ar.setStartScale(WEAK_GPU_START_SCALE, 2)
+    expect(ar.scale).toBeCloseTo(0.6)
+    const state = { now: 0 }
+    run(ar, state, 20, 16.6, 4, 2)
+    expect(ar.scale).toBeGreaterThan(0.6)
+
+    const onDensity1 = new AdaptiveResolution()
+    onDensity1.setStartScale(WEAK_GPU_START_SCALE, 1)
+    expect(onDensity1.scale).toBe(1)
   })
 })
