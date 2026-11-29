@@ -186,9 +186,8 @@ export class GlobalBlockBuffer {
   }
 
   forEachSectionSlot(cb: (key: string, slot: { start: number; count: number }) => void): void {
-    for (const [key, slot] of this.sectionSlots) {
-      cb(key, slot)
-    }
+    // forEach: no [key, value] entry array per section (this runs every frame)
+    this.sectionSlots.forEach((slot, key) => cb(key, slot))
   }
 
   getSectionDrawStart(sectionKey: string): number | undefined {

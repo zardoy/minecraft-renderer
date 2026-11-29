@@ -21,7 +21,7 @@ import {
   setLegacyLightmapParams,
   type RenderOrigin
 } from './shaders/legacyBlockShader'
-import { sectionIntersectsFrustum, setupLegacySectionMatrix, updateLegacySectionCullState } from './legacySectionCull'
+import { sectionBoxInFrustum, setupLegacySectionMatrix, updateLegacySectionCullState } from './legacySectionCull'
 import { GlobalBlockBuffer } from './globalBlockBuffer'
 import { buildVisibleCubeSpans } from './cubeDrawSpans'
 import { GlobalLegacyBuffer, type LegacySectionGeometry, type VisibleSectionSpan } from './globalLegacyBuffer'
@@ -148,7 +148,9 @@ export class ChunkMeshManager {
   private readonly _visibleSectionSpans: Array<{ key: string; distSq: number }> = []
   /** Sections with geometry in global legacy opaque and/or blend buffers — cull/raycast scan only these. */
   private readonly legacyCullSections = new Map<string, { worldX: number; worldY: number; worldZ: number }>()
-  private _lastCullFingerprint = ''
+  /** numbers the visible draw spans depend on (see updateSectionCullAndSort); unchanged = nothing to rebuild */
+  private _lastCullFingerprintNumbers: number[] = []
+  private readonly _cullFingerprint: number[] = []
   private lastBufferStateKey = ''
   /** Drives per-frame cull + span rebuild; cleared after updateSectionCullAndSort. */
   cullDirty = true
@@ -525,23 +527,14 @@ export class ChunkMeshManager {
     const visible = this._visibleSectionSpans
     visible.length = 0
 
-    for (const [sectionKey] of this.legacyCullSections) {
+    for (const sectionKey of this.legacyCullSections.keys()) {
       const sectionObject = this.sectionObjects[sectionKey]
       if (!sectionObject?.visible || sectionObject.worldX === undefined) continue
-      const { visible: inFrustum, distSq } = sectionIntersectsFrustum(
-        sectionObject.worldX,
-        sectionObject.worldY ?? 0,
-        sectionObject.worldZ ?? 0,
-        cameraWorldX,
-        cameraWorldY,
-        cameraWorldZ,
-        this._legacyCullFrustum,
-        this._legacyCullBox,
-        this._legacyCullBoxMin,
-        this._legacyCullBoxMax
-      )
-      if (inFrustum) {
-        visible.push({ key: sectionKey, distSq })
+      const dx = sectionObject.worldX - cameraWorldX
+      const dy = (sectionObject.worldY ?? 0) - cameraWorldY
+      const dz = (sectionObject.worldZ ?? 0) - cameraWorldZ
+      if (sectionBoxInFrustum(dx, dy, dz, this._legacyCullFrustum, this._legacyCullBox, this._legacyCullBoxMin, this._legacyCullBoxMax)) {
+        visible.push({ key: sectionKey, distSq: dx * dx + dy * dy + dz * dz })
       }
     }
 
@@ -581,7 +574,6 @@ export class ChunkMeshManager {
         opaqueVisible.push(entry)
       }
     }
-    opaqueKeys.sort()
 
     const blendVisible = visible.filter(v => blendBuf?.hasSection(v.key))
     blendVisible.sort((a, b) => b.distSq - a.distSq)
@@ -589,7 +581,8 @@ export class ChunkMeshManager {
     this._visibleBlendKeys = blendKeys
 
     const cubeVisibleKeys: string[] = []
-    const visibleSlots: Array<{ start: number; count: number }> = []
+    // draw slots are only needed when the spans are rebuilt (below), not on every frame
+    const cubeDrawKeys: string[] = []
     if (gb) {
       gb.forEachSectionSlot((key, slot) => {
         const sectionObject = this.sectionObjects[key]
@@ -599,21 +592,13 @@ export class ChunkMeshManager {
         if (!entry) {
           return
         }
-        const { visible: inFrustum, distSq } = sectionIntersectsFrustum(
-          entry.sectionCenterX,
-          entry.sectionCenterY,
-          entry.sectionCenterZ,
-          cameraWorldX,
-          cameraWorldY,
-          cameraWorldZ,
-          this._legacyCullFrustum,
-          this._legacyCullBox,
-          this._legacyCullBoxMin,
-          this._legacyCullBoxMax
-        )
-        if (!inFrustum) {
+        const dx = entry.sectionCenterX - cameraWorldX
+        const dy = entry.sectionCenterY - cameraWorldY
+        const dz = entry.sectionCenterZ - cameraWorldZ
+        if (!sectionBoxInFrustum(dx, dy, dz, this._legacyCullFrustum, this._legacyCullBox, this._legacyCullBoxMin, this._legacyCullBoxMax)) {
           return
         }
+        const distSq = dx * dx + dy * dy + dz * dz
         if (applyOcclusionFilter && !occlusionVisible.has(key)) {
           return
         }
@@ -622,43 +607,53 @@ export class ChunkMeshManager {
           cubeFading.push({ key, distSq })
           return
         }
-        const drawStart = gb.getSectionDrawStart(key)
-        const drawCount = gb.getSectionDrawCount(key)
-        if (drawStart !== undefined && drawCount !== undefined) {
-          visibleSlots.push({ start: drawStart, count: drawCount })
-        }
+        cubeDrawKeys.push(key)
       })
     }
-    cubeVisibleKeys.sort()
     this._fadeRecheckAtMs = minFadeLeft === Infinity ? Infinity : fadeNowMs + minFadeLeft * 1000
 
-    const occlusionFp = smartCull ? String(this.sectionOcclusionCull.getVersion()) : 'off'
-    const fingerprint = [
-      opaqueKeys.join(','),
-      blendKeys.join(','),
-      cubeVisibleKeys.join(','),
-      occlusionFp,
-      applyOcclusionFilter ? '1' : '0',
+    // What the draw spans depend on, as numbers: joining every visible key into one string (and sorting the key lists for it) on every
+    // frame was one of the biggest main-thread allocations on a phone. Key sets are hashed order-independently (two independent 32-bit
+    // hashes per set), the blend list in its draw order.
+    const fp = this._cullFingerprint
+    fp.length = 0
+    pushKeySetHash(fp, opaqueKeys)
+    pushKeyListHash(fp, blendKeys)
+    pushKeySetHash(fp, cubeVisibleKeys)
+    pushKeySetHash(fp, legacyFading, e => e.key)
+    pushKeySetHash(fp, cubeFading, e => e.key)
+    fp.push(
+      smartCull ? this.sectionOcclusionCull.getVersion() : -1,
+      applyOcclusionFilter ? 1 : 0,
       opaqueBuf?.getLayoutVersion() ?? 0,
       blendBuf?.getLayoutVersion() ?? 0,
       gb?.getLayoutVersion() ?? 0,
       opaqueBuf?.getUploadEpoch() ?? 0,
       blendBuf?.getUploadEpoch() ?? 0,
-      gb?.getUploadEpoch() ?? 0,
-      legacyFading.map(e => e.key).join(','),
-      cubeFading.map(e => e.key).join(',')
-    ].join('|')
+      gb?.getUploadEpoch() ?? 0
+    )
+    const last = this._lastCullFingerprintNumbers
+    let fingerprintSame = last.length === fp.length
+    for (let i = 0; fingerprintSame && i < fp.length; i++) fingerprintSame = last[i] === fp[i]
 
-    if (fingerprint === this._lastCullFingerprint && !this.hasPendingBufferWork()) {
+    if (fingerprintSame && !this.hasPendingBufferWork()) {
       this.updatePooledLegacyCullState(cameraWorldX, cameraWorldY, cameraWorldZ, applyOcclusionFilter, occlusionVisible)
       return
     }
-    this._lastCullFingerprint = fingerprint
+    this._lastCullFingerprintNumbers = fp.slice()
 
     opaqueBuf?.updateDrawSpans(opaqueVisible, 'opaque')
     blendBuf?.updateDrawSpans(visible, 'sortedBlend')
 
     if (gb) {
+      const visibleSlots: Array<{ start: number; count: number }> = []
+      for (const key of cubeDrawKeys) {
+        const drawStart = gb.getSectionDrawStart(key)
+        const drawCount = gb.getSectionDrawCount(key)
+        if (drawStart !== undefined && drawCount !== undefined) {
+          visibleSlots.push({ start: drawStart, count: drawCount })
+        }
+      }
       const spans = buildVisibleCubeSpans(
         visibleSlots,
         gb.getHighWatermark(),
@@ -1902,7 +1897,10 @@ export class ChunkMeshManager {
    */
   updateSectionsVisibility(): void {
     const cameraPos = this.worldRenderer.cameraSectionPos
-    for (const [sectionKey, sectionObject] of Object.entries(this.sectionObjects)) {
+    const objects = this.sectionObjects
+    // every frame: for..in instead of Object.entries (an array per section per frame was a top main-thread allocation)
+    for (const sectionKey in objects) {
+      const sectionObject = objects[sectionKey]!
       // Don't override "Batch Chunks Display" hiding — those sections must
       // stay invisible until their chunk finishes meshing.
       if (sectionObject._waitingForChunkDisplay) {
@@ -2012,4 +2010,37 @@ class SignHeadsRenderer {
     group.position.set(position.x + 0.5, position.y + textPosition, position.z + 0.5)
     return group
   }
+}
+
+/** FNV-1a and a second multiplicative hash of a string, without allocating. */
+function hashKey(key: string, seed: number, mul: number): number {
+  let h = seed
+  for (let i = 0; i < key.length; i++) {
+    h ^= key.charCodeAt(i)
+    h = Math.imul(h, mul)
+  }
+  return h >>> 0
+}
+
+/** Order-independent hash of a set of keys: count, and sums of two independent per-key hashes (32 bits each). */
+function pushKeySetHash<T>(out: number[], items: readonly T[], keyOf?: (item: T) => string) {
+  let a = 0
+  let b = 0
+  for (const item of items) {
+    const key = keyOf ? keyOf(item) : (item as unknown as string)
+    a = (a + hashKey(key, 2_166_136_261, 16_777_619)) >>> 0
+    b = (b + hashKey(key, 0x9e_37_79_b9, 0x85_eb_ca_6b)) >>> 0
+  }
+  out.push(items.length, a, b)
+}
+
+/** Order-dependent hash of a key list (two independent 32-bit hashes). */
+function pushKeyListHash(out: number[], keys: readonly string[]) {
+  let a = 2_166_136_261
+  let b = 0x9e_37_79_b9
+  for (const key of keys) {
+    a = Math.imul(a ^ hashKey(key, 2_166_136_261, 16_777_619), 16_777_619) >>> 0
+    b = Math.imul(b ^ hashKey(key, 0x9e_37_79_b9, 0x85_eb_ca_6b), 0x85_eb_ca_6b) >>> 0
+  }
+  out.push(keys.length, a, b)
 }
