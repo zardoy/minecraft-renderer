@@ -51,6 +51,46 @@ describe('ClientLightCoordinator', () => {
     // neighbours of an interactive section count as interactive work too
     expect(coordinator.sectionTouchesInteractiveWork('16,64,0')).toBe(true)
     expect(coordinator.sectionTouchesInteractiveWork('48,64,0')).toBe(false)
+    // all 26 neighbours, diagonals included, and nothing two sections away
+    expect(coordinator.sectionTouchesInteractiveWork('-16,80,16')).toBe(true)
+    expect(coordinator.sectionTouchesInteractiveWork('16,48,-16')).toBe(true)
+    expect(coordinator.sectionTouchesInteractiveWork('0,96,0')).toBe(false)
+    expect(coordinator.sectionTouchesInteractiveWork('0,64,32')).toBe(false)
+  })
+
+  test('neighbour topology snapshot: the same entries in the same order with few or many revisions', () => {
+    const { coordinator } = createHost()
+    const reference = (key: string) => {
+      const [x, y, z] = key.split(',').map(Number)
+      const out: Array<{ key: string; topologyRevision: number }> = []
+      for (let dx = -16; dx <= 16; dx += 16) {
+        for (let dy = -16; dy <= 16; dy += 16) {
+          for (let dz = -16; dz <= 16; dz += 16) {
+            const k = `${x! + dx},${y! + dy},${z! + dz}`
+            const r = coordinator.topologyRevisionBySection.get(k)
+            if (r != null) out.push({ key: k, topologyRevision: r })
+          }
+        }
+      }
+      return out
+    }
+    const snapshot = (key: string) => (coordinator as unknown as { snapshotNeighborTopology: (k: string) => unknown }).snapshotNeighborTopology(key)
+    const revisions = coordinator.topologyRevisionBySection
+    revisions.clear()
+    expect(snapshot('0,64,0')).toEqual([])
+    for (const k of ['16,80,-16', '-16,48,16', '0,64,0', '32,64,0', '0,64,16', '-16,64,-16']) revisions.set(k, revisions.size + 3)
+    expect(revisions.size).toBeLessThan(27)
+    expect(snapshot('0,64,0')).toEqual(reference('0,64,0'))
+    expect(snapshot('16,64,0')).toEqual(reference('16,64,0'))
+    for (let i = 0; i < 40; i++) revisions.set(`${(i % 5) * 16 - 32},${64 + (i % 3) * 16 - 16},${Math.floor(i / 5) * 16 - 64}`, 100 + i)
+    expect(revisions.size).toBeGreaterThanOrEqual(27)
+    expect(snapshot('0,64,0')).toEqual(reference('0,64,0'))
+  })
+
+  test('no section touches interactive work while no edit is waiting', () => {
+    const { coordinator } = createHost()
+    expect(coordinator.interactiveSections.size).toBe(0)
+    expect(coordinator.sectionTouchesInteractiveWork('0,64,0')).toBe(false)
   })
 
   test('neighbour topology is not bumped when neighbour updates are off', () => {

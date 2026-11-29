@@ -508,16 +508,16 @@ export class ClientLightCoordinator {
   }
 
   sectionTouchesInteractiveWork(key: string): boolean {
+    // called for every section of every light publication: usually there is no player edit waiting at all
+    if (this.interactiveSections.size === 0) return false
     if (this.interactiveSections.has(key)) return true
     const [x, y, z] = key.split(',').map(Number)
     if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return false
     const sectionHeight = this.host.getSectionHeight()
-    for (let dx = -16; dx <= 16; dx += 16) {
-      for (let dy = -sectionHeight; dy <= sectionHeight; dy += sectionHeight) {
-        for (let dz = -16; dz <= 16; dz += 16) {
-          if (this.interactiveSections.has(`${x + dx},${y + dy},${z + dz}`)) return true
-        }
-      }
+    // one of the 26 neighbours (section keys are aligned): compare with the few edited sections instead of building 26 keys
+    for (const editKey of this.interactiveSections.keys()) {
+      const [ex, ey, ez] = editKey.split(',').map(Number)
+      if (Math.abs(ex! - x!) <= 16 && Math.abs(ey! - y!) <= sectionHeight && Math.abs(ez! - z!) <= 16) return true
     }
     return false
   }
@@ -560,6 +560,23 @@ export class ClientLightCoordinator {
     const [x, y, z] = key.split(',').map(Number)
     if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return []
     const sectionHeight = this.host.getSectionHeight()
+    const revisions = this.topologyRevisionBySection
+    if (revisions.size === 0) return []
+    if (revisions.size < 27) {
+      // few sections have a topology revision (block changes): check them instead of building the 27 neighbour keys (this runs for every
+      // section a light publication dirties); same entries in the same order (x, then y, then z)
+      const found: Array<{ key: string; topologyRevision: number; order: number }> = []
+      for (const [neighborKey, topologyRevision] of revisions) {
+        const [nx, ny, nz] = neighborKey.split(',').map(Number)
+        const dx = nx! - x!
+        const dy = ny! - y!
+        const dz = nz! - z!
+        if (Math.abs(dx) > 16 || Math.abs(dy) > sectionHeight || Math.abs(dz) > 16) continue
+        found.push({ key: neighborKey, topologyRevision, order: (Math.sign(dx) + 1) * 9 + (Math.sign(dy) + 1) * 3 + (Math.sign(dz) + 1) })
+      }
+      found.sort((a, b) => a.order - b.order)
+      return found.map(({ key: neighborKey, topologyRevision }) => ({ key: neighborKey, topologyRevision }))
+    }
     const out: Array<{ key: string; topologyRevision: number }> = []
     for (let dx = -16; dx <= 16; dx += 16) {
       for (let dy = -sectionHeight; dy <= sectionHeight; dy += sectionHeight) {
