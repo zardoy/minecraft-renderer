@@ -987,4 +987,84 @@ describe('WorldRendererCommon client light owner spawn', () => {
     renderer.requestFullGeometry('0,64,0')
     expect(dirties().at(-1)?.installedGeometryId).toBeUndefined()
   })
+
+  describe('covering remesh that can never prove the required light', () => {
+    // A neighbour column has the required light but no blocks in the mesher yet, so every mesh of the section is stamped one version short.
+    const setup = () => {
+      const renderer = createRenderer(true, 1)
+      renderer.initWorkers(1)
+      renderer.forceCallFromMesherReplayer = true
+      renderer.neighborChunkUpdates = false
+      renderer.loadedChunks['0,0'] = true
+      const owner = renderer.getClientLightOwnerWorker() as { onmessage: ((event: MessageEvent) => void) | null }
+      owner.onmessage?.({ data: { type: 'ready' } } as MessageEvent)
+      const mesh = renderer.workers[0] as { postMessage: ReturnType<typeof vi.fn> }
+      const coordinator = (renderer as any).lightCoordinator
+      const publish = (version: number) =>
+        owner.onmessage?.({
+          data: {
+            type: 'publication',
+            publication: {
+              worldGeneration: 1,
+              publicationVersion: version,
+              sections: [{ sx: 0, sy: 4, sz: 0, blockLight: new Uint8Array(2048).fill(version) }]
+            }
+          }
+        } as MessageEvent)
+      const dirties = () =>
+        mesh.postMessage.mock.calls.map(call => call[0]).filter((message: { type?: string; y?: number }) => message?.type === 'dirty' && message.y === 64)
+      /** the mesher answers every outstanding request with a mesh stamped `version`; then the install re-check of WorldRendererThree runs */
+      const answer = (version: number) => {
+        const waiting = renderer.sectionsWaiting.get('0,64,0') ?? 0
+        let last: Record<string, unknown> | undefined
+        for (let i = 0; i < waiting; i++) {
+          last = {
+            type: 'geometry',
+            key: '0,64,0',
+            worldGeneration: 1,
+            lightPublicationVersion: version,
+            sessionEpoch: 1,
+            columnIncarnation: 1,
+            requestId: 1,
+            topologyRevision: 1,
+            workerIndex: 0,
+            geometry: {}
+          }
+          renderer.handleMessage(last as never)
+          renderer.handleMessage({ type: 'sectionFinished', key: '0,64,0', workerIndex: 0, processTime: 0 })
+        }
+        // applyPendingSectionUpdates in WorldRendererThree: the same buffered message is evaluated again when it is installed
+        if (!last) return
+        const decision = coordinator.evaluateOwnerGeometry(last)
+        if (decision.accepted && decision.keepCovering) coordinator.maybeDispatchCoveringRemesh('0,64,0')
+      }
+      return { renderer, mesh, publish, dirties, answer }
+    }
+
+    test('is asked for once, not again every time the same short mesh comes back', () => {
+      const { renderer, mesh, publish, dirties, answer } = setup()
+      publish(2)
+      mesh.postMessage.mockClear()
+      for (let round = 0; round < 6; round++) answer(1)
+      // the rejected first reply asks for one replacement; once a mesh is shown, the same requirement is not asked for again
+      expect(dirties().length).toBeLessThanOrEqual(2)
+      expect(renderer.sectionsWaiting.get('0,64,0') ?? 0).toBe(0)
+      expect(renderer.finishedSections['0,64,0']).toBe(true)
+    })
+
+    test('a newer requirement is covered again', () => {
+      const { mesh, publish, dirties, answer } = setup()
+      publish(2)
+      for (let round = 0; round < 4; round++) answer(1)
+      mesh.postMessage.mockClear()
+      publish(3)
+      expect(dirties().length).toBeGreaterThan(0)
+      answer(2)
+      // the publication's remesh came back short: one covering request for version 3
+      expect(dirties().some((message: { lightPublicationVersion?: number }) => message.lightPublicationVersion === 3)).toBe(true)
+      const count = dirties().length
+      for (let round = 0; round < 4; round++) answer(2)
+      expect(dirties().length).toBeLessThanOrEqual(count + 1)
+    })
+  })
 })

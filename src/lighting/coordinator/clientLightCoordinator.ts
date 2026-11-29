@@ -91,6 +91,12 @@ export class ClientLightCoordinator {
   readonly droppedStaleMeshesBySection = new Map<string, number>()
   /** Sections whose last mesh was thrown away as stale and that have shown no mesh since: they must not count as finished. */
   readonly unshownStaleSections = new Set<string>()
+  /**
+   * The requirement each section's last covering remesh was asked for. When the mesher answered it and the section still shows a mesh
+   * short of that same requirement, asking again gives the same mesh (a sampled column has the light but not yet its blocks): it is not
+   * asked again until the requirement changes or other data remeshes the section.
+   */
+  readonly coveringAskedFor = new Map<string, MeshSectionLightRequirement>()
   /** Messages whose stale light is accepted on purpose (see `MAX_DROPPED_STALE_MESHES_PER_SECTION`), so later checks of the same message agree. */
   private readonly shownAnywayMeshes = new WeakSet<object>()
   /** Stamp applied to the next dirty dispatch; set only while a publication is being turned into remeshes. */
@@ -227,6 +233,7 @@ export class ClientLightCoordinator {
     this.pendingTopologyBySection.clear()
     this.rejectedFinishedBySection.clear()
     this.droppedStaleMeshesBySection.clear()
+    this.coveringAskedFor.clear()
     this.unshownStaleSections.clear()
     this.interactiveSections.clear()
   }
@@ -377,6 +384,19 @@ export class ClientLightCoordinator {
       })
     }
     if (!dispatch) return
+    // answered already for this very requirement and a mesh is shown: the same inputs give the same mesh (a remesh loop otherwise)
+    const asked = this.coveringAskedFor.get(key)
+    if (
+      outstandingCount === 0 &&
+      asked != null &&
+      !this.unshownStaleSections.has(key) &&
+      asked.requiredVersion === required.requiredVersion &&
+      asked.worldGeneration === required.worldGeneration &&
+      asked.topologyRevision === required.topologyRevision
+    ) {
+      if (sectionTrace.enabled) traceSection(key, { e: 'covering-skipped', requiredVersion: required.requiredVersion })
+      return
+    }
     if (sectionTrace.enabled) noteDirtyReason(key, 'light-covering')
     const replacement = coveringReplacementForReject({ accepted: false, required })
     const [x, y, z] = key.split(',').map(Number)
@@ -386,6 +406,7 @@ export class ClientLightCoordinator {
         worldGeneration: replacement.worldGeneration,
         topologyRevision: required.topologyRevision
       })
+      this.coveringAskedFor.set(key, { ...required })
       this.host.sectionDirtyLightMeta.set(key, replacement)
       this.nextDirtyLightMeta = replacement
       this.nextDirtyUrgent = this.sectionTouchesInteractiveWork(key)
@@ -548,7 +569,8 @@ export class ClientLightCoordinator {
       this.pendingCoveringBySection,
       this.pendingTopologyBySection,
       this.rejectedFinishedBySection,
-      this.droppedStaleMeshesBySection
+      this.droppedStaleMeshesBySection,
+      this.coveringAskedFor
     ]) {
       for (const key of [...map.keys()]) {
         if (columnMatches(key, x, z)) map.delete(key)
