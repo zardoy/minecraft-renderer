@@ -220,3 +220,20 @@ export function faceLightCellOffset(dir: readonly [number, number, number], vert
   }
   return [dir[0], dir[1], dir[2]]
 }
+
+/**
+ * Offset (from the block) of an AO / smooth light neighbour of a face corner, in the layer of the face's light cell
+ * (`faceLightCellOffset`). `cornerDir` is the corner, side or diagonal direction the way the meshers build it (it
+ * includes the face normal); its normal component is replaced by the light cell. So a boundary face keeps sampling the
+ * neighbour layer and an inset face (ladder, slab top) samples the block's own layer, like vanilla's AmbientOcclusionFace
+ * (`shapeFlags.get(0) ? pos.relative(direction) : pos`).
+ */
+export function aoLayerOffset(
+  cornerDir: ArrayLike<number>,
+  faceDir: readonly [number, number, number],
+  lightCell: readonly [number, number, number]
+): [number, number, number] {
+  const out: [number, number, number] = [0, 0, 0]
+  for (let i = 0; i < 3; i++) out[i] = (faceDir[i] !== 0 ? 0 : Math.round(cornerDir[i]!)) + lightCell[i]!
+  return out
+}
