@@ -19,7 +19,7 @@ import {
   MesherMainEvent,
   SECTION_HEIGHT
 } from '../mesher-shared/shared'
-import { classifyRemesh, noteDirtyReason, sectionTrace, traceSection } from './sectionTrace'
+import { classifyRemesh, noteDirtyReason, sectionTrace, setSectionTraceEnabled, traceSection } from './sectionTrace'
 import { RangeSkippedSections } from './rangeSkippedSections'
 import { chunkPos } from './simpleUtils'
 import { addNewStat, MC_RENDERER_DEBUG_OVERLAY_CLASS, removeAllStats, updatePanesVisibility, updateStatText } from './ui/newStats'
@@ -287,6 +287,7 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     this.playerStateReactive = displayOptions.playerStateReactive!
     this.playerStateUtils = getPlayerStateUtils(this.playerStateReactive)
     this.reactiveState = displayOptions.rendererState!
+    if (this.worldRendererConfig.debugSectionTrace) setSectionTraceEnabled(true)
     maybeEnableClientLightTraceFromLocation()
     if (isClientLightTraceEnabled()) bumpClientLightTraceSessionEpoch()
     setClientLightTraceConfigListener(() => {

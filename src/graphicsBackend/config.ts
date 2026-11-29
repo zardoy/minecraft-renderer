@@ -15,6 +15,8 @@ export const defaultWorldRendererConfig = {
 
   // Debug settings
   showChunkBorders: false,
+  /** Per-section meshing trace and remesh counters from the first mesh on (`getSectionsDebugState`); costs a checksum per mesh. */
+  debugSectionTrace: false,
   enableDebugOverlay: false,
   debugWasmPerf: false,
   debugModelVariant: undefined as undefined | number[],
