@@ -25,12 +25,6 @@ const hasChunkSection = (column: any, pos: Vec3) => {
   return false
 }
 
-const unpackNibble = (packed: Uint8Array, lx: number, ly: number, lz: number) => {
-  const local = (ly << 8) | (lz << 4) | lx
-  const byte = packed[local >> 1] ?? 0
-  return local & 1 ? byte >> 4 : byte & 0x0f
-}
-
 const hashBytes = (sections: Map<string, Uint8Array>) => {
   let hash = 2166136261
   const keys = [...sections.keys()].sort()
@@ -78,6 +72,9 @@ export class RendererLightCache {
   private readonly sections = new Map<string, Uint8Array>()
   private readonly columnHashes = new Map<string, number>()
   private readonly columnRevisions = new Map<string, number>()
+  /** columns changed by light publications since their hash was computed (see ingestPackedSections) */
+  private readonly staleColumnHashes = new Set<string>()
+  private readonly scratchSection = new Uint8Array(RENDERER_LIGHT_BYTES_PER_SECTION)
   private Chunk: ReturnType<typeof Chunks>
   private worldMinY = 0
   private worldMaxY = 256
@@ -107,6 +104,7 @@ export class RendererLightCache {
     }
     this.sections.clear()
     this.columnHashes.clear()
+    this.staleColumnHashes.clear()
     this.columnRevisions.clear()
     this.globalRevision++
   }
@@ -136,6 +134,7 @@ export class RendererLightCache {
       this.sections.delete(sectionKey(sx, sy, sz))
     }
     this.columnHashes.delete(col)
+    this.staleColumnHashes.delete(col)
     this.columnRevisions.delete(col)
   }
 
@@ -147,34 +146,33 @@ export class RendererLightCache {
   ingestPackedSections(sections: Array<{ sx: number; sy: number; sz: number; blockLight: Uint8Array; skyLight?: Uint8Array }>): RendererLightIngestResult {
     const touchedColumns = new Set<string>()
     const changedSections: Array<{ sx: number; sy: number; sz: number }> = []
+    const scratch = this.scratchSection
     for (const section of sections) {
       const sx = alignSection(section.sx)
       const sy = alignSection(section.sy)
       const sz = alignSection(section.sz)
-      if (section.blockLight.length !== 2048) continue
-      if (section.skyLight && section.skyLight.length !== 2048) continue
+      const { blockLight, skyLight } = section
+      if (blockLight.length !== 2048) continue
+      if (skyLight && skyLight.length !== 2048) continue
       const key = sectionKey(sx, sy, sz)
       const prev = this.sections.get(key)
-      const data = prev ? new Uint8Array(prev) : new Uint8Array(RENDERER_LIGHT_BYTES_PER_SECTION)
       // A section seen for the first time is compared with what the mesher already assumed for it: no light data meshes as sky 15, block 0.
       // The client light engine publishes every air section above the terrain once (all sky 15), which is no visible change.
       const baseline = prev ?? MESHER_ASSUMED_MISSING_LIGHT
       let differs = false
-      for (let ly = 0; ly < 16; ly++) {
-        for (let lz = 0; lz < 16; lz++) {
-          for (let lx = 0; lx < 16; lx++) {
-            const idx = blockIndex(lx, ly, lz)
-            const block = unpackNibble(section.blockLight, lx, ly, lz)
-            const sky = section.skyLight ? unpackNibble(section.skyLight, lx, ly, lz) : data[idx]! & 0x0f
-            const value = (block << 4) | sky
-            if (baseline[idx] !== value) differs = true
-            data[idx] = value
-          }
-        }
+      // cell index (x + z * 16 + y * 256) is the nibble index of the packed arrays
+      for (let i = 0; i < RENDERER_LIGHT_BYTES_PER_SECTION; i++) {
+        const shift = (i & 1) << 2
+        const block = (blockLight[i >> 1]! >> shift) & 0x0f
+        // block-only publication: keep the current sky nibble (0 for a new section)
+        const sky = skyLight ? (skyLight[i >> 1]! >> shift) & 0x0f : prev ? prev[i]! & 0x0f : 0
+        const value = (block << 4) | sky
+        if (baseline[i] !== value) differs = true
+        scratch[i] = value
       }
       // republishing the same light is common (the client light engine publishes a section again on every step that touches it): nothing to store
       if (prev && !differs) continue
-      this.sections.set(key, data)
+      this.sections.set(key, scratch.slice())
       touchedColumns.add(columnKey(sx, sz))
       if (differs) changedSections.push({ sx, sy, sz })
     }
@@ -183,14 +181,22 @@ export class RendererLightCache {
     for (const col of touchedColumns) {
       revision = this.nextColumnRevision++
       this.columnRevisions.set(col, revision)
-      const packed = new Map<string, Uint8Array>()
-      for (const [key, data] of this.sections) {
-        const [colSx, , colSz] = key.split(',').map(Number)
-        if (`${colSx},${colSz}` === col) packed.set(key, data)
-      }
-      this.columnHashes.set(col, hashBytes(packed))
+      // the hash is only needed when the column is sent again (ingestColumn): computed then, from this column's sections only. Computing it
+      // here scanned every stored section per touched column and hashed ~100 KB per column on every light publication (main thread).
+      this.staleColumnHashes.add(col)
     }
     return { changed: touchedColumns.size > 0, revision, changedSections }
+  }
+
+  /** The stored sections of one column, by section key (for its hash). */
+  private columnSections(sx: number, sz: number): Map<string, Uint8Array> {
+    const packed = new Map<string, Uint8Array>()
+    for (let sy = alignSection(this.worldMinY); sy < this.worldMaxY; sy += 16) {
+      const key = sectionKey(sx, sy, sz)
+      const data = this.sections.get(key)
+      if (data) packed.set(key, data)
+    }
+    return packed
   }
 
   /**
@@ -260,6 +266,7 @@ export class RendererLightCache {
     }
 
     const hash = hashBytes(packed)
+    if (this.staleColumnHashes.delete(col)) this.columnHashes.set(col, hashBytes(this.columnSections(sx, sz)))
     if (this.columnHashes.get(col) === hash && this.columnRevisions.has(col)) {
       return { changed: false, revision: previousRevision }
     }
