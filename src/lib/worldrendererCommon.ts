@@ -18,6 +18,7 @@ import {
   MesherMainEvent,
   SECTION_HEIGHT
 } from '../mesher-shared/shared'
+import { sectionTrace, traceSection } from './sectionTrace'
 import { RangeSkippedSections } from './rangeSkippedSections'
 import { chunkPos } from './simpleUtils'
 import { addNewStat, MC_RENDERER_DEBUG_OVERLAY_CLASS, removeAllStats, updatePanesVisibility, updateStatText } from './ui/newStats'
@@ -726,6 +727,15 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     }
     this.mesherLogReader?.workerMessageReceived(data.type, data)
     const staleOwnerGeometry = this.lightCoordinator.rejectStaleOwnerGeometry(data)
+    if (sectionTrace.enabled && data.type === 'geometry') {
+      traceSection(data.key, {
+        e: 'geometry',
+        dropped: staleOwnerGeometry,
+        indices: (data as { geometry?: { indicesCount?: number } }).geometry?.indicesCount,
+        lightVersion: data.lightPublicationVersion,
+        worker: data.workerIndex
+      })
+    }
     if (staleOwnerGeometry && data.type === 'geometry' && isClientLightTraceEnabled()) {
       recordClientLightTrace({
         phase: 'reject',
@@ -767,6 +777,7 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
       const rejectedFinish = this.lightCoordinator.consumeRejectedFinish(data.key)
       if (!this.sectionsWaiting.has(data.key)) {
         console.debug(`sectionFinished for non-outstanding section ${data.key} (viewDistance=${this.viewDistance})`)
+        if (sectionTrace.enabled) traceSection(data.key, { e: 'finished-no-request', rejectedFinish, worker: data.workerIndex })
         // The mesher meshed this section on its own (for example after update_light) and its mesh was thrown away: no request of ours is
         // behind it, so nothing else would ask for the covering mesh and the section stayed empty until something dirtied it again
         if (rejectedFinish) this.lightCoordinator.maybeDispatchCoveringRemesh(data.key)
@@ -781,6 +792,15 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
           this.lightCoordinator.forgetCovering(data.key)
           this.finishedSections[data.key] = true
         }
+      }
+      if (sectionTrace.enabled) {
+        traceSection(data.key, {
+          e: 'finished',
+          rejectedFinish,
+          waitingAfter: this.sectionsWaiting.get(data.key) ?? 0,
+          marked: !!this.finishedSections[data.key],
+          worker: data.workerIndex
+        })
       }
       if (rejectedFinish) {
         this.lightCoordinator.maybeDispatchCoveringRemesh(data.key)
@@ -977,7 +997,10 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
       },
       (x, z) => !!this.loadedChunks[`${x},${z}`]
     )
-    for (const section of ready) this.setSectionDirty(new Vec3(section.x, section.y, section.z))
+    for (const section of ready) {
+      if (sectionTrace.enabled) traceSection(`${section.x},${section.y},${section.z}`, { e: 'dirty-replayed' })
+      this.setSectionDirty(new Vec3(section.x, section.y, section.z))
+    }
   }
 
   /**
@@ -1664,6 +1687,17 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     if (distance[0] > this.viewDistance || distance[1] > this.viewDistance) {
       if (value) {
         const sectionHeight = this.getSectionHeight()
+        if (sectionTrace.enabled) {
+          const x = Math.floor(pos.x / 16) * 16
+          const z = Math.floor(pos.z / 16) * 16
+          traceSection(`${x},${Math.floor(pos.y / sectionHeight) * sectionHeight},${z}`, {
+            e: 'dirty-skipped',
+            distance,
+            viewerChunk: chunkPos(this.viewerChunkPosition!),
+            viewDistance: this.viewDistance,
+            columnLoaded: !!this.loadedChunks[`${x},${z}`]
+          })
+        }
         this.rangeSkipped.add(Math.floor(pos.x / 16) * 16, Math.floor(pos.y / sectionHeight) * sectionHeight, Math.floor(pos.z / 16) * 16)
       }
       return
@@ -1785,6 +1819,7 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     // is always dispatched to the same worker
     const hash = this.getWorkerNumber(pos, useChangeWorker && (this.mesherLogger.active || this.worldRendererConfig.dedicatedChangeWorker))
     this.sectionsWaiting.set(key, (this.sectionsWaiting.get(key) ?? 0) + 1)
+    if (sectionTrace.enabled) traceSection(key, { e: 'dirty', waiting: this.sectionsWaiting.get(key), worker: hash, value })
     this.sectionDirtyLightMeta ??= new Map()
     const { lightMeta, ownerVersions, traceIds } = this.lightCoordinator.describeDirty(pos, key)
     const dirtyMessage = {

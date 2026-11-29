@@ -1,4 +1,5 @@
 import { Vec3 } from 'vec3'
+import { sectionTrace, traceSection } from '../../lib/sectionTrace'
 import type { WorldRendererConfig } from '../../graphicsBackend/config'
 import type { PlayerStateReactive } from '../../playerState/playerState'
 import type { MesherMainEvent } from '../../mesher-shared/shared'
@@ -360,16 +361,22 @@ export class ClientLightCoordinator {
     if (required == null) return
     const outstandingCount = this.host.sectionsWaiting.get(key) ?? 0
     const pending = this.pendingCoveringBySection.get(key)
-    if (
-      !shouldDispatchCoveringRemesh({
-        required,
-        outstandingCount,
-        pendingCoveringVersion: pending?.requiredVersion,
-        pendingCoveringGeneration: pending?.worldGeneration
+    const dispatch = shouldDispatchCoveringRemesh({
+      required,
+      outstandingCount,
+      pendingCoveringVersion: pending?.requiredVersion,
+      pendingCoveringGeneration: pending?.worldGeneration
+    })
+    if (sectionTrace.enabled) {
+      traceSection(key, {
+        e: 'covering',
+        dispatch,
+        outstanding: outstandingCount,
+        requiredVersion: required.requiredVersion,
+        pendingVersion: pending?.requiredVersion
       })
-    ) {
-      return
     }
+    if (!dispatch) return
     const replacement = coveringReplacementForReject({ accepted: false, required })
     const [x, y, z] = key.split(',').map(Number)
     if (replacement && Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z) && this.host.loadedChunks[`${x},${z}`]) {
@@ -417,6 +424,16 @@ export class ClientLightCoordinator {
       decision = { accepted: true, keepCovering: true }
     }
     if (!decision.accepted) {
+      if (sectionTrace.enabled && data.key) {
+        // why exactly this mesh was refused: what the section requires against what the mesh carries
+        const inputs = this.acceptanceInputs(data)
+        traceSection(data.key, {
+          e: 'rejected',
+          required: inputs.required ? { ...inputs.required } : null,
+          mesh: inputs.mesh,
+          onlyStaleLight: isRejectedOnlyForStaleLight(inputs.mesh, inputs.required, inputs.opts)
+        })
+      }
       if (data.key) this.unshownStaleSections.add(data.key)
       this.noteRejectedOwnerGeometry(data.key, this.session?.requiredLightForSection(data.key), {
         expectLaterFinished: true
