@@ -203,6 +203,7 @@ function createWorldRendererThree(worldSizeParams = { minY: 0, worldHeight: 256 
       heightmaps: {} as Record<string, Int16Array>,
       allChunksLoaded: false,
       mesherWork: false,
+      viewDistanceLimit: 0,
       instabilityFactors: defaultPerformanceInstabilityFactors(),
       intersectMedia: null
     },

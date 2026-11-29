@@ -11,6 +11,7 @@
 
 import { Vec3 } from 'vec3'
 import { proxy } from 'valtio'
+import { subscribeKey } from 'valtio/utils'
 import type {
   GraphicsBackend,
   GraphicsBackendConfig,
@@ -75,6 +76,7 @@ export class AppViewer {
 
   // Renderer state
   rendererState: RendererReactiveState
+  private unsubscribeViewDistanceLimit: (() => void) | undefined
   nonReactiveState: NonReactiveState
 
   // World ready promise
@@ -228,6 +230,13 @@ export class AppViewer {
     this.currentState = { method: 'startWorld', args: [displayWorldOptions] }
 
     await promise
+    // adaptive pacing (renderer, maybe in the render worker) lowers / restores the render distance through rendererState
+    const worldView = this.worldView
+    const rendererState = this.rendererState
+    this.unsubscribeViewDistanceLimit?.()
+    this.unsubscribeViewDistanceLimit = subscribeKey(rendererState.world, 'viewDistanceLimit', limit => {
+      if (this.worldView === worldView) worldView.setViewDistanceLimit(limit)
+    })
     this.resolveWorldReady()
     this.onWorldStart?.()
     return !!promise

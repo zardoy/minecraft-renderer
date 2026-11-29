@@ -162,6 +162,7 @@ export function applyRendererOptions(appViewer: AppViewer, o: RendererStorageOpt
   applyStatsVisible(appViewer, o, ctx)
   applyFpsLimit(appViewer, o, ctx.windowFocused !== false)
   applyRenderResolution(appViewer, o)
+  appViewer.config.adaptivePacing = o.autoSmoothness
 
   cfg.vrSupport = o.vrSupport
   cfg.vrPageGameRendering = o.vrPageGameRendering

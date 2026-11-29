@@ -18,6 +18,7 @@ import { gpuPreferenceToWebGLPowerPreference } from '../three/menuBackground/gpu
 import { WorldRendererConfig } from '../graphicsBackend'
 import { releaseWebGLRenderer } from '../lib/webglLifecycle'
 import { FrameLimiter } from './frameLimiter'
+import { AdaptivePacing, type AdaptivePacingChange } from './adaptivePacing'
 import { AdaptiveResolution, WEAK_GPU_START_SCALE } from './adaptiveResolution'
 import { isWeakMobileGpu, readGpuRenderer } from '../graphicsBackend/gpuTier'
 
@@ -233,6 +234,11 @@ export class DocumentRenderer {
   private animationFrameId?: number
   readonly timeoutId?: number
   private readonly frameLimiter = new FrameLimiter()
+  /** auto frame cap and render distance (config.adaptivePacing); the world start wires `pacingViewDistance` and `onPacingChange` */
+  readonly pacing = new AdaptivePacing()
+  /** render distance the world renderer shows now */
+  pacingViewDistance: (() => number) | undefined
+  onPacingChange: ((change: AdaptivePacingChange) => void) | undefined
 
   // Size tracking - optimized to only update on resize
   private previousCanvasWidth = 0
@@ -440,6 +446,11 @@ export class DocumentRenderer {
     }, 1000)
   }
 
+  /** the player's frame limit, else the adaptive pacing's cap */
+  private effectiveFpsLimit(): number | undefined {
+    return this.config.fpsLimit || (this.config.adaptivePacing ? this.pacing.frameCap : undefined)
+  }
+
   private startRenderLoop(): void {
     const animate = (rafTime?: number) => {
       if (this.disconnected) return
@@ -459,7 +470,7 @@ export class DocumentRenderer {
       }
 
       // FPS limit (requestAnimationFrame mode), see frameLimiter.ts
-      if (!this.config.timeoutRendering && !this.frameLimiter.shouldRender(rafTime ?? performance.now(), this.config.fpsLimit)) {
+      if (!this.config.timeoutRendering && !this.frameLimiter.shouldRender(rafTime ?? performance.now(), this.effectiveFpsLimit())) {
         return
       }
 
@@ -487,10 +498,17 @@ export class DocumentRenderer {
 
       // a frame limit or timer rendering paces the frames on purpose, and a hidden page gets throttled frames: that is not GPU load
       const pageHidden = typeof document !== 'undefined' && document.hidden
-      if (this.config.adaptiveResolution && frameInterval > 0 && !this.config.fpsLimit && !this.config.timeoutRendering && !pageHidden) {
+      // a cap below ~55 paces the frames on purpose (they say nothing about the GPU); a 60 cap (weak GPU default, auto cap) does not
+      const fpsLimit = this.effectiveFpsLimit()
+      const pacedOnPurpose = fpsLimit !== undefined && fpsLimit < 55
+      if (this.config.adaptiveResolution && frameInterval > 0 && !pacedOnPurpose && !this.config.timeoutRendering && !pageHidden) {
         if (this.adaptiveResolution.onFrame(frameStart, frameInterval, performance.now() - frameStart, this.basePixelRatio())) {
           this.updatePixelRatio()
         }
+      }
+      if (this.config.adaptivePacing && this.pacingViewDistance && frameInterval > 0 && !this.config.timeoutRendering && !pageHidden) {
+        const change = this.pacing.onFrame(frameStart, frameInterval, this.pacingViewDistance())
+        if (change) this.onPacingChange?.(change)
       }
 
       // Update stats visibility each frame (main thread only)

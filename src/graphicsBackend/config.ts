@@ -151,7 +151,8 @@ export const defaultGraphicsBackendConfig: GraphicsBackendConfig = {
   sceneBackground: 'lightblue',
   timeoutRendering: false,
   maxPixelRatio: 2,
-  adaptiveResolution: true
+  adaptiveResolution: true,
+  adaptivePacing: true
 }
 
 /**
@@ -178,6 +179,7 @@ export const getDefaultRendererState = (): {
         heightmaps: {},
         allChunksLoaded: false,
         mesherWork: false,
+        viewDistanceLimit: 0,
         instabilityFactors: defaultPerformanceInstabilityFactors(),
         intersectMedia: null
       },

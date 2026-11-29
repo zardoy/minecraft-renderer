@@ -46,6 +46,8 @@ export interface GraphicsBackendConfig {
   maxPixelRatio?: number
   /** lower the pixel ratio while the GPU can't keep 50+ FPS, raise it back when it can (see three/adaptiveResolution.ts) */
   adaptiveResolution?: boolean
+  /** cap the frame rate at 60 and lower the render distance while play stutters, raise it back when smooth (see three/adaptivePacing.ts) */
+  adaptivePacing?: boolean
   /** Default options when `startMenuBackground()` is called without arguments */
   menuBackground?: MenuBackgroundOptions
 }
@@ -92,6 +94,8 @@ export interface RendererReactiveState {
     heightmaps: Record<string, Int16Array>
     allChunksLoaded: boolean
     mesherWork: boolean
+    /** render distance the adaptive pacing allows now (0: no limit, the requested one); applied to the WorldView on the main thread */
+    viewDistanceLimit: number
     /** Low-FPS / render instability factors (see `performanceMonitor`). */
     instabilityFactors: PerformanceInstabilityFactors
     intersectMedia: any | null

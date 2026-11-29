@@ -293,6 +293,21 @@ export const createGraphicsBackendBase = () => {
     documentRenderer.inWorldRenderingConfig = displayOptions.inWorldRenderingConfig
     ;(globalThis as any).world = worldRenderer
 
+    // adaptive pacing: judged on this world from now on; its render distance limit goes to the WorldView (main thread) via rendererState
+    const pacedRenderer = worldRenderer
+    const pacingDocument = documentRenderer
+    const resetPacing = () => {
+      pacingDocument.pacing.reset(performance.now())
+      displayOptions.rendererState.world.viewDistanceLimit = 0
+    }
+    resetPacing()
+    pacingDocument.pacingViewDistance = () => pacedRenderer.viewDistance
+    pacingDocument.onPacingChange = change => {
+      displayOptions.rendererState.world.viewDistanceLimit = change.viewDistanceLimit ?? 0
+      console.log(`[adaptive pacing] ${change.reason}`)
+    }
+    pacedRenderer.onWorldSwitched.push(resetPacing)
+
     callModsMethod('worldReady', worldRenderer)
   }
 
