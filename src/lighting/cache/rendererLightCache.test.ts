@@ -154,4 +154,43 @@ describe('RendererLightCache 1.18+', () => {
     expect(light.sky).toBeCloseTo(5 / 15, 5)
     expect(cache.getLight(8, -64, 8).block).toBeGreaterThan(0)
   })
+
+  it('stores published packed light, skips identical republishing and keeps sky on block-only publications', () => {
+    const cache = new RendererLightCache(VERSION)
+    cache.setWorldBounds(0, 256)
+    const blockLight = new Uint8Array(2048)
+    const skyLight = new Uint8Array(2048)
+    // cell (3, 5, 7) -> index 3 + 7 * 16 + 5 * 256 = 1395 (odd: high nibble)
+    blockLight[1395 >> 1] = 12 << 4
+    skyLight[1395 >> 1] = 9 << 4
+    const first = cache.ingestPackedSections([{ sx: 16, sy: 64, sz: 32, blockLight, skyLight }])
+    expect(first.changed).toBe(true)
+    expect(first.changedSections).toEqual([{ sx: 16, sy: 64, sz: 32 }])
+    expect(cache.getRawLight(16 + 3, 64 + 5, 32 + 7)).toEqual({ block: 12, sky: 9 })
+
+    const again = cache.ingestPackedSections([{ sx: 16, sy: 64, sz: 32, blockLight, skyLight }])
+    expect(again.changed).toBe(false)
+    expect(again.changedSections).toEqual([])
+
+    const blockOnly = new Uint8Array(2048)
+    blockOnly[1395 >> 1] = 4 << 4
+    const third = cache.ingestPackedSections([{ sx: 16, sy: 64, sz: 32, blockLight: blockOnly }])
+    expect(third.changedSections).toHaveLength(1)
+    expect(cache.getRawLight(16 + 3, 64 + 5, 32 + 7)).toEqual({ block: 4, sky: 9 })
+  })
+
+  it('a column sent again is compared with the light publications changed since', () => {
+    const cache = new RendererLightCache(VERSION)
+    const json = makeLitBlock(3, 0).toJson()
+    cache.ingestColumn(0, 0, json)
+    expect(cache.ingestColumn(0, 0, json).changed).toBe(false)
+
+    // the light engine changes a cell of that column
+    const blockLight = new Uint8Array(2048)
+    blockLight[0] = 15
+    cache.ingestPackedSections([{ sx: 0, sy: 64, sz: 0, blockLight, skyLight: new Uint8Array(2048) }])
+    // the server's copy differs from what is stored now: taken again, then identical
+    expect(cache.ingestColumn(0, 0, json).changed).toBe(true)
+    expect(cache.ingestColumn(0, 0, json).changed).toBe(false)
+  })
 })
