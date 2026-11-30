@@ -103,6 +103,8 @@ export const RENDERER_DEFAULT_OPTIONS = {
   frameLimit: GPU_DEFAULTS.frameLimit,
   /** canvas pixel ratio: auto = at most 2x and lowered while the GPU can't keep up (phones report 3x) */
   renderResolution: 'auto' as 'auto' | 'native' | '2x' | '1.5x' | '1x',
+  /** adaptive pacing: 60 FPS cap and a lower render distance while the game stutters (three/adaptivePacing.ts) */
+  autoSmoothness: true as boolean,
   backgroundRendering: '20fps' as 'full' | '20fps' | '5fps',
   vanillaLook: false as boolean,
   smoothLighting: true as boolean,
@@ -470,6 +472,11 @@ export const RENDERER_OPTIONS_META: Partial<Record<RendererDefaultOptionKey, Ren
     text: 'Frame limit',
     tooltip: 'false = VSync / unlimited when focused'
   },
+  autoSmoothness: {
+    text: 'Auto smoothness',
+    tooltip:
+      'While the game stutters, caps the frame rate at 60 and lowers the render distance a step (only what is drawn, not the server setting), then raises it back once play stays smooth.'
+  },
   renderResolution: {
     text: 'Render resolution',
     tooltip:
@@ -611,7 +618,7 @@ export const RENDERER_RENDER_GUI_SECTIONS: ReadonlyArray<{
   },
   {
     title: 'Frame pacing',
-    keys: ['renderResolution', 'frameLimit', 'backgroundRendering', 'renderDebug', 'gpuPreference']
+    keys: ['renderResolution', 'autoSmoothness', 'frameLimit', 'backgroundRendering', 'renderDebug', 'gpuPreference']
   },
   {
     title: 'VR',

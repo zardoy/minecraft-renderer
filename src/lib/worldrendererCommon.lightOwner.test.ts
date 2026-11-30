@@ -63,6 +63,7 @@ function createRenderer(enableOwner = false, workerCount = 2, version = '1.17.1'
       heightmaps: {} as Record<string, Int16Array>,
       allChunksLoaded: false,
       mesherWork: false,
+      viewDistanceLimit: 0,
       instabilityFactors: defaultPerformanceInstabilityFactors(),
       intersectMedia: null
     },
@@ -84,7 +85,8 @@ function createRenderer(enableOwner = false, workerCount = 2, version = '1.17.1'
       world: {
         chunksLoadedCount: 0,
         chunksTotalNumber: 0,
-        chunksFullInfo: ''
+        chunksFullInfo: '',
+        pacingInfo: ''
       },
       renderer: {
         timeline: { live: [], frozen: [], lastSecond: [] }

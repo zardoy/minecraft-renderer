@@ -203,6 +203,7 @@ function createWorldRendererThree(worldSizeParams = { minY: 0, worldHeight: 256 
       heightmaps: {} as Record<string, Int16Array>,
       allChunksLoaded: false,
       mesherWork: false,
+      viewDistanceLimit: 0,
       instabilityFactors: defaultPerformanceInstabilityFactors(),
       intersectMedia: null
     },
@@ -225,7 +226,8 @@ function createWorldRendererThree(worldSizeParams = { minY: 0, worldHeight: 256 
         chunksLoaded: new Set<string>(),
         chunksLoadedCount: 0,
         chunksTotalNumber: 0,
-        chunksFullInfo: ''
+        chunksFullInfo: '',
+        pacingInfo: ''
       },
       renderer: {
         timeline: { live: [], frozen: [], lastSecond: [] }

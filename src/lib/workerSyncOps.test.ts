@@ -26,6 +26,7 @@ const makeRendererState = () =>
       heightmaps: {} as Record<string, Int16Array>,
       allChunksLoaded: false,
       mesherWork: false,
+      viewDistanceLimit: 0,
       instabilityFactors: defaultPerformanceInstabilityFactors(),
       intersectMedia: null as null | object
     },

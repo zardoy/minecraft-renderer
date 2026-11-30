@@ -56,6 +56,7 @@ function createRenderer() {
       heightmaps: {} as Record<string, Int16Array>,
       allChunksLoaded: false,
       mesherWork: false,
+      viewDistanceLimit: 0,
       instabilityFactors: defaultPerformanceInstabilityFactors(),
       intersectMedia: null
     },
@@ -78,7 +79,8 @@ function createRenderer() {
         chunksLoaded: new Set<string>(),
         chunksLoadedCount: 0,
         chunksTotalNumber: 0,
-        chunksFullInfo: ''
+        chunksFullInfo: '',
+        pacingInfo: ''
       },
       renderer: {
         timeline: { live: [], frozen: [], lastSecond: [] }

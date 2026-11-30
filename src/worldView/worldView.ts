@@ -218,8 +218,24 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
    * Update the view distance and notify renderer.
    */
   updateViewDistance(viewDistance: number): void {
-    this.viewDistance = viewDistance
-    this.emit('renderDistance', viewDistance)
+    this.requestedViewDistance = viewDistance
+    this.viewDistance = this.viewDistanceLimit ? Math.min(viewDistance, this.viewDistanceLimit) : viewDistance
+    this.emit('renderDistance', this.viewDistance)
+  }
+
+  /** what the host asked for (`updateViewDistance`); `viewDistance` is that or lower while `viewDistanceLimit` is set */
+  requestedViewDistance: number | undefined
+  /** lower render distance the renderer's adaptive pacing asks for (0 / undefined: none); the server's view distance is not touched */
+  viewDistanceLimit: number | undefined
+
+  setViewDistanceLimit(limit: number | undefined): void {
+    const next = limit && limit > 0 ? limit : undefined
+    if (next === this.viewDistanceLimit) return
+    this.viewDistanceLimit = next
+    const before = this.viewDistance
+    this.updateViewDistance(this.requestedViewDistance ?? this.viewDistance)
+    // drop the columns now out of view / load the ones back in view
+    if (this.viewDistance !== before) void this.updatePosition(this.lastPos, true)
   }
 
   /**

@@ -17,7 +17,7 @@ const NARROW_STACK_PX = 520
 
 /**
  * Advanced stats panes live in one wrapper. On wide screens it is `display: contents`: nothing changes, every pane keeps its own fixed
- * position. On narrow screens (phones) the wrapper becomes the fixed column and the panes stack in it, below the host's top button
+ * position. On narrow screens and touch devices (phones) the wrapper becomes the fixed column and the panes stack in it, below the host's top button
  * row (`--mc-renderer-debug-top`, default 44px) instead of overlapping it and each other. The wrapper has the overlay class as well,
  * so the host's z-index rules for that class (and its "under modals" variant) apply to the whole column.
  */
@@ -29,7 +29,7 @@ const getDebugStack = () => {
     style.id = STACK_STYLE_ID
     style.textContent = `
 .${STACK_CLASS} { display: contents; }
-@media (max-width: ${NARROW_STACK_PX - 1}px) {
+@media (max-width: ${NARROW_STACK_PX - 1}px), (pointer: coarse) {
   .${STACK_CLASS} {
     display: flex;
     flex-direction: column;
@@ -48,6 +48,12 @@ const getDebugStack = () => {
     max-width: 100%;
     box-sizing: border-box;
   }
+}
+@media (pointer: coarse) {
+  /* phones: small text in a narrow right column, so the stats do not cover the top of the screen (messages, buttons) */
+  /* right under the FPS bar (the JS heap panel is not shown on touch devices: its number is in the "smooth" line) */
+  .${STACK_CLASS} { max-width: 50vw; top: var(--mc-renderer-debug-top-touch, 26px); }
+  .${STACK_CLASS} > .${MC_RENDERER_DEBUG_OVERLAY_CLASS} { font-size: 10px !important; line-height: 1.2; }
 }`
     document.head.appendChild(style)
   }
