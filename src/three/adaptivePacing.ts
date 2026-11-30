@@ -36,6 +36,11 @@ export interface AdaptivePacingOptions {
   ceilingHoldMs?: number
   /** never lower the render distance below this */
   minViewDistance?: number
+  /**
+   * a median frame slower than this means the GPU is the limit (Auto resolution lowers the pixel ratio for that): the render distance
+   * is only lowered for hitches on top of healthy frames (chunk meshing, lighting: CPU work)
+   */
+  gpuBoundMedianMs?: number
 }
 
 const DEFAULTS: Required<AdaptivePacingOptions> = {
@@ -50,7 +55,8 @@ const DEFAULTS: Required<AdaptivePacingOptions> = {
   raiseHitchesPerMin: 3,
   failedRaiseMs: 45_000,
   ceilingHoldMs: 5 * 60_000,
-  minViewDistance: 2
+  minViewDistance: 2,
+  gpuBoundMedianMs: 20
 }
 
 export interface AdaptivePacingChange {
@@ -77,9 +83,21 @@ export class AdaptivePacing {
   private lastRaiseAt = -Infinity
   private blockedDistance: number | undefined
   private blockedUntil = -Infinity
+  private readonly medianScratch: number[] = []
 
   constructor(options: AdaptivePacingOptions = {}) {
     this.opts = { ...DEFAULTS, ...options }
+  }
+
+  /** For the debug line: hitches per minute and median frame over the last `lowerSpanMs`, the distance before lowering. */
+  status(now: number) {
+    const s = this.stats(now, this.opts.lowerSpanMs)
+    return {
+      settling: now < this.quietUntil,
+      hitchesPerMin: s.hitchesPerMin,
+      gpuBound: s.medianMs > this.opts.gpuBoundMedianMs,
+      lowerFrom: this.ceilingDistance
+    }
   }
 
   /** New world, dimension or teleport: start over, keep nothing from the last place. */
@@ -127,7 +145,7 @@ export class AdaptivePacing {
       return this.changed(now, `${lower.hitchesPerMin.toFixed(0)} hitches/min at ${lower.fps.toFixed(0)} FPS: cap at 60`)
     }
 
-    if (lower.covered && lower.hitchesPerMin >= o.lowerHitchesPerMin && current > o.minViewDistance) {
+    if (lower.covered && lower.hitchesPerMin >= o.lowerHitchesPerMin && lower.medianMs <= o.gpuBoundMedianMs && current > o.minViewDistance) {
       const failedRaise = now - this.lastRaiseAt < o.failedRaiseMs
       if (failedRaise) {
         this.blockedDistance = current
@@ -170,15 +188,20 @@ export class AdaptivePacing {
     let frames = 0
     let hitches = 0
     let first = Infinity
+    const gaps = this.medianScratch
+    gaps.length = 0
     for (let i = this.head; i < this.times.length; i++) {
       const t = this.times[i]!
       if (t < from) continue
       frames++
+      gaps.push(this.gaps[i]!)
       if (t - this.gaps[i]! < first) first = t - this.gaps[i]!
       if (this.gaps[i]! > this.opts.hitchMs) hitches++
     }
     const seconds = frames > 0 ? (now - first) / 1000 : 0
+    gaps.sort((a, b) => a - b)
     return {
+      medianMs: gaps.length > 0 ? gaps[gaps.length >> 1]! : 0,
       // the span is (almost) fully observed
       covered: seconds * 1000 >= spanMs * 0.9,
       fps: seconds > 0 ? frames / seconds : 0,

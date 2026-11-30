@@ -80,7 +80,8 @@ function createRenderer(workerCount = 2, worldView?: DisplayWorldOptions['worldV
       world: {
         chunksLoadedCount: 0,
         chunksTotalNumber: 0,
-        chunksFullInfo: ''
+        chunksFullInfo: '',
+        pacingInfo: ''
       },
       renderer: {
         timeline: { live: [], frozen: [], lastSecond: [] }

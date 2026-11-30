@@ -187,7 +187,9 @@ class TopRightStats {
     const visible = level > 0
     if (visible) {
       this.timeline.setVisible(true)
-      this.stats2.dom.style.display = level >= 2 ? 'block' : 'none'
+      // the JS heap panel floats loose on phones: there the heap number is in the advanced stats' "smooth" line instead
+      const touch = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches
+      this.stats2.dom.style.display = level >= 2 && !touch ? 'block' : 'none'
       this.statsGl.container.style.display = level >= 2 ? 'block' : 'none'
     } else {
       this.timeline.setVisible(false)
@@ -444,6 +446,30 @@ export class DocumentRenderer {
       // follows the resolution option and devicePixelRatio changes (browser zoom, another monitor)
       this.updatePixelRatio()
     }, 1000)
+  }
+
+  /**
+   * One compact line for the advanced stats (readable on a phone): what Auto smoothness and Auto resolution do now, `↓` = lowered by them.
+   * e.g. `smooth: RD 2↓ of 3 · cap 60↓ · res 1.2x↓ 60% · 4 hitch/min`; `GPU` when the median frame is slow (resolution's job).
+   */
+  pacingStatusText(): string {
+    const status = this.pacing.status(performance.now())
+    const parts: string[] = []
+    if (!this.config.adaptivePacing) parts.push('off')
+    const viewDistance = this.pacingViewDistance?.()
+    if (viewDistance !== undefined) {
+      parts.push(this.pacing.viewDistanceLimit === undefined ? `RD ${viewDistance}` : `RD ${viewDistance}↓ of ${status.lowerFrom ?? '?'}`)
+    }
+    if (this.config.fpsLimit) parts.push(`cap ${this.config.fpsLimit}`)
+    else parts.push(this.pacing.frameCap ? `cap ${this.pacing.frameCap}↓` : 'no cap')
+    const pixelRatio = Math.round(this.renderer.getPixelRatio() * 100) / 100
+    const scale = this.adaptiveResolution.scale
+    parts.push(scale < 1 ? `res ${pixelRatio}x↓ ${Math.round(scale * 100)}%` : `res ${pixelRatio}x${this.config.adaptiveResolution ? '' : ' fixed'}`)
+    parts.push(status.settling ? 'settling' : `${Math.round(status.hitchesPerMin)} hitch/min${status.gpuBound ? ' GPU' : ''}`)
+    // JS heap (Chromium only; on the main thread)
+    const heap = (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory?.usedJSHeapSize
+    if (heap) parts.push(`JS ${Math.round(heap / 1024 / 1024)} MB`)
+    return `smooth: ${parts.join(' · ')}`
   }
 
   /** the player's frame limit, else the adaptive pacing's cap */

@@ -97,4 +97,13 @@ describe('AdaptivePacing', () => {
     expect(pacing.onFrame(state.now, 10_000, 3)).toBeUndefined()
     expect(play(pacing, state, 30, 60, () => 0)).toEqual([])
   })
+
+  it('leaves a GPU-bound device to Auto resolution: no render distance step when the median frame is slow', () => {
+    const pacing = new AdaptivePacing()
+    pacing.reset(0)
+    // 40 FPS median (25 ms) with frequent hitches: the GPU is the limit
+    const changes = play(pacing, { now: 0, requested: 3 }, 90, 40, () => 30)
+    expect(changes).toEqual([])
+    expect(pacing.status(90_000).gpuBound).toBe(true)
+  })
 })

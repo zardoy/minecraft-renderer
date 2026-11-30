@@ -174,7 +174,8 @@ export const createGraphicsBackendOffThread: GraphicsBackendLoader = async initO
         const advanced = (initOptions.config.statsVisible ?? 0) > 1
         chunksStat.setVisibility(advanced)
         if (advanced) {
-          chunksStat.updateText(options.nonReactiveState.world.chunksFullInfo)
+          const { chunksFullInfo, pacingInfo } = options.nonReactiveState.world
+          chunksStat.updateText(pacingInfo ? `${chunksFullInfo}\n${pacingInfo}` : chunksFullInfo)
         }
       }, 200)
     },

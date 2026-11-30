@@ -85,7 +85,8 @@ function createRenderer(enableOwner = false, workerCount = 2, version = '1.17.1'
       world: {
         chunksLoadedCount: 0,
         chunksTotalNumber: 0,
-        chunksFullInfo: ''
+        chunksFullInfo: '',
+        pacingInfo: ''
       },
       renderer: {
         timeline: { live: [], frozen: [], lastSecond: [] }

@@ -194,7 +194,8 @@ export const getDefaultRendererState = (): {
       world: {
         chunksLoadedCount: 0,
         chunksTotalNumber: 0,
-        chunksFullInfo: '-'
+        chunksFullInfo: '-',
+        pacingInfo: ''
       },
       renderer: {
         timeline: {

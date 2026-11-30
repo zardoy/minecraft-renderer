@@ -884,6 +884,10 @@ export class WorldRendererThree extends WorldRendererCommon {
   }
 
   debugOverlayAdded = false
+
+  /** Auto smoothness / resolution line for the advanced stats (set by the backend, see DocumentRenderer.pacingStatusText) */
+
+  pacingStatusText: (() => string) | undefined
   addDebugOverlay() {
     if (this.debugOverlayAdded) return
     this.debugOverlayAdded = true
@@ -915,10 +919,6 @@ export class WorldRendererThree extends WorldRendererCommon {
         if (camCollisionBytes > 0) {
           text += `CAM: ${formatCompact(camCollisionBytes)}b `
         }
-        const entityLightBytes = this.rendererLightCache.getAllocatedBytes()
-        if (entityLightBytes > 0) {
-          text += `ELIGHT: ${formatCompact(entityLightBytes)}b `
-        }
         const pf = formatPerformanceFactorsDebug(this.reactiveState.world.instabilityFactors)
         if (pf) text += `PF: ${pf} `
         const occStats = this.chunkMeshManager.getOcclusionRebuildStats()
@@ -926,7 +926,8 @@ export class WorldRendererThree extends WorldRendererCommon {
           text += `OCC: ${occStats.durationMs.toFixed(1)}ms/${occStats.nodeCount}n `
         }
         // entities can be seen in F3
-        pane.updateText(text)
+        const pacing = this.pacingStatusText?.()
+        pane.updateText(pacing ? `${pacing}\n${text}` : text)
         this.backendInfoReport = text
       }
     }, 200)
