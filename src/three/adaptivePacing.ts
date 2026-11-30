@@ -84,6 +84,8 @@ export class AdaptivePacing {
   private blockedDistance: number | undefined
   private blockedUntil = -Infinity
   private readonly medianScratch: number[] = []
+  private capReleasedAt = -Infinity
+  private capHoldUntil = -Infinity
 
   constructor(options: AdaptivePacingOptions = {}) {
     this.opts = { ...DEFAULTS, ...options }
@@ -100,6 +102,16 @@ export class AdaptivePacing {
     }
   }
 
+  /**
+   * Frames are paced on purpose now (a frame limit: background rendering of an unfocused window, the player's limit): they say nothing
+   * about stutter. Forget the frames so far and judge again from frames after the pacing ends (a 20 FPS background limit made every
+   * frame a 50 ms "hitch" and switched the 60 FPS cap on for a 170 Hz screen).
+   */
+  hold(now: number) {
+    this.clearFrames()
+    this.quietUntil = Math.max(this.quietUntil, now + this.opts.graceMs)
+  }
+
   /** New world, dimension or teleport: start over, keep nothing from the last place. */
   reset(now: number) {
     this.frameCap = undefined
@@ -108,6 +120,8 @@ export class AdaptivePacing {
     this.blockedDistance = undefined
     this.blockedUntil = -Infinity
     this.lastRaiseAt = -Infinity
+    this.capReleasedAt = -Infinity
+    this.capHoldUntil = -Infinity
     this.clearFrames()
     this.quietUntil = now + this.opts.graceMs
   }
@@ -142,7 +156,16 @@ export class AdaptivePacing {
 
     if (this.frameCap === undefined && lower.covered && lower.fps > o.capAboveFps && lower.hitchesPerMin >= o.capHitchesPerMin) {
       this.frameCap = 60
+      // capped again soon after a release: the release failed, keep the cap for a while
+      if (now - this.capReleasedAt < o.failedRaiseMs) this.capHoldUntil = now + o.ceilingHoldMs
       return this.changed(now, `${lower.hitchesPerMin.toFixed(0)} hitches/min at ${lower.fps.toFixed(0)} FPS: cap at 60`)
+    }
+
+    // the cap goes again once play stays smooth (it used to stay for the whole session)
+    if (this.frameCap !== undefined && raise.covered && raise.hitchesPerMin <= o.raiseHitchesPerMin && now >= this.capHoldUntil) {
+      this.frameCap = undefined
+      this.capReleasedAt = now
+      return this.changed(now, `${raise.hitchesPerMin.toFixed(1)} hitches/min: no cap`)
     }
 
     if (lower.covered && lower.hitchesPerMin >= o.lowerHitchesPerMin && lower.medianMs <= o.gpuBoundMedianMs && current > o.minViewDistance) {

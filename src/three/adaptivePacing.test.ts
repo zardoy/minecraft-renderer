@@ -106,4 +106,31 @@ describe('AdaptivePacing', () => {
     expect(changes).toEqual([])
     expect(pacing.status(90_000).gpuBound).toBe(true)
   })
+
+  it('releases the 60 FPS cap once play stays smooth', () => {
+    const pacing = new AdaptivePacing()
+    const state = { now: 0, requested: 3 }
+    pacing.reset(0)
+    play(pacing, state, 60, 90, () => 10)
+    expect(pacing.frameCap).toBe(60)
+    const changes = play(pacing, state, 120, 90, () => 0)
+    expect(changes.at(-1)!.frameCap).toBeUndefined()
+    expect(pacing.frameCap).toBeUndefined()
+  })
+
+  it('ignores frames paced on purpose: a 20 FPS background limit after fast frames does not cap', () => {
+    const pacing = new AdaptivePacing()
+    const state = { now: 0, requested: 3 }
+    pacing.reset(0)
+    // 170 Hz play, then the window loses focus: 20 FPS background frames (50+ ms each), which the renderer holds instead of judging
+    play(pacing, state, 30, 170, () => 0)
+    for (let i = 0; i < 200; i++) {
+      state.now += 55
+      pacing.hold(state.now)
+    }
+    // focus back: smooth again
+    const changes = play(pacing, state, 60, 170, () => 0)
+    expect(changes).toEqual([])
+    expect(pacing.frameCap).toBeUndefined()
+  })
 })
