@@ -532,7 +532,10 @@ export class DocumentRenderer {
           this.updatePixelRatio()
         }
       }
-      if (this.config.adaptivePacing && this.pacingViewDistance && frameInterval > 0 && !this.config.timeoutRendering && !pageHidden) {
+      if (this.config.adaptivePacing && (this.config.fpsLimit || this.config.timeoutRendering || pageHidden)) {
+        // paced on purpose (background rendering of an unfocused window, the player's limit) or hidden: nothing to judge
+        this.pacing.hold(frameStart)
+      } else if (this.config.adaptivePacing && this.pacingViewDistance && frameInterval > 0) {
         const change = this.pacing.onFrame(frameStart, frameInterval, this.pacingViewDistance())
         if (change) this.onPacingChange?.(change)
       }

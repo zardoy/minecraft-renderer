@@ -152,7 +152,7 @@ export const defaultGraphicsBackendConfig: GraphicsBackendConfig = {
   timeoutRendering: false,
   maxPixelRatio: 2,
   adaptiveResolution: true,
-  adaptivePacing: true
+  adaptivePacing: false
 }
 
 /**
