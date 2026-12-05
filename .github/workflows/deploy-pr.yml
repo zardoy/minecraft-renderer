@@ -7,8 +7,11 @@ on:
 
 jobs:
   deploy:
-    # Only run when /deploy is commented on a PR
-    if: github.event.issue.pull_request != '' && contains(github.event.comment.body, '/deploy')
+    # Only run when an owner, member or collaborator comments /deploy on a PR (it builds the PR's code)
+    if: >-
+      github.event.issue.pull_request != '' &&
+      contains(github.event.comment.body, '/deploy') &&
+      contains(fromJson('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -18,8 +21,10 @@ jobs:
     steps:
       - name: Parse CLIENT_REF from comment
         id: client_ref
+        # the comment is passed as an env var: interpolating it into the script ran any shell it contained
+        env:
+          BODY: ${{ github.event.comment.body }}
         run: |
-          BODY="${{ github.event.comment.body }}"
           ARG=$(echo "$BODY" | sed -n 's/^\/deploy[[:space:]]*//p' | tr -d '[:space:]')
           if [[ "$ARG" == "no" ]]; then
             echo "ref=" >> $GITHUB_OUTPUT
