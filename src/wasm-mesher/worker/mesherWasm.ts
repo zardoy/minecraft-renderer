@@ -55,6 +55,7 @@ import {
   isClientLightTraceEnabled,
   postClientLightTrace
 } from '../../lighting/debug/clientLightTrace'
+import { getWasmMesherBinaryUrl } from '../wasmBinaryUrl'
 
 let wasm: typeof import('../runtime-build/wasm_mesher.js') | null = null
 let wasmInitialized = false
@@ -138,7 +139,7 @@ async function initWasm() {
   try {
     wasmInitialized = true
     wasm = await import('../runtime-build/wasm_mesher.js')
-    ;(await wasm.default('/wasm_mesher_bg.wasm')) as any
+    ;(await wasm.default(getWasmMesherBinaryUrl())) as any
     wasmReady = true // instance is now usable; drained packets below will pass the guard
 
     if (pendingUpdateLightV17.length > 0) {

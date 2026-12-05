@@ -15,6 +15,7 @@ import {
   isClientLightTraceEnabled,
   postClientLightTrace
 } from '../debug/clientLightTrace'
+import { getWasmMesherBinaryUrl } from '../../wasm-mesher/wasmBinaryUrl'
 
 type WasmEngine = {
   readonly fallbackRelights?: number
@@ -64,7 +65,7 @@ async function handle(data: any) {
   switch (data.type) {
     case 'init': {
       wasm = await import('../../wasm-mesher/runtime-build/wasm_mesher.js')
-      await wasm.default('/wasm_mesher_bg.wasm')
+      await wasm.default(getWasmMesherBinaryUrl())
       const Engine = (wasm as unknown as { JsLightEngine: new (minY: number, height: number) => WasmEngine }).JsLightEngine
       worldMinY = data.worldMinY ?? 0
       engine = new Engine(worldMinY, data.worldHeight ?? 256)
