@@ -21,7 +21,6 @@ export type OcclusionUpdateParams = {
   cameraWorldX: number
   cameraWorldY: number
   cameraWorldZ: number
-  viewDistance: number
   sectionHeight: number
   worldMinY: number
   worldMaxY: number
@@ -109,14 +108,6 @@ export function occlusionSectionRecordsEqual(a: OcclusionSectionRecord, b: Occlu
   )
 }
 
-/**
- * Horizontal only, like vanilla (its ViewArea holds every section of the columns in range). A vertical limit hid the whole
- * ground while flying more than `viewDistance` section rows above it.
- */
-function isInViewDistance(camX: number, camZ: number, secX: number, secZ: number, viewDistance: number): boolean {
-  return Math.abs(Math.floor(secX / 16) - Math.floor(camX / 16)) <= viewDistance && Math.abs(Math.floor(secZ / 16) - Math.floor(camZ / 16)) <= viewDistance
-}
-
 export class SectionOcclusionGraph {
   private readonly sections = new Map<string, OcclusionSectionRecord>()
   private readonly nodeByKey = new Map<string, OcclusionNode>()
@@ -190,7 +181,6 @@ export class SectionOcclusionGraph {
     const queue: OcclusionNode[] = []
     this.initializeQueueForFullUpdate(cameraKey, queue, params)
 
-    const cam = parseSectionKey(cameraKey)
     let head = 0
     while (head < queue.length) {
       const node = queue[head++]!
@@ -206,11 +196,10 @@ export class SectionOcclusionGraph {
       for (let dirIndex = 0; dirIndex < DIRECTIONS.length; dirIndex++) {
         const exitDir = DIRECTIONS[dirIndex]!
         const neighborSectionKey = record.neighborKeys[dirIndex]!
+        // No distance limit (vanilla stops at its view distance, which is also the size of its ViewArea): the graph holds the sections of
+        // the loaded columns, and the renderer draws columns past the view distance too (the kept ring, columns the server unloaded). A
+        // limit culled them while they were in plain view, and they blinked while a rebuild was pending (the filter is off meanwhile).
         if (!this.sections.has(neighborSectionKey)) continue
-        const neighbor = this.sections.get(neighborSectionKey)!
-        if (!isInViewDistance(cam.x, cam.z, neighbor.sectionX, neighbor.sectionZ, params.viewDistance)) {
-          continue
-        }
 
         if (node.hasDirection(oppositeDirection(exitDir))) continue
 
@@ -263,29 +252,25 @@ export class SectionOcclusionGraph {
 
     const camChunkX = Math.floor(cam.x / 16)
     const camChunkZ = Math.floor(cam.z / 16)
+    const center = new Vec3(cam.x + 8, cam.y + 8, cam.z + 8)
     const seeds: Array<{ node: OcclusionNode; distSq: number }> = []
 
-    for (let dx = -params.viewDistance; dx <= params.viewDistance; dx++) {
-      for (let dz = -params.viewDistance; dz <= params.viewDistance; dz++) {
-        const key = sectionKeyFromWorld((camChunkX + dx) * 16, surfaceY, (camChunkZ + dz) * 16)
-        if (!this.sections.has(key)) continue
-        const neighbor = this.sections.get(key)!
-        if (!isInViewDistance(cam.x, cam.z, neighbor.sectionX, neighbor.sectionZ, params.viewDistance)) {
-          continue
-        }
+    // every loaded column's section at the world's top (or bottom) edge, like the BFS: no view distance limit
+    for (const [key, section] of this.sections) {
+      if (section.sectionY !== surfaceY) continue
+      const dx = Math.floor(section.sectionX / 16) - camChunkX
+      const dz = Math.floor(section.sectionZ / 16) - camChunkZ
 
-        const entryDir = belowMin ? Direction.UP : Direction.DOWN
-        const node = new OcclusionNode(key, entryDir, 0)
-        node.setDirections(0, entryDir)
-        if (dx > 0) node.setDirections(node.directions, Direction.EAST)
-        else if (dx < 0) node.setDirections(node.directions, Direction.WEST)
-        if (dz > 0) node.setDirections(node.directions, Direction.SOUTH)
-        else if (dz < 0) node.setDirections(node.directions, Direction.NORTH)
+      const entryDir = belowMin ? Direction.UP : Direction.DOWN
+      const node = new OcclusionNode(key, entryDir, 0)
+      node.setDirections(0, entryDir)
+      if (dx > 0) node.setDirections(node.directions, Direction.EAST)
+      else if (dx < 0) node.setDirections(node.directions, Direction.WEST)
+      if (dz > 0) node.setDirections(node.directions, Direction.SOUTH)
+      else if (dz < 0) node.setDirections(node.directions, Direction.NORTH)
 
-        const center = new Vec3(cam.x + 8, cam.y + 8, cam.z + 8)
-        const distSq = center.distanceTo(new Vec3(neighbor.sectionX + 8, neighbor.sectionY + 8, neighbor.sectionZ + 8))
-        seeds.push({ node, distSq })
-      }
+      const distSq = center.distanceTo(new Vec3(section.sectionX + 8, section.sectionY + 8, section.sectionZ + 8))
+      seeds.push({ node, distSq })
     }
 
     seeds.sort((a, b) => a.distSq - b.distSq)

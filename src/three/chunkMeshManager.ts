@@ -517,7 +517,6 @@ export class ChunkMeshManager {
       cameraWorldX,
       cameraWorldY,
       cameraWorldZ,
-      viewDistance: this.worldRenderer.viewDistance,
       sectionHeight,
       worldMinY: worldSizeParams.minY,
       worldMaxY: worldSizeParams.minY + worldSizeParams.worldHeight
