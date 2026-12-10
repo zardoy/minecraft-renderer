@@ -10,7 +10,6 @@ const UPDATE_PARAMS = {
   cameraWorldX: 8,
   cameraWorldY: 8,
   cameraWorldZ: 8,
-  viewDistance: 4,
   sectionHeight: 16,
   worldMinY: 0,
   worldMaxY: 256

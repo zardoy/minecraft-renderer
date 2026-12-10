@@ -10,7 +10,6 @@ const DEFAULT_PARAMS = {
   cameraWorldX: 8,
   cameraWorldY: 8,
   cameraWorldZ: 8,
-  viewDistance: 4,
   sectionHeight: 16,
   worldMinY: 0,
   worldMaxY: 256
@@ -126,4 +125,21 @@ test('flying far above the ground (more than viewDistance section rows) still re
   expect(visible.has('0,128,0')).toBe(true)
   expect(visible.has('0,64,0')).toBe(true)
   expect(visible.has('0,0,0')).toBe(true)
+})
+
+test('loaded columns past the view distance are reached (the kept ring and columns the server unloaded are drawn too)', () => {
+  const graph = new SectionOcclusionGraph()
+  // a row of open sections 10 columns long: the renderer keeps columns one ring past the view distance and longer when the server
+  // unloads them; a view distance limit culled them while in plain view (render distance 1: the whole ring ahead blinked, then vanished)
+  for (let x = 0; x < 160; x += 16) reg(graph, `${x},0,0`)
+  const visible = runUpdate(graph)
+  for (let x = 0; x < 160; x += 16) expect(visible.has(`${x},0,0`)).toBe(true)
+})
+
+test('a camera outside the world height seeds from every loaded column, however far', () => {
+  const graph = new SectionOcclusionGraph()
+  reg(graph, '0,0,0')
+  reg(graph, '160,0,0')
+  const visible = runUpdate(graph, { cameraWorldY: -32 })
+  expect(visible.has('160,0,0')).toBe(true)
 })
