@@ -1,0 +1,278 @@
+/**
+ * GPU-driven section culling and the draw arguments it produces.
+ *
+ * Per frame and per geometry stream (cubes, quads, blended quads):
+ *
+ *   1. **cull**: one workgroup per section slot. Lane 0 frustum-tests the section's 16^3 box in
+ *      camera-relative space, keeps the direction runs that can face the camera, and reserves room
+ *      in the visible list with one `atomicAdd`. The workgroup then writes the kept item indices.
+ *   2. **finalize**: one workgroup. Turns the visible count into the draw's instance count, fills
+ *      the rest of the last draw chunk with a sentinel the vertex shader drops, and resets the
+ *      counter for the next frame. The CPU never writes the draw arguments after creation.
+ *
+ * The draw is one `drawIndexedIndirect` over a shared index buffer of `DRAW_CHUNK_QUADS` quads
+ * ([0,1,2, 2,1,3] per quad); each instance is one chunk of the visible list. Large instances keep
+ * vertex waves full (tiny 4-6 vertex instances waste most of a wave on many GPUs), and the index
+ * buffer lets the GPU reuse the 4 corner vertices of a quad instead of shading 6.
+ */
+
+import * as THREE from 'three/webgpu'
+import {
+  Fn,
+  If,
+  Loop,
+  uint,
+  int,
+  float,
+  vec3,
+  uniform,
+  atomicAdd,
+  atomicLoad,
+  atomicStore,
+  workgroupArray,
+  workgroupBarrier,
+  workgroupId,
+  localId
+} from 'three/tsl'
+
+import { SECTION_META_STRIDE, RUN_COUNTS_OFFSET, FACE_DIRECTIONS } from './globalBlockBufferGPU'
+import { storageTyped, node } from './shaders/tslCompat'
+
+export const CULL_WORKGROUP_SIZE = 64
+const FINALIZE_WORKGROUP_SIZE = 256
+
+/** Quads per draw instance: 65536 corner vertices, so the shared index buffer stays 16-bit. */
+export const DRAW_CHUNK_QUADS = 16_384
+export const DRAW_CHUNK_INDICES = DRAW_CHUNK_QUADS * 6
+
+/** Visible-list entry past the frame's count (tail of the last chunk); the vertex shader drops it. */
+export const VISIBLE_SENTINEL = 0xff_ff_ff_ff
+
+/**
+ * Draw args buffer (u32):
+ *   0..4  drawIndexedIndirect: indexCount, instanceCount, firstIndex, baseVertex, firstInstance
+ *   5     visible counter, accumulated by the cull pass, reset by finalize
+ *   6     last frame's visible count (stats)
+ */
+export const ARGS_LENGTH = 8
+const ARG_INSTANCE_COUNT = 1
+const ARG_COUNTER = 5
+const ARG_LAST_VISIBLE = 6
+
+export function createDrawArgs(): THREE.IndirectStorageBufferAttribute {
+  const args = new Uint32Array(ARGS_LENGTH)
+  args[0] = DRAW_CHUNK_INDICES
+  return new THREE.IndirectStorageBufferAttribute(args, 1)
+}
+
+/** The visible list for a stream of `capacity` items, with room for the sentinel tail. */
+export function createVisibleList(capacity: number): THREE.StorageBufferAttribute {
+  const size = Math.max(1, Math.ceil(capacity / DRAW_CHUNK_QUADS)) * DRAW_CHUNK_QUADS
+  return new THREE.StorageBufferAttribute(new Uint32Array(size), 1)
+}
+
+/** Shared index buffer: DRAW_CHUNK_QUADS quads of [0,1,2, 2,1,3]. */
+export function createChunkIndex(): THREE.BufferAttribute {
+  const indices = new Uint16Array(DRAW_CHUNK_INDICES)
+  for (let q = 0; q < DRAW_CHUNK_QUADS; q++) {
+    const v = q * 4
+    const i = q * 6
+    indices[i] = v
+    indices[i + 1] = v + 1
+    indices[i + 2] = v + 2
+    indices[i + 3] = v + 2
+    indices[i + 4] = v + 1
+    indices[i + 5] = v + 3
+  }
+  return new THREE.BufferAttribute(indices, 1)
+}
+
+/**
+ * Whether any face of a direction in a section can face the camera. The camera sits at the
+ * origin, so each test is one sign comparison: an UP face at relative height h faces the camera
+ * iff h < 0, so the UP run survives iff the section's lowest point is below the camera.
+ * Conservative at section granularity (a section around the camera keeps all six).
+ * Order matches faceId: UP, DOWN, EAST, WEST, SOUTH, NORTH.
+ */
+const DIRECTION_VISIBLE: ReadonlyArray<(boxMin: any, boxMax: any) => any> = [
+  boxMin => boxMin.y.lessThan(float(0)),
+  (_boxMin, boxMax) => boxMax.y.greaterThan(float(0)),
+  boxMin => boxMin.x.lessThan(float(0)),
+  (_boxMin, boxMax) => boxMax.x.greaterThan(float(0)),
+  boxMin => boxMin.z.lessThan(float(0)),
+  (_boxMin, boxMax) => boxMax.z.greaterThan(float(0))
+]
+
+export type CullUniforms = ReturnType<typeof createCullUniforms>
+
+export function createCullUniforms() {
+  return {
+    // vec3 + int() at use sites: section indices are exact in float32 at any renderable range
+    sectionOriginRel: uniform(new THREE.Vector3(0, 0, 0)),
+    originDelta: uniform(new THREE.Vector3(0, 0, 0)),
+    cameraOriginFrac: uniform(new THREE.Vector3(0, 0, 0)),
+    /** 0 = keep every section (debug / parity checks). */
+    frustumCullEnabled: uniform(1),
+    /** 0 = keep every direction run. */
+    faceDirectionCullEnabled: uniform(1)
+  }
+}
+
+export type CullResources = {
+  sectionMeta: THREE.StorageBufferAttribute
+  visible: THREE.StorageBufferAttribute
+  args: THREE.IndirectStorageBufferAttribute
+  /** 6 planes as vec4(nx, ny, nz, d), camera-relative. */
+  frustumPlanes: THREE.StorageBufferAttribute
+}
+
+/** Cull node; dispatch with `renderer.compute(node, sectionSlots * CULL_WORKGROUP_SIZE)`. */
+export function createSectionCull(res: CullResources, u: CullUniforms) {
+  const metaBuf = storageTyped(res.sectionMeta, 'int', res.sectionMeta.count * SECTION_META_STRIDE).toReadOnly()
+  const visibleBuf = storageTyped(res.visible, 'uint', res.visible.count)
+  const argsBuf = storageTyped(res.args, 'uint', ARGS_LENGTH).toAtomic()
+  const planesBuf = storageTyped(res.frustumPlanes, 'vec4', 6).toReadOnly()
+
+  // per direction run: where it goes in the visible list, how many, where it starts in the stream
+  const runBase = workgroupArray('uint', FACE_DIRECTIONS)
+  const runCount = workgroupArray('uint', FACE_DIRECTIONS)
+  const runSource = workgroupArray('uint', FACE_DIRECTIONS)
+
+  return Fn(() => {
+    const section = workgroupId.x.toVar()
+    const lane = localId.x.toVar()
+    const m = int(section).mul(int(SECTION_META_STRIDE)).toVar()
+
+    If(lane.equal(uint(0)), () => {
+      for (let d = 0; d < FACE_DIRECTIONS; d++) runCount.element(uint(d)).assign(uint(0))
+
+      const itemCount = uint(metaBuf.element(m.add(int(4)))).toVar()
+      If(itemCount.greaterThan(uint(0)), () => {
+        const itemStart = uint(metaBuf.element(m.add(int(3)))).toVar()
+
+        // section box in the camera-relative space the vertex shaders build
+        const boxMin = vec3(
+          float(metaBuf.element(m).sub(int(u.sectionOriginRel.x)).mul(int(16))),
+          float(
+            metaBuf
+              .element(m.add(int(1)))
+              .sub(int(u.sectionOriginRel.y))
+              .mul(int(16))
+          ),
+          float(
+            metaBuf
+              .element(m.add(int(2)))
+              .sub(int(u.sectionOriginRel.z))
+              .mul(int(16))
+          )
+        )
+          .add(u.originDelta)
+          .sub(u.cameraOriginFrac)
+          .toVar()
+        const boxMax = boxMin.add(vec3(16)).toVar()
+
+        const inside = uint(1).toVar()
+        If(u.frustumCullEnabled.greaterThan(float(0.5)), () => {
+          for (let p = 0; p < 6; p++) {
+            const plane = planesBuf.element(uint(p)).toVar()
+            // the box corner furthest along the plane normal
+            const far = vec3(
+              plane.x.greaterThanEqual(float(0)).select(boxMax.x, boxMin.x),
+              plane.y.greaterThanEqual(float(0)).select(boxMax.y, boxMin.y),
+              plane.z.greaterThanEqual(float(0)).select(boxMax.z, boxMin.z)
+            )
+            If(plane.xyz.dot(far).add(plane.w).lessThan(float(0)), () => {
+              inside.assign(uint(0))
+            })
+          }
+        })
+
+        If(inside.equal(uint(1)), () => {
+          const total = uint(0).toVar()
+          const offset = uint(0).toVar()
+          for (let d = 0; d < FACE_DIRECTIONS; d++) {
+            const n = uint(metaBuf.element(m.add(int(RUN_COUNTS_OFFSET + d)))).toVar()
+            If(DIRECTION_VISIBLE[d]!(boxMin, boxMax).or(u.faceDirectionCullEnabled.lessThan(float(0.5))), () => {
+              runCount.element(uint(d)).assign(n)
+              runSource.element(uint(d)).assign(itemStart.add(offset))
+              runBase.element(uint(d)).assign(total)
+              total.addAssign(n)
+            })
+            offset.addAssign(n)
+          }
+          // a stream without direction runs (quads): one run of everything
+          If(offset.equal(uint(0)), () => {
+            runCount.element(uint(0)).assign(itemCount)
+            runSource.element(uint(0)).assign(itemStart)
+            runBase.element(uint(0)).assign(uint(0))
+            total.assign(itemCount)
+          })
+
+          const base = node(atomicAdd(argsBuf.element(uint(ARG_COUNTER)), total)).toVar()
+          for (let d = 0; d < FACE_DIRECTIONS; d++) node(runBase.element(uint(d))).addAssign(base)
+        })
+      })
+    })
+
+    workgroupBarrier()
+
+    for (let d = 0; d < FACE_DIRECTIONS; d++) {
+      const n = node(runCount.element(uint(d))).toVar()
+      If(n.greaterThan(uint(0)), () => {
+        const base = node(runBase.element(uint(d))).toVar()
+        const source = node(runSource.element(uint(d))).toVar()
+        Loop({ start: lane, end: n, type: 'uint', condition: '<', update: CULL_WORKGROUP_SIZE }, ({ i }: { i: any }) => {
+          visibleBuf.element(base.add(i)).assign(source.add(i))
+        })
+      })
+    }
+  })().compute(1, [CULL_WORKGROUP_SIZE, 1, 1])
+}
+
+/** Finalize node; dispatch with `renderer.compute(node, FINALIZE_THREADS)` after the cull. */
+export function createCullFinalize(res: Pick<CullResources, 'visible' | 'args'>) {
+  const visibleBuf = storageTyped(res.visible, 'uint', res.visible.count)
+  const argsBuf = storageTyped(res.args, 'uint', ARGS_LENGTH).toAtomic()
+  const shared = workgroupArray('uint', 2)
+
+  return Fn(() => {
+    const lane = localId.x.toVar()
+    If(lane.equal(uint(0)), () => {
+      const count = node(atomicLoad(argsBuf.element(uint(ARG_COUNTER)))).toVar()
+      const chunks = count
+        .add(uint(DRAW_CHUNK_QUADS - 1))
+        .div(uint(DRAW_CHUNK_QUADS))
+        .toVar()
+      atomicStore(argsBuf.element(uint(ARG_INSTANCE_COUNT)), chunks)
+      atomicStore(argsBuf.element(uint(ARG_LAST_VISIBLE)), count)
+      atomicStore(argsBuf.element(uint(ARG_COUNTER)), uint(0))
+      shared.element(uint(0)).assign(count)
+      shared.element(uint(1)).assign(chunks.mul(uint(DRAW_CHUNK_QUADS)))
+    })
+    workgroupBarrier()
+    const count = node(shared.element(uint(0))).toVar()
+    const end = node(shared.element(uint(1))).toVar()
+    Loop({ start: count.add(lane), end, type: 'uint', condition: '<', update: FINALIZE_WORKGROUP_SIZE }, ({ i }: { i: any }) => {
+      visibleBuf.element(i).assign(uint(VISIBLE_SENTINEL))
+    })
+  })().compute(1, [FINALIZE_WORKGROUP_SIZE, 1, 1])
+}
+
+export const FINALIZE_THREADS = FINALIZE_WORKGROUP_SIZE
+
+/** Extracts the 6 camera-relative frustum planes into the storage buffer. */
+const _frustum = new THREE.Frustum()
+const _viewProj = new THREE.Matrix4()
+
+export function updateFrustumPlanes(planes: THREE.StorageBufferAttribute, camera: THREE.Camera, reversedDepth = false): void {
+  _viewProj.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+  _frustum.setFromProjectionMatrix(_viewProj, camera.coordinateSystem, reversedDepth)
+  const arr = planes.array as Float32Array
+  for (const [i, p] of _frustum.planes.entries()) {
+    arr[i * 4] = p.normal.x
+    arr[i * 4 + 1] = p.normal.y
+    arr[i * 4 + 2] = p.normal.z
+    arr[i * 4 + 3] = p.constant
+  }
+  planes.needsUpdate = true
+}

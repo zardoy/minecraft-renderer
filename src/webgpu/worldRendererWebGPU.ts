@@ -1,0 +1,292 @@
+/**
+ * `WorldRendererCommon` implementation for the WebGPU backend.
+ *
+ * Extending `WorldRendererCommon` inherits chunk loading, mesher worker management, view distance,
+ * player state, the light coordinator and the whole `worldView` connection, so only the
+ * WebGPU-specific members live here: installing mesher output into the GPU buffers, the camera and
+ * the per-frame uniforms (sky level, fog).
+ *
+ * `outputFormat` is deliberately `'threeJs'`, not `'webgpu'`: `GlobalLegacyBufferGPU` consumes the
+ * threeJs shape (positions / colors / skyLights / blockLights / uvs / indices) and the shader-cube
+ * words are identical either way.
+ */
+
+import * as THREE from 'three/webgpu'
+import { Vec3 } from 'vec3'
+
+import { WorldRendererCommon } from '../lib/worldrendererCommon'
+import type { GraphicsInitOptions, DisplayWorldOptions } from '../graphicsBackend'
+import type { UpdateCameraOptions } from '../graphicsBackend/types'
+import { getCameraMovementTweenDurationMs, shouldRestartCameraPositionTween, type CameraMovementMode } from '../three/entity/interpolationPolicy'
+import type { MesherGeometryOutput } from '../mesher-shared/shared'
+import { calculateSkyLightSimple } from '../lib/skyLight'
+import { sectionTrace, noteInstalledSignature } from '../lib/sectionTrace'
+import { DocumentRendererGPU, type FrameStats } from './documentRendererGPU'
+import type { GlobalLegacyBufferGPU, LegacySectionGeometry } from './globalLegacyBufferGPU'
+
+type GeometryMessage = {
+  type: string
+  key: string
+  geometry?: MesherGeometryOutput
+  geometryId?: number
+  unchanged?: boolean
+  sameAs?: number
+}
+
+/** Section indices (world block coords / 16) from the "x,y,z" section key. */
+function sectionIndices(key: string): [number, number, number] {
+  const [x = 0, y = 0, z = 0] = key.split(',').map(Number)
+  return [Math.floor(x / 16), Math.floor(y / 16), Math.floor(z / 16)]
+}
+
+/** The worker may hand back plain arrays; the GPU buffers need typed arrays. */
+const asF32 = (value: ArrayLike<number> | Float32Array | undefined): Float32Array =>
+  value === undefined ? new Float32Array(0) : value instanceof Float32Array ? value : Float32Array.from(value)
+
+/** Opaque legacy geometry sits on the geometry itself, blended geometry under `blend`. */
+function quadGeometry(
+  geo: Pick<MesherGeometryOutput, 'positions' | 'colors' | 'skyLights' | 'blockLights' | 'uvs' | 'indices'> | undefined
+): LegacySectionGeometry | undefined {
+  if (!geo?.indices?.length || !geo.positions?.length) return undefined
+  return {
+    positions: asF32(geo.positions),
+    colors: asF32(geo.colors),
+    skyLights: asF32(geo.skyLights),
+    blockLights: asF32(geo.blockLights),
+    uvs: asF32(geo.uvs),
+    indices: geo.indices instanceof Uint32Array || geo.indices instanceof Uint16Array ? geo.indices : Uint32Array.from(geo.indices)
+  }
+}
+
+function feedQuadBuffer(
+  buffer: GlobalLegacyBufferGPU | undefined,
+  key: string,
+  geo: LegacySectionGeometry | undefined,
+  sx: number,
+  sy: number,
+  sz: number
+): void {
+  if (!buffer) return
+  if (!geo) {
+    buffer.removeSection(key)
+    return
+  }
+  if (!buffer.addSection(key, geo, sx, sy, sz)) buffer.removeSection(key)
+}
+
+export class WorldRendererWebGPU extends WorldRendererCommon {
+  outputFormat = 'threeJs' as const
+
+  readonly cameraWorldPos = new Vec3(0, 0, 0)
+  private readonly _sectionOriginRel = new THREE.Vector3()
+  private readonly _originDelta = new THREE.Vector3()
+  private readonly _cameraOriginFrac = new THREE.Vector3()
+  private readonly _fogColor = new THREE.Color()
+  private readonly backgroundColor = new THREE.Color(0.47, 0.65, 1)
+
+  constructor(
+    public documentRenderer: DocumentRendererGPU,
+    public initOptions: GraphicsInitOptions,
+    public displayOptions: DisplayWorldOptions
+  ) {
+    if (!displayOptions.resourcesManager) throw new Error('resourcesManager is required in displayOptions')
+    super(displayOptions.resourcesManager, displayOptions, initOptions)
+
+    displayOptions.rendererState.renderer = this.documentRenderer.support?.supported
+      ? `WebGPU (${this.documentRenderer.support.adapterInfo.vendor} ${this.documentRenderer.support.adapterInfo.architecture})`
+      : 'WebGPU'
+
+    this.documentRenderer.scene.background = this.backgroundColor
+    this.syncSkyLevelFromTime(this.timeOfTheDay)
+    void this.init()
+  }
+
+  handleWorkerMessage(data: GeometryMessage): void {
+    if (data.type !== 'geometry') return
+    const { key } = data
+    const [x, , z] = key.split(',')
+    if (!this.loadedChunks[`${x},${z}`] || !this.active) return
+
+    const decision = this.lightCoordinator.evaluateOwnerGeometry(data as any)
+    if (!decision.accepted || data.geometry?.hadErrors) {
+      const expectLaterFinished = !decision.accepted && this.lightCoordinator.isSessionLive()
+      this.lightCoordinator.noteRejectedOwnerGeometry(key, undefined, { expectLaterFinished })
+      return
+    }
+    this.lightCoordinator.acknowledgeAcceptedTopology(data as any)
+    if (decision.keepCovering) this.lightCoordinator.maybeDispatchCoveringRemesh(key)
+
+    if (data.unchanged) {
+      // Same mesh as the one installed; ask for the full one only when what is shown is not it.
+      if (this.installedGeometryIds.get(key) !== data.sameAs) this.requestFullGeometry(key)
+      return
+    }
+
+    const geometry = data.geometry
+    if (!geometry) return
+    if (sectionTrace.enabled) noteInstalledSignature(key, geometry as unknown as Parameters<typeof noteInstalledSignature>[1])
+    if (typeof data.geometryId === 'number') this.installedGeometryIds.set(key, data.geometryId)
+    else this.installedGeometryIds.delete(key)
+    this.installSection(key, geometry)
+  }
+
+  private installSection(key: string, geometry: MesherGeometryOutput): void {
+    const [sx, sy, sz] = sectionIndices(key)
+    const { blocks, legacy, blend } = this.documentRenderer
+
+    const cubes = geometry.shaderCubes
+    if (cubes && cubes.count > 0) {
+      if (!blocks.addSection(key, cubes.words, cubes.count, sx, sy, sz)) blocks.removeSection(key)
+    } else {
+      blocks.removeSection(key)
+    }
+
+    feedQuadBuffer(legacy, key, quadGeometry(geometry), sx, sy, sz)
+    feedQuadBuffer(blend, key, quadGeometry(geometry.blend), sx, sy, sz)
+  }
+
+  private removeSectionGeometry(key: string): void {
+    this.documentRenderer.blocks.removeSection(key)
+    this.documentRenderer.legacy?.removeSection(key)
+    this.documentRenderer.blend?.removeSection(key)
+  }
+
+  removeColumn(x: number, z: number, opts?: { preserveClientLight?: boolean }): void {
+    super.removeColumn(x, z, opts)
+    const sectionHeight = this.getSectionHeight()
+    for (let y = this.worldMinYRender; y < this.worldMaxYRender; y += sectionHeight) {
+      this.removeSectionGeometry(`${x},${y},${z}`)
+    }
+  }
+
+  resetWorld(): void {
+    super.resetWorld()
+    this.documentRenderer?.clearWorld()
+  }
+
+  /** First-person camera: the player's feet position plus the eye height (sneaking lowers it). */
+  setFirstPersonCamera(pos: Vec3 | null, yaw: number, pitch: number, options?: UpdateCameraOptions): void {
+    this.updateCamera(pos?.offset(0, this.playerStateReactive.eyeHeight, 0) ?? null, yaw, pitch, options)
+  }
+
+  /**
+   * Moves the camera to `pos` (eye position). Like the WebGL renderer, the position eases from where
+   * it is to each new target over a short time (physics ticks are coarser than frames); the easing
+   * runs in `render()`.
+   */
+  updateCamera(pos: Vec3 | null, yaw: number, pitch: number, options?: UpdateCameraOptions): void {
+    if (pos) {
+      const movementMode: CameraMovementMode = this.playerStateUtils.isSpectatingEntity() ? 'spectating' : (options?.movementMode ?? 'local-player')
+      const instant = options?.instant === true || this.displayOptions.inWorldRenderingConfig.instantCameraUpdate === true
+      const target = { x: pos.x, y: pos.y, z: pos.z }
+      if (
+        shouldRestartCameraPositionTween({ target, currentTarget: this.cameraTarget, movementMode, previousMovementMode: this.cameraMovementMode, instant })
+      ) {
+        this.cameraTarget = target
+        this.cameraMovementMode = movementMode
+        this.cameraFrom = { x: this.cameraWorldPos.x, y: this.cameraWorldPos.y, z: this.cameraWorldPos.z }
+        this.cameraTweenStart = performance.now()
+        this.cameraTweenMs = this.hasCameraPosition ? getCameraMovementTweenDurationMs(movementMode, instant) : 0
+        this.hasCameraPosition = true
+        if (this.cameraTweenMs === 0) this.placeCamera(target.x, target.y, target.z)
+      }
+    }
+    this.documentRenderer.camera.rotation.set(pitch, yaw, 0, 'ZYX')
+  }
+
+  private cameraTarget: { x: number; y: number; z: number } | null = null
+  private cameraFrom = { x: 0, y: 0, z: 0 }
+  private cameraMovementMode: CameraMovementMode | null = null
+  private cameraTweenStart = 0
+  private cameraTweenMs = 0
+  private hasCameraPosition = false
+
+  private advanceCamera(now: number): void {
+    const target = this.cameraTarget
+    if (!target || this.cameraTweenMs === 0) return
+    const t = Math.min(1, (now - this.cameraTweenStart) / this.cameraTweenMs)
+    const from = this.cameraFrom
+    this.placeCamera(from.x + (target.x - from.x) * t, from.y + (target.y - from.y) * t, from.z + (target.z - from.z) * t)
+    if (t >= 1) this.cameraTweenMs = 0
+  }
+
+  private placeCamera(x: number, y: number, z: number): void {
+    this.cameraWorldPos.set(x, y, z)
+    // integer section origin + fractional remainder: float32 in the shaders never holds a raw world coordinate
+    const sxi = Math.floor(x / 16)
+    const syi = Math.floor(y / 16)
+    const szi = Math.floor(z / 16)
+    this._sectionOriginRel.set(sxi, syi, szi)
+    this._originDelta.set(0, 0, 0)
+    this._cameraOriginFrac.set(x - sxi * 16, y - syi * 16, z - szi * 16)
+    this.documentRenderer.setCameraOrigin(this._sectionOriginRel, this._originDelta, this._cameraOriginFrac)
+    this.documentRenderer.camera.position.set(0, 0, 0)
+  }
+
+  timeUpdated(newTime: number): void {
+    this.syncSkyLevelFromTime(newTime)
+  }
+
+  private syncSkyLevelFromTime(timeOfDay: number): void {
+    const skyLevel = calculateSkyLightSimple(timeOfDay) / 15
+    this.documentRenderer.setSkyLevel(skyLevel)
+    // Sky / fog colour follows the same daylight factor until the skybox is ported.
+    const day = Math.max(0, Math.min(1, (skyLevel - 0.25) / 0.75))
+    this.backgroundColor.setRGB(0.02 + 0.45 * day, 0.03 + 0.62 * day, 0.08 + 0.92 * day)
+  }
+
+  /** Called by the backend once per animation frame, before the GPU frame is submitted. */
+  render(): void {
+    this.currentRenderedFrames++
+    const start = performance.now()
+    this.advanceCamera(start)
+
+    const config = this.displayOptions.inWorldRenderingConfig
+    const camera = this.documentRenderer.camera
+    const fov = config.fov * (Number.isFinite(this.playerStateReactive.fovMultiplier) ? this.playerStateReactive.fovMultiplier : 1)
+    if (camera.fov !== fov) {
+      camera.fov = fov
+      camera.updateProjectionMatrix()
+    }
+
+    const viewBlocks = this.viewDistance * 16
+    this._fogColor.copy(this.backgroundColor)
+    this.documentRenderer.setFog(this._fogColor, viewBlocks * 0.75, viewBlocks)
+
+    this.documentRenderer.renderFrame()
+
+    const totalTime = performance.now() - start
+    this.renderTimeAvgCount++
+    this.renderTimeAvg = (this.renderTimeAvg * (this.renderTimeAvgCount - 1) + totalTime) / this.renderTimeAvgCount
+    this.renderTimeMax = Math.max(this.renderTimeMax, totalTime)
+  }
+
+  changeBackgroundColor(color: [number, number, number]): void {
+    this.backgroundColor.setRGB(color[0], color[1], color[2])
+  }
+
+  changeCardinalLight(cardinalLight: string): void {
+    this.worldRendererConfig.cardinalLight = cardinalLight
+  }
+
+  updateShowChunksBorder(_value: boolean): void {
+    // Chunk-border debug geometry is not ported to the WebGPU backend yet.
+  }
+
+  updatePlayerEntity(_e: any): void {
+    // Entities are not rendered by this backend yet.
+  }
+
+  worldStop(): void {
+    this.documentRenderer.clearWorld()
+  }
+
+  destroy(): void {
+    super.destroy()
+    this.documentRenderer.clearWorld()
+  }
+
+  get frameStats(): FrameStats {
+    return this.documentRenderer.stats
+  }
+}
