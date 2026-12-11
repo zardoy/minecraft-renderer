@@ -2,13 +2,24 @@
 // This file takes WASM output and generates full Three.js buffer geometry
 
 import * as THREE from 'three'
+import { isClientLightProbeBlock } from '../../lighting/debug/clientLightProbe'
 import worldBlockProviderModule, { WorldBlockProvider } from 'mc-assets/dist/worldBlockProvider'
 import blocksAtlasesJson from 'mc-assets/dist/blocksAtlases.json'
 import blockStatesModels from 'mc-assets/dist/blockStatesModels.json'
 import MinecraftData from 'minecraft-data'
 import PrismarineBlockLoader from 'prismarine-block'
 import { Vec3 } from 'vec3'
-import { elemFaces, buildElementRotation, buildRotationMatrix, matmul3, matmulmat3, vecadd3, vecsub3 } from '../../mesher-shared/modelsGeometryCommon'
+import {
+  elemFaces,
+  buildElementRotation,
+  buildRotationMatrix,
+  aoLayerOffset,
+  faceLightCellOffset,
+  matmul3,
+  matmulmat3,
+  vecadd3,
+  vecsub3
+} from '../../mesher-shared/modelsGeometryCommon'
 import type { ExportedWorldGeometry, ExportedSection } from '../../mesher-shared/exportedGeometryTypes'
 import type { MesherGeometryOutput } from '../../mesher-shared/shared'
 import { bakeLegacyVertexColors } from '../../lib/bakeLegacyLight'
@@ -17,7 +28,10 @@ import type { World } from '../../mesher-shared/world'
 import { resolveBlockPropertiesForMeshing } from '../../mesher-shared/blockPropertiesForMeshing'
 import { isSemiTransparentBlockName } from '../../mesher-shared/models'
 import { faceIsCulled } from '../../mesher-shared/faceOcclusion'
+import { foliageSwayBase, foliageSwayLevel, tagFoliageUv } from '../../mesher-shared/foliageSway'
 import { buildShaderCubesFromWords, getShaderCubeResources, tryBuildShaderCubeInstances } from './shaderCubeBridge'
+import { appendGeometryIndices } from './geometryIndices'
+import { getBlockPosKey } from '../../lib/simpleUtils'
 import { getSideShading, vertexLightFromAo } from '../../mesher-shared/vertexShading'
 import tintsJson from 'minecraft-data/minecraft-data/data/pc/1.16.2/tints.json'
 
@@ -159,14 +173,21 @@ function sampleChannelLightAt(world: World, pos: Vec3): { block: number; sky: nu
   return world.getChannelLightNorm(pos)
 }
 
+/**
+ * Smooth light of one face corner: the average of the face's light cell and its three neighbours in the same layer.
+ * `lightCell` (see faceLightCellOffset) picks the layer: the neighbour layer for a face on the block boundary, the block's
+ * own layer for an inset face. Sampling the neighbour layer for an inset face (a ladder in a 1x1 shaft: the opposite wall)
+ * averaged four solid cells and rendered the face black.
+ */
 function smoothChannelLightAt(
   world: World,
   cursor: Vec3,
   faceDir: [number, number, number],
+  lightCell: readonly [number, number, number],
   cornerOffset: [number, number, number],
   faceIdx: number
 ): { block: number; sky: number } {
-  const neighbor = cursor.offset(faceDir[0], faceDir[1], faceDir[2])
+  const neighbor = cursor.offset(lightCell[0], lightCell[1], lightCell[2])
   const base = sampleChannelLightAt(world, neighbor)
 
   if (!world.config.smoothLighting) {
@@ -221,6 +242,16 @@ function smoothChannelLightAt(
 }
 
 /**
+ * Model a server put on this position (`minecraft-web-client:blockmodels`, stored per column in `world.customBlockModels`).
+ * The Rust side only decides which blocks and faces are visible; the model is chosen here, the same way `World.getBlock`
+ * applies it for the JS mesher (the block keeps its state, its name becomes the model).
+ */
+export function blockModelOverrideAt(world: World | undefined, x: number, y: number, z: number): string | undefined {
+  if (!world || world.customBlockModels.size === 0) return undefined
+  return world.customBlockModels.get(`${Math.floor(x / 16) * 16},${Math.floor(z / 16) * 16}`)?.[getBlockPosKey({ x, y, z })]
+}
+
+/**
  * Get or create cached block model with precomputed matrices
  */
 function getCachedBlockModel(
@@ -229,7 +260,8 @@ function getCachedBlockModel(
   blockProvider: WorldBlockProvider,
   PrismarineBlock: any,
   world?: World,
-  blockPos?: { x: number; y: number; z: number }
+  blockPos?: { x: number; y: number; z: number },
+  modelOverride?: string
 ): CachedBlockModel | null {
   const usePreflat = !!(world?.preflat && blockPos)
   let blockName: string
@@ -244,7 +276,8 @@ function getCachedBlockModel(
     blockProps = blockObj.getProperties()
   }
 
-  const cacheKey = usePreflat ? `${version}:${blockStateId}:${blockName}:${JSON.stringify(blockProps)}` : `${version}:${blockStateId}`
+  let cacheKey = usePreflat ? `${version}:${blockStateId}:${blockName}:${JSON.stringify(blockProps)}` : `${version}:${blockStateId}`
+  if (modelOverride) cacheKey += `:override:${modelOverride}`
   if (!(globalThis as any).__wasmBlockModelCache) {
     ;(globalThis as any).__wasmBlockModelCache = new Map()
   }
@@ -260,8 +293,14 @@ function getCachedBlockModel(
       blockName = blockObj.name
       blockProps = blockObj.getProperties()
     }
+    // like the JS mesher: the overridden block keeps its properties (e.g. facing) and resolves the named model, falling back to it
+    // when the pack's blockstate has no variant for those properties
+    if (modelOverride) blockName = modelOverride
 
-    const models = blockProvider.getAllResolvedModels0_1({ name: blockName, properties: blockProps as Record<string, string | number | boolean> }, false)
+    const models = blockProvider.getAllResolvedModels0_1(
+      { name: blockName, properties: blockProps as Record<string, string | number | boolean> },
+      !!modelOverride
+    )
 
     if (!models || models.length === 0) return null
 
@@ -628,12 +667,14 @@ export function renderWasmOutputToGeometry(
       }
     }
 
-    const cachedModel = getCachedBlockModel(blockStateId, version, blockProvider, PrismarineBlock, world, { x: bx, y: by, z: bz })
+    const modelOverride = blockModelOverrideAt(world, bx, by, bz)
+    const cachedModel = getCachedBlockModel(blockStateId, version, blockProvider, PrismarineBlock, world, { x: bx, y: by, z: bz }, modelOverride)
     if (!cachedModel) continue
 
     const neighborStateIdCache = new Map<string, number | null>()
 
-    if (shaderResources) {
+    // an overridden block is built from its model below: shader cubes take the texture of the block state, not of the model
+    if (shaderResources && !modelOverride) {
       const modelVars = cachedModel.models[0]
       const model = modelVars?.[0]
       const element = model?.elements?.[0]
@@ -690,7 +731,26 @@ export function renderWasmOutputToGeometry(
           },
           shaderWordBuffer
         )
-        if (emitted) continue
+        if (emitted) {
+          if (isClientLightProbeBlock(bx, by, bz)) {
+            console.log('[lightProbe:shaderCube]', {
+              time: Date.now(),
+              position: [bx, by, bz],
+              blockStateId,
+              name: prismBlock.name,
+              useModelLighting: false,
+              wasmSky: block.sky_light_data?.map(values => [...values]),
+              visibleFaces: block.visible_faces,
+              jsNeighborSky: Object.fromEntries(
+                Object.entries(elemFaces).map(([face, info]) => [
+                  face,
+                  world?.getChannelLightNorm(new Vec3(bx, by, bz).offset(info.dir[0], info.dir[1], info.dir[2])).sky
+                ])
+              )
+            })
+          }
+          continue
+        }
       }
     }
 
@@ -733,6 +793,8 @@ export function renderWasmOutputToGeometry(
         wasmFaceToDataIndex[faceIdx] = dataIndex++
       }
     }
+
+    const swayBase = foliageSwayBase(cachedModel.blockName, cachedModel.blockProps, cachedModel.isCube)
 
     for (const modelVars of models ?? []) {
       const model = modelVars[0]
@@ -840,20 +902,34 @@ export function renderWasmOutputToGeometry(
           const tint = getTint(matchingEFace, cachedModel.blockName, cachedModel.blockProps, biome, world)
 
           const useModelLighting = (!cachedModel.isCube || globalMatrix != null) && world
-          const baseChannels = useModelLighting
-            ? world.getChannelLightNorm(new Vec3(bx, by, bz).offset(transformedDirI[0], transformedDirI[1], transformedDirI[2]))
-            : null
+          if (isClientLightProbeBlock(bx, by, bz)) {
+            console.log('[lightProbe:face]', {
+              time: Date.now(),
+              position: [bx, by, bz],
+              faceName,
+              blockStateId,
+              name: prismBlock.name,
+              isCube: cachedModel.isCube,
+              rotated: globalMatrix != null,
+              useModelLighting: Boolean(useModelLighting),
+              wasmSky: skyValuesRaw ? [...skyValuesRaw] : null,
+              jsNeighborSky: world?.getChannelLightNorm(new Vec3(bx, by, bz).offset(...transformedDirI)).sky
+            })
+          }
+          // block-local corners (0..1), also used for the light cell below
+          const faceVertices = corners.map(pos => {
+            const vertex = [pos[0] ? maxx : minx, pos[1] ? maxy : miny, pos[2] ? maxz : minz]
+            return vecadd3(matmul3(globalMatrix, vecadd3(matmul3(localMatrix, vertex), localShift)), globalShift).map(v => v / 16)
+          })
+          const lightCell = faceLightCellOffset(transformedDirI, faceVertices)
+          const baseChannels = useModelLighting ? world.getChannelLightNorm(new Vec3(bx, by, bz).offset(lightCell[0], lightCell[1], lightCell[2])) : null
 
           const baseIndex = tgtPos.length / 3
           const computedAoValues = [3, 3, 3, 3]
           for (let cornerIdx = 0; cornerIdx < 4; cornerIdx++) {
             const pos = corners[cornerIdx]
 
-            let vertex = [pos[0] ? maxx : minx, pos[1] ? maxy : miny, pos[2] ? maxz : minz]
-
-            vertex = vecadd3(matmul3(localMatrix, vertex), localShift)
-            vertex = vecadd3(matmul3(globalMatrix, vertex), globalShift)
-            vertex = vertex.map(v => v / 16)
+            const vertex = faceVertices[cornerIdx]!
 
             const worldPos = [vertex[0] + (bx & 15) - 8, vertex[1] + (by & 15) - 8, vertex[2] + (bz & 15) - 8]
 
@@ -879,9 +955,10 @@ export function renderWasmOutputToGeometry(
               const side1Dir = matmul3(globalMatrix, [dx * mask1[0], dy * mask1[1], dz * mask1[2]])
               const side2Dir = matmul3(globalMatrix, [dx * mask2[0], dy * mask2[1], dz * mask2[2]])
 
-              const cornerDirI: [number, number, number] = [Math.round(cornerDir[0]), Math.round(cornerDir[1]), Math.round(cornerDir[2])]
-              const side1DirI: [number, number, number] = [Math.round(side1Dir[0]), Math.round(side1Dir[1]), Math.round(side1Dir[2])]
-              const side2DirI: [number, number, number] = [Math.round(side2Dir[0]), Math.round(side2Dir[1]), Math.round(side2Dir[2])]
+              // AO neighbours sit in the same layer as the light cell: the block's own layer for an inset face
+              const cornerDirI = aoLayerOffset(cornerDir, faceDir, lightCell)
+              const side1DirI = aoLayerOffset(side1Dir, faceDir, lightCell)
+              const side2DirI = aoLayerOffset(side2Dir, faceDir, lightCell)
 
               const side1 = world.getBlock(cursor.offset(side1DirI[0], side1DirI[1], side1DirI[2]))
               const side2 = world.getBlock(cursor.offset(side2DirI[0], side2DirI[1], side2DirI[2]))
@@ -896,7 +973,7 @@ export function renderWasmOutputToGeometry(
 
               const cornerDirL = matmul3(globalMatrix, [dx, dy, dz])
               const cornerOffsetI: [number, number, number] = [Math.round(cornerDirL[0]), Math.round(cornerDirL[1]), Math.round(cornerDirL[2])]
-              const channels = smoothChannelLightAt(world, cursor, faceDir, cornerOffsetI, faceIdx ?? 0)
+              const channels = smoothChannelLightAt(world, cursor, faceDir, lightCell, cornerOffsetI, faceIdx ?? 0)
               skyLightNorm = channels.sky
               blockLightNorm = channels.block
             } else {
@@ -919,11 +996,23 @@ export function renderWasmOutputToGeometry(
             tgtCol.push(tintAo[0], tintAo[1], tintAo[2])
             tgtSky.push(skyLightNorm)
             tgtBlock.push(blockLightNorm)
+            if (isClientLightProbeBlock(bx, by, bz)) {
+              console.log('[lightProbe:vertex]', {
+                time: Date.now(),
+                position: [bx, by, bz],
+                faceName,
+                cornerIdx,
+                useModelLighting: Boolean(useModelLighting),
+                skyLightNorm,
+                blockLightNorm
+              })
+            }
 
             const baseu = (pos[3] - 0.5) * uvcs - (pos[4] - 0.5) * uvsn + 0.5
             const basev = (pos[3] - 0.5) * uvsn + (pos[4] - 0.5) * uvcs + 0.5
-            const finalU = baseu * su + u
-            const finalV = basev * sv + v
+            const [tagu, tagv] = tagFoliageUv(baseu, basev, foliageSwayLevel(swayBase, vertex[1]!))
+            const finalU = tagu * su + u
+            const finalV = tagv * sv + v
             tgtUv.push(finalU, finalV)
           }
 
@@ -985,10 +1074,8 @@ export function renderWasmOutputToGeometry(
     blendSkyLights = liquidSkyLights.concat(blockBlendSkyLights)
     blendBlockLights = liquidBlockLights.concat(blockBlendBlockLights)
     blendUvs = liquidUvs.concat(blockBlendUvs)
-    blendIndices.push(...liquidIndices)
-    for (const idx of blockBlendIndices) {
-      blendIndices.push(idx + liquidVertexCount)
-    }
+    appendGeometryIndices(blendIndices, liquidIndices, 0)
+    appendGeometryIndices(blendIndices, blockBlendIndices, liquidVertexCount)
   }
 
   const shaderCubes = buildShaderCubesFromWords(shaderWordBuffer)

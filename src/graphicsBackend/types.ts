@@ -42,6 +42,12 @@ export interface GraphicsBackendConfig {
   statsVisible?: number
   sceneBackground: string
   timeoutRendering?: boolean
+  /** cap of the canvas pixel ratio (0 / undefined = the device ratio): phones report 3, and every pixel costs GPU time */
+  maxPixelRatio?: number
+  /** lower the pixel ratio while the GPU can't keep 50+ FPS, raise it back when it can (see three/adaptiveResolution.ts) */
+  adaptiveResolution?: boolean
+  /** cap the frame rate at 60 and lower the render distance while play stutters, raise it back when smooth (see three/adaptivePacing.ts) */
+  adaptivePacing?: boolean
   /** Default options when `startMenuBackground()` is called without arguments */
   menuBackground?: MenuBackgroundOptions
 }
@@ -70,6 +76,8 @@ export interface NonReactiveState {
     chunksLoadedCount: number
     chunksTotalNumber: number
     chunksFullInfo: string
+    /** Auto smoothness / Auto resolution state, one line for the advanced stats (see DocumentRenderer.pacingStatusText) */
+    pacingInfo: string
     allChunksLoaded?: boolean
   }
   renderer: {
@@ -88,12 +96,16 @@ export interface RendererReactiveState {
     heightmaps: Record<string, Int16Array>
     allChunksLoaded: boolean
     mesherWork: boolean
+    /** render distance the adaptive pacing allows now (0: no limit, the requested one); applied to the WorldView on the main thread */
+    viewDistanceLimit: number
     /** Low-FPS / render instability factors (see `performanceMonitor`). */
     instabilityFactors: PerformanceInstabilityFactors
     intersectMedia: any | null
   }
   renderer: string
   preventEscapeMenu: boolean
+  /** An immersive VR session is presenting (the page HUD is on the VR panel, the crosshair has no meaning there). */
+  inVrSession: boolean
 }
 
 // ============================================================================

@@ -8,6 +8,7 @@ import arrowTexture from 'mc-assets/dist/other-textures/1.21.2/entity/projectile
 import spectralArrowTexture from 'mc-assets/dist/other-textures/1.21.2/entity/projectiles/spectral_arrow.png'
 import tippedArrowTexture from 'mc-assets/dist/other-textures/1.21.2/entity/projectiles/tipped_arrow.png'
 import { loadNearestFilterTexture, loadTexture } from '../threeJsUtils'
+import { createEntityMaterial } from './entityMaterials'
 import { WorldRendererThree } from '../worldRendererThree'
 import entities from './entities.json'
 import { externalModels } from './objModels'
@@ -345,7 +346,7 @@ export function getMesh(
   geometry.setAttribute('skinWeight', new THREE.Float32BufferAttribute(geoData.skinWeights, 4))
   geometry.setIndex(geoData.indices)
 
-  const material = new THREE.MeshLambertMaterial({ transparent: true, alphaTest: 0.1, side: THREE.DoubleSide })
+  const material = createEntityMaterial()
   const mesh = new THREE.SkinnedMesh(geometry, material)
   mesh.add(...rootBones)
   mesh.bind(skeleton)
@@ -535,6 +536,7 @@ export class EntityMesh {
                     controller.playAnimation(gltf.animations[0].name, loop)
                   }
                 }
+                worldRenderer?.entities.onEntityMeshReady(this.mesh)
               })
               .catch(err => {
                 console.error('Failed to load GLTF model:', err)

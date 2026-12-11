@@ -58,11 +58,13 @@ function createRenderer(workerCount = 2, worldView?: DisplayWorldOptions['worldV
       heightmaps: {} as Record<string, Int16Array>,
       allChunksLoaded: false,
       mesherWork: false,
+      viewDistanceLimit: 0,
       instabilityFactors: defaultPerformanceInstabilityFactors(),
       intersectMedia: null
     },
     renderer: '',
-    preventEscapeMenu: false
+    preventEscapeMenu: false,
+    inVrSession: false
   })
 
   const displayOptions: DisplayWorldOptions = {
@@ -78,7 +80,8 @@ function createRenderer(workerCount = 2, worldView?: DisplayWorldOptions['worldV
       world: {
         chunksLoadedCount: 0,
         chunksTotalNumber: 0,
-        chunksFullInfo: ''
+        chunksFullInfo: '',
+        pacingInfo: ''
       },
       renderer: {
         timeline: { live: [], frozen: [], lastSecond: [] }

@@ -21,11 +21,10 @@ import {
   setLegacyLightmapParams,
   type RenderOrigin
 } from './shaders/legacyBlockShader'
-import { sectionIntersectsFrustum, setupLegacySectionMatrix, updateLegacySectionCullState } from './legacySectionCull'
-import { createShaderCubeMesh, disposeShaderCubeMesh } from './shaderCubeMesh'
+import { sectionBoxInFrustum, setupLegacySectionMatrix, updateLegacySectionCullState } from './legacySectionCull'
 import { GlobalBlockBuffer } from './globalBlockBuffer'
 import { buildVisibleCubeSpans } from './cubeDrawSpans'
-import { GlobalLegacyBuffer, type LegacySectionGeometry } from './globalLegacyBuffer'
+import { GlobalLegacyBuffer, type LegacySectionGeometry, type VisibleSectionSpan } from './globalLegacyBuffer'
 import { computeShaderSectionRaycastAabb, type ShaderSectionRaycastEntry } from './sectionRaycastAabb'
 import { getMesh } from './entity/EntityMesh'
 import type { WorldRendererThree } from './worldRendererThree'
@@ -34,7 +33,10 @@ import { disposeObject } from './threeJsUtils'
 import { getBannerTexture, createBannerMesh, releaseBannerTexture } from './bannerRenderer'
 import { getSignTexture, releaseSignTexture, disposeAllSignTextures } from './signTextureCache'
 import { BlockEntityLightRegistry } from '../lib/blockEntityLightRegistry'
+import { isClientLightTraceEnabled, recordClientLightTraceGpuSample } from '../lighting/debug/clientLightTrace'
 import { SectionOcclusionCull, hsvToRgb } from './occlusion/sectionOcclusionCull'
+import { SectionFadePass } from './sectionFadePass'
+import { VISIBILITY_SET_ALL_TRUE } from '../mesher-shared/visibilitySet'
 
 export interface ChunkMeshPool {
   mesh: THREE.Mesh
@@ -45,15 +47,7 @@ export interface ChunkMeshPool {
 
 export interface SectionObject extends THREE.Group {
   mesh?: THREE.Mesh<THREE.BufferGeometry, THREE.Material>
-  /** Per-section instanced shader mesh (sci-fi reveal defer only). */
-  shaderMesh?: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.ShaderMaterial>
-  /** Shader cube words kept for migration to global buffer after reveal. */
-  deferredShaderCubes?: { words: Uint32Array; count: number }
-  /** Opaque legacy geometry deferred from global buffer during sci-fi reveal. */
-  deferredLegacyOpaque?: LegacySectionGeometry
-  /** Blend legacy geometry deferred from global buffer during sci-fi reveal. */
-  deferredLegacyBlend?: LegacySectionGeometry
-  /** Section uses a pooled mesh for blend (reveal defer or invariant fallback). */
+  /** Section draws its blend geometry from a pooled mesh (the global blend buffer was full). */
   hasBlendMesh?: boolean
   tilesCount?: number
   blocksCount?: number
@@ -98,6 +92,14 @@ export type GlobalBufferStats = {
   legacyBlend: GlobalBufferSlotStats | null
 }
 
+/** How a sign, head or banner object can be reused by a re-mesh of its section (see ChunkMeshManager.reusableBlockEntities). */
+interface BlockEntityReuse {
+  kind: 'sign' | 'head' | 'banner'
+  posKey: string
+  signature: string
+  entity: unknown
+}
+
 export class ChunkMeshManager {
   private static readonly REBASE_THRESHOLD = 65536
 
@@ -114,19 +116,12 @@ export class ChunkMeshManager {
    */
   readonly waitingChunksToDisplay: Record<string, string[]> = {}
   /**
-   * Chunks whose mesh batch is fully ready but kept invisible by the
-   * WASM near-first reveal gate because at least one nearer column is
-   * not yet finished. Value = enqueue timestamp (ms), used by the
-   * expected-delivery grace window in `isBlockedByNearer`.
+   * Near-first reveal gate (WASM path): chunks whose meshes are all ready but kept invisible because a nearer column the renderer has
+   * is not finished yet, so the world never appears far-first (mesh workers finish columns out of order). Columns the renderer does not
+   * have yet do not block: `WorldView` gives columns out nearest first and has already waited for missing ones. No timeout, like vanilla
+   * (which has no gate and shows what is compiled): a nearer column that never finishes is a bug to fix, not to hide. Value = when parked.
    */
   readonly pendingNearReveal = new Map<string, number>()
-  private readonly nearRevealTimers = new Map<string, ReturnType<typeof setTimeout>>()
-  private readonly nearRevealGraceTimers = new Map<string, ReturnType<typeof setTimeout>>()
-  // Force-flush pending reveal after this many ms (last-resort safety).
-  private static readonly NEAR_REVEAL_TIMEOUT_MS = 5000
-  // Soft window during which the gate also waits for *expected* nearer
-  // columns that have not arrived yet (covers far-worker-beats-near-worker).
-  private static readonly EXPECTED_NEAR_GRACE_MS = 1500
   private poolSize!: number
   private maxPoolSize!: number
   private minPoolSize!: number
@@ -153,7 +148,9 @@ export class ChunkMeshManager {
   private readonly _visibleSectionSpans: Array<{ key: string; distSq: number }> = []
   /** Sections with geometry in global legacy opaque and/or blend buffers — cull/raycast scan only these. */
   private readonly legacyCullSections = new Map<string, { worldX: number; worldY: number; worldZ: number }>()
-  private _lastCullFingerprint = ''
+  /** numbers the visible draw spans depend on (see updateSectionCullAndSort); unchanged = nothing to rebuild */
+  private _lastCullFingerprintNumbers: number[] = []
+  private readonly _cullFingerprint: number[] = []
   private lastBufferStateKey = ''
   /** Drives per-frame cull + span rebuild; cleared after updateSectionCullAndSort. */
   cullDirty = true
@@ -163,6 +160,10 @@ export class ChunkMeshManager {
   private _cullCamInitialized = false
   /** Visible blend section keys from last cull pass — used by per-quad blend sort. */
   private _visibleBlendKeys: string[] = []
+  /** Opaque geometry of the sections still fading in, drawn blended after the terrain (created on first use). */
+  private sectionFadePass: SectionFadePass | null = null
+  /** performance.now() when the first of the fading sections finishes: the cull runs again then to hand it back to the terrain pass */
+  private _fadeRecheckAtMs = Infinity
   private readonly _lastBlendSortPos = new THREE.Vector3()
   private _lastBlendSortLayoutVersion = -1
   private _blendSortPosInitialized = false
@@ -172,8 +173,7 @@ export class ChunkMeshManager {
   globalLegacyBlendBuffer: GlobalLegacyBuffer | null = null
   /** Tight world AABBs for shader-cube frustum culling (section centers). */
   private readonly shaderSectionRaycastBoxes = new Map<string, ShaderSectionRaycastEntry>()
-  private readonly sectionOcclusionCull = new SectionOcclusionCull()
-  private _lastOcclusionVisibleKeys = ''
+  private readonly sectionOcclusionCull = new SectionOcclusionCull(() => this.markCullDirty())
   private _lastSmartCullEnabled: boolean | undefined
 
   // Performance tracking
@@ -284,6 +284,15 @@ export class ChunkMeshManager {
     if (this.globalLegacyShaderMaterial) setLegacySkyLevel(this.globalLegacyShaderMaterial, value)
     if (this.globalLegacyBlendShaderMaterial) setLegacySkyLevel(this.globalLegacyBlendShaderMaterial, value)
     this.blockEntityLightRegistry.setSkyLevel(value)
+    this.worldRenderer.entityLightController?.setSkyLevel(value)
+  }
+
+  getSkyLevel(): number {
+    return this.blockEntityLightRegistry.getSkyLevel()
+  }
+
+  getLightmapParams(): BlockLightmapParams {
+    return this.blockEntityLightRegistry.getLightmapParams()
   }
 
   setShadingTheme(theme: 'vanilla' | 'high-contrast', cardinalLight: string): void {
@@ -299,11 +308,13 @@ export class ChunkMeshManager {
     if (this.globalLegacyShaderMaterial) setLegacyLightmapParams(this.globalLegacyShaderMaterial, params)
     if (this.globalLegacyBlendShaderMaterial) setLegacyLightmapParams(this.globalLegacyBlendShaderMaterial, params)
     this.blockEntityLightRegistry.setLightmapParams(params)
+    this.worldRenderer.entityLightController?.setLightmapParams(params)
   }
 
   private getLegacyShaderMaterial(): THREE.ShaderMaterial {
     if (!this.legacyShaderMaterial) {
       this.legacyShaderMaterial = createLegacyBlockMaterial()
+      this.worldRenderer.blockEffects.register(this.legacyShaderMaterial, 'legacyBlended')
       this.syncLegacyShaderUniforms()
     }
     return this.legacyShaderMaterial
@@ -312,6 +323,7 @@ export class ChunkMeshManager {
   private getGlobalLegacyShaderMaterial(): THREE.ShaderMaterial {
     if (!this.globalLegacyShaderMaterial) {
       this.globalLegacyShaderMaterial = createGlobalLegacyBlockMaterial()
+      this.worldRenderer.blockEffects.register(this.globalLegacyShaderMaterial, 'legacy')
       this.syncLegacyShaderUniforms()
     }
     return this.globalLegacyShaderMaterial
@@ -328,6 +340,7 @@ export class ChunkMeshManager {
   private getGlobalLegacyBlendShaderMaterial(): THREE.ShaderMaterial {
     if (!this.globalLegacyBlendShaderMaterial) {
       this.globalLegacyBlendShaderMaterial = createGlobalLegacyBlendMaterial()
+      this.worldRenderer.blockEffects.register(this.globalLegacyBlendShaderMaterial, 'legacyBlended')
       this.syncLegacyShaderUniforms()
     }
     return this.globalLegacyBlendShaderMaterial
@@ -440,11 +453,53 @@ export class ChunkMeshManager {
     return this.sectionOcclusionCull.isSectionVisible(sectionKey)
   }
 
+  hasRegisteredOcclusionSection(sectionKey: string): boolean {
+    return this.sectionOcclusionCull.hasRegisteredSection(sectionKey)
+  }
+
+  /** Register every section of a loaded column in the occlusion graph (vanilla ViewArea model). */
+  registerColumnOcclusionGrid(x: number, z: number, minY: number, maxY: number, sectionHeight: number): void {
+    for (let y = minY; y < maxY; y += sectionHeight) {
+      const key = `${x},${y},${z}`
+      if (this.sectionOcclusionCull.hasRegisteredSection(key)) continue
+      this.sectionOcclusionCull.registerSection(key, VISIBILITY_SET_ALL_TRUE, sectionHeight)
+    }
+    this.markCullDirty()
+  }
+
+  unregisterColumnOcclusionGrid(x: number, z: number, minY: number, maxY: number, sectionHeight: number): void {
+    for (let y = minY; y < maxY; y += sectionHeight) {
+      const key = `${x},${y},${z}`
+      if (this.sectionObjects[key]) this.releaseSection(key)
+      this.sectionOcclusionCull.unregisterSection(key)
+    }
+    this.markCullDirty()
+  }
+
+  /** Occlusion membership is independent of render geometry (vanilla: ViewArea holds every RenderSection). */
+  registerSectionOcclusion(sectionKey: string, geometryData: MesherGeometryOutput): void {
+    const sectionHeight = this.worldRenderer.getSectionHeight?.() ?? 16
+    this.sectionOcclusionCull.registerSection(sectionKey, geometryData.visibilitySet, sectionHeight)
+    this.markCullDirty()
+  }
+
+  getOcclusionRebuildStats() {
+    return this.sectionOcclusionCull.getLastRebuildStats()
+  }
+
+  isOcclusionRebuildPending(): boolean {
+    return this.sectionOcclusionCull.isRebuildPending()
+  }
+
   /** Invalidate occlusion graph and mark cull dirty when smart-cull enablement changes. */
   notifySmartCullChanged(smartCull: boolean): void {
     if (this._lastSmartCullEnabled === smartCull) return
     this._lastSmartCullEnabled = smartCull
-    this.sectionOcclusionCull.invalidate()
+    if (smartCull) {
+      this.sectionOcclusionCull.onSmartCullEnabled()
+    } else {
+      this.sectionOcclusionCull.onSmartCullDisabled()
+    }
     this.markCullDirty()
   }
 
@@ -462,36 +517,27 @@ export class ChunkMeshManager {
       cameraWorldX,
       cameraWorldY,
       cameraWorldZ,
-      viewDistance: this.worldRenderer.viewDistance,
       sectionHeight,
       worldMinY: worldSizeParams.minY,
       worldMaxY: worldSizeParams.minY + worldSizeParams.worldHeight
     })
+    const applyOcclusionFilter = smartCull && !this.sectionOcclusionCull.isRebuildPending()
 
     const visible = this._visibleSectionSpans
     visible.length = 0
 
-    for (const [sectionKey] of this.legacyCullSections) {
+    for (const sectionKey of this.legacyCullSections.keys()) {
       const sectionObject = this.sectionObjects[sectionKey]
       if (!sectionObject?.visible || sectionObject.worldX === undefined) continue
-      const { visible: inFrustum, distSq } = sectionIntersectsFrustum(
-        sectionObject.worldX,
-        sectionObject.worldY ?? 0,
-        sectionObject.worldZ ?? 0,
-        cameraWorldX,
-        cameraWorldY,
-        cameraWorldZ,
-        this._legacyCullFrustum,
-        this._legacyCullBox,
-        this._legacyCullBoxMin,
-        this._legacyCullBoxMax
-      )
-      if (inFrustum) {
-        visible.push({ key: sectionKey, distSq })
+      const dx = sectionObject.worldX - cameraWorldX
+      const dy = (sectionObject.worldY ?? 0) - cameraWorldY
+      const dz = (sectionObject.worldZ ?? 0) - cameraWorldZ
+      if (sectionBoxInFrustum(dx, dy, dz, this._legacyCullFrustum, this._legacyCullBox, this._legacyCullBoxMin, this._legacyCullBoxMax)) {
+        visible.push({ key: sectionKey, distSq: dx * dx + dy * dy + dz * dz })
       }
     }
 
-    if (smartCull) {
+    if (applyOcclusionFilter) {
       for (let i = visible.length - 1; i >= 0; i--) {
         if (!occlusionVisible.has(visible[i]!.key)) {
           visible.splice(i, 1)
@@ -503,11 +549,30 @@ export class ChunkMeshManager {
     const blendBuf = this.globalLegacyBlendBuffer
     const gb = this.globalBlockBuffer
 
-    const opaqueKeys: string[] = []
-    for (const entry of visible) {
-      if (opaqueBuf?.hasSection(entry.key)) opaqueKeys.push(entry.key)
+    // sections still fading in (plain chunk fade) leave the opaque terrain pass for the blended fade pass
+    const effects = this.worldRenderer.blockEffects
+    const fadeNowMs = performance.now()
+    let minFadeLeft = Infinity
+    const isFading = (key: string): boolean => {
+      const left = effects?.sectionFadeRemaining(key, cameraWorldX, cameraWorldZ, fadeNowMs) ?? 0
+      if (left <= 0) return false
+      if (left < minFadeLeft) minFadeLeft = left
+      return true
     }
-    opaqueKeys.sort()
+    const legacyFading: VisibleSectionSpan[] = []
+    const cubeFading: VisibleSectionSpan[] = []
+
+    const opaqueKeys: string[] = []
+    const opaqueVisible: VisibleSectionSpan[] = []
+    for (const entry of visible) {
+      if (!opaqueBuf?.hasSection(entry.key)) continue
+      if (isFading(entry.key)) {
+        legacyFading.push(entry)
+      } else {
+        opaqueKeys.push(entry.key)
+        opaqueVisible.push(entry)
+      }
+    }
 
     const blendVisible = visible.filter(v => blendBuf?.hasSection(v.key))
     blendVisible.sort((a, b) => b.distSq - a.distSq)
@@ -515,7 +580,8 @@ export class ChunkMeshManager {
     this._visibleBlendKeys = blendKeys
 
     const cubeVisibleKeys: string[] = []
-    const visibleSlots: Array<{ start: number; count: number }> = []
+    // draw slots are only needed when the spans are rebuilt (below), not on every frame
+    const cubeDrawKeys: string[] = []
     if (gb) {
       gb.forEachSectionSlot((key, slot) => {
         const sectionObject = this.sectionObjects[key]
@@ -525,61 +591,68 @@ export class ChunkMeshManager {
         if (!entry) {
           return
         }
-        const { visible: inFrustum } = sectionIntersectsFrustum(
-          entry.sectionCenterX,
-          entry.sectionCenterY,
-          entry.sectionCenterZ,
-          cameraWorldX,
-          cameraWorldY,
-          cameraWorldZ,
-          this._legacyCullFrustum,
-          this._legacyCullBox,
-          this._legacyCullBoxMin,
-          this._legacyCullBoxMax
-        )
-        if (!inFrustum) {
+        const dx = entry.sectionCenterX - cameraWorldX
+        const dy = entry.sectionCenterY - cameraWorldY
+        const dz = entry.sectionCenterZ - cameraWorldZ
+        if (!sectionBoxInFrustum(dx, dy, dz, this._legacyCullFrustum, this._legacyCullBox, this._legacyCullBoxMin, this._legacyCullBoxMax)) {
           return
         }
-        if (smartCull && !occlusionVisible.has(key)) {
+        const distSq = dx * dx + dy * dy + dz * dz
+        if (applyOcclusionFilter && !occlusionVisible.has(key)) {
           return
         }
         cubeVisibleKeys.push(key)
-        const drawStart = gb.getSectionDrawStart(key)
-        const drawCount = gb.getSectionDrawCount(key)
-        if (drawStart !== undefined && drawCount !== undefined) {
-          visibleSlots.push({ start: drawStart, count: drawCount })
+        if (isFading(key)) {
+          cubeFading.push({ key, distSq })
+          return
         }
+        cubeDrawKeys.push(key)
       })
     }
-    cubeVisibleKeys.sort()
+    this._fadeRecheckAtMs = minFadeLeft === Infinity ? Infinity : fadeNowMs + minFadeLeft * 1000
 
-    const occlusionFp = smartCull ? [...occlusionVisible].sort().join(',') : 'off'
-    const fingerprint = [
-      opaqueKeys.join(','),
-      blendKeys.join(','),
-      cubeVisibleKeys.join(','),
-      occlusionFp,
-      smartCull ? '1' : '0',
+    // What the draw spans depend on, as numbers: joining every visible key into one string (and sorting the key lists for it) on every
+    // frame was one of the biggest main-thread allocations on a phone. Key sets are hashed order-independently (two independent 32-bit
+    // hashes per set), the blend list in its draw order.
+    const fp = this._cullFingerprint
+    fp.length = 0
+    pushKeySetHash(fp, opaqueKeys)
+    pushKeyListHash(fp, blendKeys)
+    pushKeySetHash(fp, cubeVisibleKeys)
+    pushKeySetHash(fp, legacyFading, e => e.key)
+    pushKeySetHash(fp, cubeFading, e => e.key)
+    fp.push(
+      smartCull ? this.sectionOcclusionCull.getVersion() : -1,
+      applyOcclusionFilter ? 1 : 0,
       opaqueBuf?.getLayoutVersion() ?? 0,
       blendBuf?.getLayoutVersion() ?? 0,
       gb?.getLayoutVersion() ?? 0,
       opaqueBuf?.getUploadEpoch() ?? 0,
       blendBuf?.getUploadEpoch() ?? 0,
       gb?.getUploadEpoch() ?? 0
-    ].join('|')
+    )
+    const last = this._lastCullFingerprintNumbers
+    let fingerprintSame = last.length === fp.length
+    for (let i = 0; fingerprintSame && i < fp.length; i++) fingerprintSame = last[i] === fp[i]
 
-    if (fingerprint === this._lastCullFingerprint && !this.hasPendingBufferWork()) {
-      this.updatePooledLegacyCullState(cameraWorldX, cameraWorldY, cameraWorldZ, smartCull, occlusionVisible)
-      this._lastOcclusionVisibleKeys = occlusionFp
+    if (fingerprintSame && !this.hasPendingBufferWork()) {
+      this.updatePooledLegacyCullState(cameraWorldX, cameraWorldY, cameraWorldZ, applyOcclusionFilter, occlusionVisible)
       return
     }
-    this._lastCullFingerprint = fingerprint
-    this._lastOcclusionVisibleKeys = occlusionFp
+    this._lastCullFingerprintNumbers = fp.slice()
 
-    opaqueBuf?.updateDrawSpans(visible, 'opaque')
+    opaqueBuf?.updateDrawSpans(opaqueVisible, 'opaque')
     blendBuf?.updateDrawSpans(visible, 'sortedBlend')
 
     if (gb) {
+      const visibleSlots: Array<{ start: number; count: number }> = []
+      for (const key of cubeDrawKeys) {
+        const drawStart = gb.getSectionDrawStart(key)
+        const drawCount = gb.getSectionDrawCount(key)
+        if (drawStart !== undefined && drawCount !== undefined) {
+          visibleSlots.push({ start: drawStart, count: drawCount })
+        }
+      }
       const spans = buildVisibleCubeSpans(
         visibleSlots,
         gb.getHighWatermark(),
@@ -590,8 +663,30 @@ export class ChunkMeshManager {
       gb.setVisibleSpans(spans)
     }
 
+    if (legacyFading.length > 0 || cubeFading.length > 0) {
+      this.sectionFadePass ??= effects ? new SectionFadePass(this.scene, effects) : null
+      this.sectionFadePass?.update(gb, cubeFading, opaqueBuf, legacyFading)
+    } else {
+      this.sectionFadePass?.clear()
+    }
+
+    if (isClientLightTraceEnabled()) {
+      const cubeFaces = gb?.getVisibleFaceCount() ?? 0
+      const legacyQuads = (opaqueBuf?.getVisibleQuadCount() ?? 0) + (blendBuf?.getVisibleQuadCount() ?? 0)
+      const drawableFaces = cubeFaces + legacyQuads
+      recordClientLightTraceGpuSample('gpuDrawn', drawableFaces, () => ({
+        phase: 'gpuDrawn',
+        drawableFaces,
+        pendingReplace: !!(gb?.hasPendingReplace() || opaqueBuf?.hasPendingReplace() || blendBuf?.hasPendingReplace()),
+        pendingMove: !!(gb?.getPendingMove() || opaqueBuf?.getPendingMove() || blendBuf?.getPendingMove()),
+        unuploadedRanges:
+          (gb?.getPendingDirtyRanges().length ?? 0) + (opaqueBuf?.getPendingDirtyRanges().length ?? 0) + (blendBuf?.getPendingDirtyRanges().length ?? 0),
+        cullReason: smartCull ? 'frustum+occlusion' : 'frustum'
+      }))
+    }
+
     this.lastBufferStateKey = this.bufferStateKey()
-    this.updatePooledLegacyCullState(cameraWorldX, cameraWorldY, cameraWorldZ, smartCull, occlusionVisible)
+    this.updatePooledLegacyCullState(cameraWorldX, cameraWorldY, cameraWorldZ, applyOcclusionFilter, occlusionVisible)
   }
 
   private static readonly BLEND_RESORT_DISTANCE = 1.0
@@ -647,6 +742,11 @@ export class ChunkMeshManager {
     this.cullDirty = true
   }
 
+  /** Per frame: a section finished fading in, the cull moves it back to the terrain pass. */
+  markCullDirtyIfFadeEnded(nowMs = performance.now()): void {
+    if (nowMs >= this._fadeRecheckAtMs) this.markCullDirty()
+  }
+
   hasPendingBufferWork(): boolean {
     const buffers = [this.globalLegacyBuffer, this.globalLegacyBlendBuffer, this.globalBlockBuffer]
     return buffers.some(b => b != null && (b.hasPendingUploads() || b.hasPendingReplace() || b.getPendingMove() != null))
@@ -681,6 +781,7 @@ export class ChunkMeshManager {
 
   setLegacyCameraOrigin(x: number, y: number, z: number): void {
     const R = this.renderOrigin
+    this.worldRenderer.blockEffects.setRenderOrigin(R)
     setLegacyCameraOrigin(this.getLegacyShaderMaterial(), R, x, y, z)
     setLegacyCameraOrigin(this.getGlobalLegacyShaderMaterial(), R, x, y, z)
     setLegacyCameraOrigin(this.getGlobalLegacyBlendShaderMaterial(), R, x, y, z)
@@ -710,6 +811,7 @@ export class ChunkMeshManager {
     if (!this.isShaderCubesGpuEnabled()) return null
     if (!this.cubeShaderMaterial) {
       this.cubeShaderMaterial = createCubeBlockMaterial()
+      this.worldRenderer.blockEffects.register(this.cubeShaderMaterial, 'cube')
       this.syncCubeShaderUniforms()
       const cfg = this.worldRenderer.worldRendererConfig
       setCubeShadingTheme(this.cubeShaderMaterial, cfg.shadingTheme, cfg.cardinalLight)
@@ -724,97 +826,6 @@ export class ChunkMeshManager {
       this.globalBlockBuffer = new GlobalBlockBuffer(mat, this.scene)
     }
     return this.globalBlockBuffer
-  }
-
-  private shouldDeferLegacyOpaqueToPerSection(sectionKey: string): boolean {
-    return this.shouldDeferShaderToPerSection(sectionKey)
-  }
-
-  /** Sci-fi reveal keeps geometry off global buffers until the section finishes reveal. */
-  private shouldDeferShaderToPerSection(sectionKey: string): boolean {
-    const sciFi = this.worldRenderer.getModule<{
-      shouldDeferSectionGeometry?: (key: string) => boolean
-    }>('futuristicReveal')
-    return sciFi?.shouldDeferSectionGeometry?.(sectionKey) === true
-  }
-
-  /**
-   * Move deferred per-section shader cubes into the global buffer after reveal completes.
-   */
-  migrateDeferredShaderToGlobal(sectionKey: string): void {
-    const section = this.sectionObjects[sectionKey]
-    if (!section?.deferredShaderCubes) return
-
-    const { words, count } = section.deferredShaderCubes
-    const wx = section.worldX
-    const wy = section.worldY
-    const wz = section.worldZ
-
-    if (wx !== undefined && wy !== undefined && wz !== undefined) {
-      this.registerShaderSectionRaycastBox(sectionKey, words, count, wx, wy, wz)
-    }
-
-    const global = this.getGlobalBlockBuffer()
-    global?.addSection(sectionKey, words, count)
-    this.markCullDirty()
-
-    const hadShaderAsPrimary = section.mesh === (section.shaderMesh as unknown as THREE.Mesh | undefined)
-    if (section.shaderMesh) {
-      disposeShaderCubeMesh(section.shaderMesh)
-      section.remove(section.shaderMesh)
-      section.shaderMesh = undefined
-    }
-    delete section.deferredShaderCubes
-
-    if (hadShaderAsPrimary) {
-      section.mesh = undefined
-    }
-  }
-
-  /**
-   * Move deferred per-section opaque legacy into the global buffer after reveal completes.
-   */
-  migrateDeferredLegacyToGlobal(sectionKey: string): void {
-    const section = this.sectionObjects[sectionKey]
-    if (!section) return
-
-    if (section.deferredLegacyOpaque) {
-      const { positions, colors, skyLights, blockLights, uvs, indices } = section.deferredLegacyOpaque
-      const wx = section.worldX
-      const wy = section.worldY
-      const wz = section.worldZ
-      if (wx !== undefined && wy !== undefined && wz !== undefined) {
-        const added = this.getGlobalLegacyBuffer().addSection(sectionKey, { positions, colors, skyLights, blockLights, uvs, indices }, wx, wy, wz)
-        if (added) {
-          this.registerLegacyCullSection(sectionKey, wx, wy, wz)
-        }
-      }
-      delete section.deferredLegacyOpaque
-    }
-
-    if (section.deferredLegacyBlend) {
-      const { positions, colors, skyLights, blockLights, uvs, indices } = section.deferredLegacyBlend
-      const wx = section.worldX
-      const wy = section.worldY
-      const wz = section.worldZ
-      if (wx !== undefined && wy !== undefined && wz !== undefined) {
-        const added = this.getGlobalLegacyBlendBuffer().addSection(sectionKey, { positions, colors, skyLights, blockLights, uvs, indices }, wx, wy, wz)
-        if (added) {
-          this.registerLegacyCullSection(sectionKey, wx, wy, wz)
-        }
-      }
-      delete section.deferredLegacyBlend
-      section.hasBlendMesh = false
-    }
-
-    if (!section.hasBlendMesh) {
-      const hadLegacyAsPrimary = section.mesh === this.activeSections.get(sectionKey)?.mesh
-      this.releasePooledMesh(sectionKey)
-      if (hadLegacyAsPrimary) {
-        section.mesh = (section.shaderMesh as unknown as THREE.Mesh<THREE.BufferGeometry, THREE.Material> | undefined) ?? undefined
-      }
-    }
-    this.markCullDirty()
   }
 
   registerShaderSectionRaycastBox(
@@ -884,18 +895,87 @@ export class ChunkMeshManager {
     return poolEntry
   }
 
+  /**
+   * Sign and banner textures released by a re-mesh. The re-mesh cleans the old section first and builds the new one after it: releasing
+   * right away dropped the shared textures to zero users, so the new section drew the sign text (640x280 canvas) or banner again and
+   * uploaded it, for every re-mesh of a section with signs or banners (light updates, neighbouring chunks arriving).
+   */
+  private deferredTextureReleases: Array<[(texture: THREE.Texture) => void, THREE.Texture]> | undefined
+
+  /**
+   * Signs, heads and banners of the section being re-meshed, by `${kind}|${posKey}`. A re-mesh (light update, neighbour chunk) rebuilt
+   * all of them: new meshes and new materials, whose program parameters three.js computes again on the first draw. With 100 banners
+   * around a spawn that was ~20 new materials per second and most of the remaining program lookups on a Mali-G57 phone. One with the
+   * same block entity object (bot.world keeps it until the server changes it), position, rotation and light is moved to the new section.
+   */
+  private reusableBlockEntities: Map<string, THREE.Object3D> | undefined
+
+  private stashReusableBlockEntities(container: THREE.Object3D | undefined) {
+    if (!container || !this.reusableBlockEntities) return
+    for (const child of [...container.children]) {
+      const reuse = child.userData.blockEntityReuse as BlockEntityReuse | undefined
+      if (!reuse) continue
+      container.remove(child)
+      this.reusableBlockEntities.set(`${reuse.kind}|${reuse.posKey}`, child)
+    }
+  }
+
+  private takeReusableBlockEntity(kind: BlockEntityReuse['kind'], posKey: string, signature: string, entity: unknown): THREE.Object3D | undefined {
+    const key = `${kind}|${posKey}`
+    const object = this.reusableBlockEntities?.get(key)
+    if (!object) return undefined
+    const reuse = object.userData.blockEntityReuse as BlockEntityReuse
+    if (reuse.signature !== signature || reuse.entity !== entity) return undefined
+    this.reusableBlockEntities!.delete(key)
+    return object
+  }
+
+  private disposeBlockEntityObject(object: THREE.Object3D) {
+    const reuse = object.userData.blockEntityReuse as BlockEntityReuse | undefined
+    const withTextures = object as THREE.Object3D & { bannerMaterial?: THREE.MeshBasicMaterial; bannerTexture?: THREE.Texture; signTexture?: THREE.Texture }
+    if (withTextures.bannerMaterial) this.blockEntityLightRegistry.unregister(withTextures.bannerMaterial)
+    if (withTextures.bannerTexture) this.releaseBlockEntityTexture(releaseBannerTexture, withTextures.bannerTexture)
+    if (withTextures.signTexture) this.releaseBlockEntityTexture(releaseSignTexture, withTextures.signTexture)
+    this.worldRenderer.sceneOrigin.removeAndUntrackAll(object)
+    object.removeFromParent()
+    // sign and banner textures are shared (released above), head skins belong to the head
+    disposeObject(object, reuse?.kind === 'head')
+  }
+
+  private releaseBlockEntityTexture(release: (texture: THREE.Texture) => void, texture: THREE.Texture) {
+    if (this.deferredTextureReleases) this.deferredTextureReleases.push([release, texture])
+    else release(texture)
+  }
+
   updateSection(sectionKey: string, geometryData: MesherGeometryOutput): SectionObject | null {
+    const outer = this.deferredTextureReleases === undefined
+    if (outer) {
+      this.deferredTextureReleases = []
+      this.reusableBlockEntities = new Map()
+    }
+    try {
+      return this.updateSectionInner(sectionKey, geometryData)
+    } finally {
+      if (outer) {
+        const leftovers = this.reusableBlockEntities!
+        this.reusableBlockEntities = undefined
+        for (const object of leftovers.values()) this.disposeBlockEntityObject(object)
+        const releases = this.deferredTextureReleases!
+        this.deferredTextureReleases = undefined
+        for (const [release, texture] of releases) release(texture)
+      }
+    }
+  }
+
+  private updateSectionInner(sectionKey: string, geometryData: MesherGeometryOutput): SectionObject | null {
     const hasOpaque = geometryData.positions.length > 0
     const hasBlend = (geometryData.blend?.positions.length ?? 0) > 0
     const hasLegacy = hasOpaque || hasBlend
     const shaderData = geometryData.shaderCubes
     const hasShader = this.isShaderCubesGpuEnabled() && (shaderData?.count ?? 0) > 0
-    const deferOpaque = hasOpaque && this.shouldDeferLegacyOpaqueToPerSection(sectionKey)
-    const deferBlend = hasBlend && this.shouldDeferLegacyOpaqueToPerSection(sectionKey)
-    const deferShader = hasShader && this.shouldDeferShaderToPerSection(sectionKey)
-    const willAddOpaqueGlobal = hasOpaque && !deferOpaque
-    const willAddBlendGlobal = hasBlend && !deferBlend
-    const willAddCubeGlobal = hasShader && !!shaderData && !deferShader
+    const willAddOpaqueGlobal = hasOpaque
+    const willAddBlendGlobal = hasBlend
+    const willAddCubeGlobal = hasShader && !!shaderData
 
     if (!hasLegacy && !hasShader) {
       this.releaseSection(sectionKey)
@@ -922,8 +1002,6 @@ export class ChunkMeshManager {
     }
 
     let legacyMesh: THREE.Mesh<THREE.BufferGeometry, THREE.Material> | undefined
-    let deferredLegacyOpaque: LegacySectionGeometry | undefined
-    let deferredLegacyBlend: LegacySectionGeometry | undefined
     let hasBlendMesh = false
 
     if (hasOpaque) {
@@ -935,29 +1013,14 @@ export class ChunkMeshManager {
         uvs: geometryData.uvs as Float32Array,
         indices: geometryData.indices as Uint32Array | Uint16Array
       }
-      if (deferOpaque) {
-        deferredLegacyOpaque = {
-          positions: new Float32Array(opaqueGeo.positions),
-          colors: new Float32Array(opaqueGeo.colors),
-          skyLights: new Float32Array(opaqueGeo.skyLights),
-          blockLights: new Float32Array(opaqueGeo.blockLights),
-          uvs: new Float32Array(opaqueGeo.uvs),
-          indices: opaqueGeo.indices instanceof Uint32Array ? new Uint32Array(opaqueGeo.indices) : new Uint16Array(opaqueGeo.indices)
-        }
-        if (!hasBlend) {
-          const poolEntry = this.acquirePooledSectionMesh(sectionKey)
-          if (!poolEntry) return null
-          legacyMesh = this.uploadLegacyPooledMesh(poolEntry, geometryData, geometryData.sx, geometryData.sy, geometryData.sz)
-        }
+      // the global buffer is full: this section keeps its own pooled mesh
+      const added = this.getGlobalLegacyBuffer().addSection(sectionKey, opaqueGeo, geometryData.sx, geometryData.sy, geometryData.sz)
+      if (added) {
+        this.registerLegacyCullSection(sectionKey, geometryData.sx, geometryData.sy, geometryData.sz)
       } else {
-        const added = this.getGlobalLegacyBuffer().addSection(sectionKey, opaqueGeo, geometryData.sx, geometryData.sy, geometryData.sz)
-        if (added) {
-          this.registerLegacyCullSection(sectionKey, geometryData.sx, geometryData.sy, geometryData.sz)
-        } else {
-          const poolEntry = this.acquirePooledSectionMesh(sectionKey)
-          if (!poolEntry) return null
-          legacyMesh = this.uploadLegacyPooledMesh(poolEntry, geometryData, geometryData.sx, geometryData.sy, geometryData.sz)
-        }
+        const poolEntry = this.acquirePooledSectionMesh(sectionKey)
+        if (!poolEntry) return null
+        legacyMesh = this.uploadLegacyPooledMesh(poolEntry, geometryData, geometryData.sx, geometryData.sy, geometryData.sz)
       }
     }
 
@@ -970,69 +1033,27 @@ export class ChunkMeshManager {
         uvs: geometryData.blend.uvs as Float32Array,
         indices: geometryData.blend.indices as Uint32Array | Uint16Array
       }
-      if (deferBlend) {
-        deferredLegacyBlend = {
-          positions: new Float32Array(blendGeo.positions),
-          colors: new Float32Array(blendGeo.colors),
-          skyLights: new Float32Array(blendGeo.skyLights),
-          blockLights: new Float32Array(blendGeo.blockLights),
-          uvs: new Float32Array(blendGeo.uvs),
-          indices: blendGeo.indices instanceof Uint32Array ? new Uint32Array(blendGeo.indices) : new Uint16Array(blendGeo.indices)
-        }
+      const added = this.getGlobalLegacyBlendBuffer().addSection(sectionKey, blendGeo, geometryData.sx, geometryData.sy, geometryData.sz)
+      if (added) {
+        this.registerLegacyCullSection(sectionKey, geometryData.sx, geometryData.sy, geometryData.sz)
+      } else {
+        console.warn(`ChunkMeshManager: blend invariant violation for section ${sectionKey}, using pooled mesh fallback`)
         const poolEntry = this.acquirePooledSectionMesh(sectionKey)
         if (!poolEntry) return null
         const blendMesh = this.uploadLegacyPooledMesh(poolEntry, geometryData.blend, geometryData.sx, geometryData.sy, geometryData.sz)
         legacyMesh = legacyMesh ?? blendMesh
         hasBlendMesh = true
-      } else {
-        const added = this.getGlobalLegacyBlendBuffer().addSection(sectionKey, blendGeo, geometryData.sx, geometryData.sy, geometryData.sz)
-        if (added) {
-          this.registerLegacyCullSection(sectionKey, geometryData.sx, geometryData.sy, geometryData.sz)
-        } else {
-          console.warn(`ChunkMeshManager: blend invariant violation for section ${sectionKey}, using pooled mesh fallback`)
-          const poolEntry = this.acquirePooledSectionMesh(sectionKey)
-          if (!poolEntry) return null
-          const blendMesh = this.uploadLegacyPooledMesh(poolEntry, geometryData.blend, geometryData.sx, geometryData.sy, geometryData.sz)
-          legacyMesh = legacyMesh ?? blendMesh
-          hasBlendMesh = true
-        }
       }
     }
 
-    const cubeMaterial = hasShader ? this.getCubeShaderMaterial() : null
-    let shaderMesh: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.ShaderMaterial> | undefined
     if (hasShader && shaderData) {
-      if (deferShader && cubeMaterial) {
-        shaderMesh = createShaderCubeMesh(shaderData, cubeMaterial)
-        shaderMesh.visible = true
-      } else {
-        this.getGlobalBlockBuffer()?.addSection(sectionKey, shaderData.words, shaderData.count)
-      }
+      this.getGlobalBlockBuffer()?.addSection(sectionKey, shaderData.words, shaderData.count)
     }
 
     sectionObject = new THREE.Group() as SectionObject
     if (legacyMesh) {
       sectionObject.add(legacyMesh)
       sectionObject.mesh = legacyMesh
-    }
-    if (shaderMesh) {
-      sectionObject.add(shaderMesh)
-      sectionObject.shaderMesh = shaderMesh
-      if (shaderData) {
-        sectionObject.deferredShaderCubes = {
-          words: shaderData.words,
-          count: shaderData.count
-        }
-      }
-      if (!sectionObject.mesh) {
-        sectionObject.mesh = shaderMesh as unknown as THREE.Mesh<THREE.BufferGeometry, THREE.Material>
-      }
-    }
-    if (deferredLegacyOpaque) {
-      sectionObject.deferredLegacyOpaque = deferredLegacyOpaque
-    }
-    if (deferredLegacyBlend) {
-      sectionObject.deferredLegacyBlend = deferredLegacyBlend
     }
     if (hasShader && shaderData) {
       this.registerShaderSectionRaycastBox(sectionKey, shaderData.words, shaderData.count, geometryData.sx, geometryData.sy, geometryData.sz)
@@ -1055,10 +1076,7 @@ export class ChunkMeshManager {
     sectionObject.worldY = geometryData.sy
     sectionObject.worldZ = geometryData.sz
     sectionObject.visibilitySet = geometryData.visibilitySet
-    this.sectionOcclusionCull.registerSection(sectionKey, geometryData.visibilitySet, geometryData.sx, geometryData.sy, geometryData.sz)
-    // Stamp the section key so modules (e.g. sciFiWorldReveal) can resolve
-    // mesh -> section without falling back to sceneOrigin world-position math.
-    ;(sectionObject as any).sectionKey = sectionKey
+    this.registerSectionOcclusion(sectionKey, geometryData)
     // Tag the group so `WorldRendererThree.getThirdPersonCamera` raycast can
     // still find chunk meshes — the old `WorldBlockGeometry` set this name
     // unconditionally; the pooling port lost that and only the border-helper
@@ -1070,12 +1088,20 @@ export class ChunkMeshManager {
       if (Object.keys(geometryData.signs).length > 0) {
         const signsContainer = new THREE.Group()
         signsContainer.name = 'signs'
+        signsContainer.matrixAutoUpdate = false
         for (const [posKey, { isWall, isHanging, rotation }] of Object.entries(geometryData.signs)) {
           const signBlockEntity = this.worldRenderer.blockEntities[posKey]
           if (!signBlockEntity) continue
+          const signature = `${isWall}|${isHanging}|${rotation}`
+          const reused = this.takeReusableBlockEntity('sign', posKey, signature, signBlockEntity)
+          if (reused) {
+            signsContainer.add(reused)
+            continue
+          }
           const [x, y, z] = posKey.split(',')
           const sign = this.signHeadsRenderer.renderSign(new Vec3(+x, +y, +z), rotation, isWall, isHanging, nbt.simplify(signBlockEntity))
           if (!sign) continue
+          sign.userData.blockEntityReuse = { kind: 'sign', posKey, signature, entity: signBlockEntity } satisfies BlockEntityReuse
           signsContainer.add(sign)
         }
         sectionObject.add(signsContainer)
@@ -1086,12 +1112,20 @@ export class ChunkMeshManager {
       if (Object.keys(geometryData.heads).length > 0) {
         const headsContainer = new THREE.Group()
         headsContainer.name = 'heads'
+        headsContainer.matrixAutoUpdate = false
         for (const [posKey, { isWall, rotation }] of Object.entries(geometryData.heads)) {
           const headBlockEntity = this.worldRenderer.blockEntities[posKey]
           if (!headBlockEntity) continue
+          const signature = `${isWall}|${rotation}`
+          const reused = this.takeReusableBlockEntity('head', posKey, signature, headBlockEntity)
+          if (reused) {
+            headsContainer.add(reused)
+            continue
+          }
           const [x, y, z] = posKey.split(',')
           const head = this.signHeadsRenderer.renderHead(new Vec3(+x, +y, +z), rotation, isWall, nbt.simplify(headBlockEntity))
           if (!head) continue
+          head.userData.blockEntityReuse = { kind: 'head', posKey, signature, entity: headBlockEntity } satisfies BlockEntityReuse
           headsContainer.add(head)
         }
         sectionObject.add(headsContainer)
@@ -1102,12 +1136,19 @@ export class ChunkMeshManager {
       if (Object.keys(geometryData.banners).length > 0) {
         const bannersContainer = new THREE.Group()
         bannersContainer.name = 'banners'
+        bannersContainer.matrixAutoUpdate = false
         sectionObject.bannersContainer = bannersContainer
         sectionObject.add(bannersContainer)
         for (const [posKey, bannerMeta] of Object.entries(geometryData.banners)) {
           const { isWall, rotation, blockName, blockLightNorm = 0, skyLightNorm = 1 } = bannerMeta
           const bannerBlockEntity = this.worldRenderer.blockEntities[posKey]
           if (!bannerBlockEntity) continue
+          const signature = `${isWall}|${rotation}|${blockName}|${blockLightNorm}|${skyLightNorm}`
+          const reused = this.takeReusableBlockEntity('banner', posKey, signature, bannerBlockEntity)
+          if (reused) {
+            bannersContainer.add(reused)
+            continue
+          }
           const [x, y, z] = posKey.split(',')
           const bannerTexture = getBannerTexture(this.worldRenderer, blockName, nbt.simplify(bannerBlockEntity))
           if (!bannerTexture) continue
@@ -1120,8 +1161,15 @@ export class ChunkMeshManager {
               skyLightNorm
             })
           }
+          banner.userData.blockEntityReuse = { kind: 'banner', posKey, signature, entity: bannerBlockEntity } satisfies BlockEntityReuse
           const { x: bwx, y: bwy, z: bwz } = banner.position
-          this.worldRenderer.sceneOrigin.track(banner)
+          // static: matrices computed once (and again when the scene origin moves), not composed every frame
+          for (const child of banner.children) {
+            child.matrixAutoUpdate = false
+            child.updateMatrix()
+          }
+          banner.matrixAutoUpdate = false
+          this.worldRenderer.sceneOrigin.track(banner, { updateMatrix: true })
           banner.position.set(bwx, bwy, bwz)
           bannersContainer.add(banner)
         }
@@ -1159,6 +1207,13 @@ export class ChunkMeshManager {
       const list = this.waitingChunksToDisplay[chunkKey] ?? (this.waitingChunksToDisplay[chunkKey] = [])
       if (!list.includes(sectionKey)) list.push(sectionKey)
     }
+    // visible now: it fades in (once per load, remeshes keep it shown); a held section fades when its chunk is revealed. A first mesh caused
+    // by a block change shows at once (the stone behind a broken block must not fade in over the sky).
+    const fromBlockChange = this.worldRenderer.blockChangedSections?.delete(sectionKey) ?? false
+    if (!sectionObject._waitingForChunkDisplay) {
+      if (fromBlockChange) this.worldRenderer.blockEffects?.sectionShownWithoutFade(sectionKey)
+      else this.worldRenderer.blockEffects?.sectionShown(sectionKey)
+    }
 
     this.markCullDirty()
     return sectionObject
@@ -1168,9 +1223,8 @@ export class ChunkMeshManager {
    * Reveal all sections of a chunk that were held invisible by the
    * "Batch Chunks Display" option. Called from `WorldRendererThree.finishChunk`.
    *
-   * For the WASM path: if any nearer column is not yet finished, the
-   * reveal is deferred (parked in `pendingNearReveal`) and re-checked on
-   * the next chunkFinished / player-move / grace-expiry.
+   * For the WASM path: if a nearer column is not finished yet, the reveal is deferred (parked in `pendingNearReveal`) and re-checked on
+   * the next chunkFinished / column removal / player move.
    */
   finishChunkDisplay(chunkKey: string): void {
     const sectionKeys = this.waitingChunksToDisplay[chunkKey]
@@ -1180,10 +1234,8 @@ export class ChunkMeshManager {
       this.tryRevealPending()
       return
     }
-    if (this.isWasmGateActive() && this.isBlockedByNearer(chunkKey, 0)) {
+    if (this.isWasmGateActive() && this.isBlockedByNearer(chunkKey)) {
       this.pendingNearReveal.set(chunkKey, Date.now())
-      this.armNearRevealTimer(chunkKey)
-      this.armExpectedGraceTimer(chunkKey)
       this.tryRevealPending()
       return
     }
@@ -1194,30 +1246,23 @@ export class ChunkMeshManager {
   private flushChunkDisplay(chunkKey: string): void {
     const sectionKeys = this.waitingChunksToDisplay[chunkKey]
     this.pendingNearReveal.delete(chunkKey)
-    this.clearNearRevealTimer(chunkKey)
-    this.clearExpectedGraceTimer(chunkKey)
     if (!sectionKeys) return
     for (const sectionKey of sectionKeys) {
       const sectionObject = this.sectionObjects[sectionKey]
       if (!sectionObject) continue
       sectionObject._waitingForChunkDisplay = false
       sectionObject.visible = true
+      this.worldRenderer.blockEffects?.sectionShown(sectionKey)
     }
     delete this.waitingChunksToDisplay[chunkKey]
     this.markCullDirty()
   }
 
-  // Re-check every parked entry; each has its own grace window via `ageMs`.
-  // Single pass is enough — pending entries are already finished, so flushing
-  // one cannot un-block another via this code path (cascading happens via
-  // chunkFinished events and per-pending grace timers).
+  // Re-check every parked entry. One pass is enough: parked chunks are finished, so showing one never unblocks another.
   tryRevealPending(): void {
     if (this.pendingNearReveal.size === 0) return
-    const now = Date.now()
-    for (const [chunkKey, enqueuedAt] of [...this.pendingNearReveal]) {
-      if (!this.isBlockedByNearer(chunkKey, now - enqueuedAt)) {
-        this.flushChunkDisplay(chunkKey)
-      }
+    for (const chunkKey of [...this.pendingNearReveal.keys()]) {
+      if (!this.isBlockedByNearer(chunkKey)) this.flushChunkDisplay(chunkKey)
     }
   }
 
@@ -1225,8 +1270,6 @@ export class ChunkMeshManager {
   // chunks that may have been blocked by it.
   onChunkRemovedFromGate(chunkKey: string): void {
     this.pendingNearReveal.delete(chunkKey)
-    this.clearNearRevealTimer(chunkKey)
-    this.clearExpectedGraceTimer(chunkKey)
     delete this.waitingChunksToDisplay[chunkKey]
     this.tryRevealPending()
   }
@@ -1235,107 +1278,30 @@ export class ChunkMeshManager {
     return !!this.worldRenderer.worldRendererConfig?.wasmMesher
   }
 
-  /**
-   * True if some chunk-grid position strictly closer to the viewer than
-   * `chunkKey` is not yet `finishedChunks=true`.
-   *
-   * Two regimes by `ageMs` (time spent in `pendingNearReveal`):
-   * - Within `EXPECTED_NEAR_GRACE_MS`: nearer columns in the circle that are
-   *   loaded but not finished block (far worker beats near worker).
-   * - After grace: only actually-loaded-but-not-finished columns block,
-   *   so a never-arriving column does not freeze the view.
-   */
-  private isBlockedByNearer(chunkKey: string, ageMs: number): boolean {
+  /** True while a column strictly nearer to the viewer than `chunkKey` is loaded but not finished. */
+  private isBlockedByNearer(chunkKey: string): boolean {
     const viewer = this.worldRenderer.viewerChunkPosition
     if (!viewer) return false
     const ownParts = chunkKey.split(',')
     if (ownParts.length !== 2) return false
-    const ownX = Number(ownParts[0])
-    const ownZ = Number(ownParts[1])
     const playerCx = Math.floor(viewer.x / 16)
     const playerCz = Math.floor(viewer.z / 16)
-    const myDx = (ownX >> 4) - playerCx
-    const myDz = (ownZ >> 4) - playerCz
-    const myDist = myDx * myDx + myDz * myDz
+    const distanceSq = (x: number, z: number) => ((x >> 4) - playerCx) ** 2 + ((z >> 4) - playerCz) ** 2
+    const myDist = distanceSq(Number(ownParts[0]), Number(ownParts[1]))
     if (myDist === 0) return false
-    const finishedChunks = this.worldRenderer.finishedChunks
-    const loadedChunks = this.worldRenderer.loadedChunks
-    const viewDist = this.worldRenderer.viewDistance
-    const inGrace = ageMs < ChunkMeshManager.EXPECTED_NEAR_GRACE_MS && viewDist > 0
-
-    if (inGrace) {
-      const viewDistSq = viewDist * viewDist
-      const limit = Math.min(viewDist, Math.ceil(Math.sqrt(Math.max(0, myDist - 1))))
-      for (let dCx = -limit; dCx <= limit; dCx++) {
-        for (let dCz = -limit; dCz <= limit; dCz++) {
-          const oDistSq = dCx * dCx + dCz * dCz
-          if (oDistSq >= myDist || oDistSq > viewDistSq) continue
-          const ox = (playerCx + dCx) << 4
-          const oz = (playerCz + dCz) << 4
-          const otherKey = `${ox},${oz}`
-          if (otherKey === chunkKey) continue
-          if (!loadedChunks[otherKey]) continue
-          if (!finishedChunks[otherKey]) return true
-        }
-      }
-      return false
-    }
-
+    const { finishedChunks, loadedChunks } = this.worldRenderer
     for (const otherKey in loadedChunks) {
       if (otherKey === chunkKey || finishedChunks[otherKey]) continue
       const parts = otherKey.split(',')
       if (parts.length !== 2) continue
-      const odx = (Number(parts[0]) >> 4) - playerCx
-      const odz = (Number(parts[1]) >> 4) - playerCz
-      if (odx * odx + odz * odz < myDist) return true
+      if (distanceSq(Number(parts[0]), Number(parts[1])) < myDist) return true
     }
     return false
   }
 
-  private armNearRevealTimer(chunkKey: string): void {
-    if (this.nearRevealTimers.has(chunkKey)) return
-    const timer = setTimeout(() => {
-      this.nearRevealTimers.delete(chunkKey)
-      if (!this.pendingNearReveal.has(chunkKey)) return
-      console.warn(`[chunk-reveal] safety timeout for ${chunkKey} — a nearer pending column never finished, force-revealing`)
-      this.flushChunkDisplay(chunkKey)
-      this.tryRevealPending()
-    }, ChunkMeshManager.NEAR_REVEAL_TIMEOUT_MS)
-    this.nearRevealTimers.set(chunkKey, timer)
-  }
-
-  private clearNearRevealTimer(chunkKey: string): void {
-    const timer = this.nearRevealTimers.get(chunkKey)
-    if (timer) {
-      clearTimeout(timer)
-      this.nearRevealTimers.delete(chunkKey)
-    }
-  }
-
-  /**
-   * Schedule a re-evaluation just after the grace window expires so that
-   * "expected but never arrived" positions stop blocking promptly,
-   * without waiting for the next chunkFinished / player-move event.
-   */
-  private armExpectedGraceTimer(chunkKey: string): void {
-    if (this.nearRevealGraceTimers.has(chunkKey)) return
-    const timer = setTimeout(() => {
-      this.nearRevealGraceTimers.delete(chunkKey)
-      if (!this.pendingNearReveal.has(chunkKey)) return
-      this.tryRevealPending()
-    }, ChunkMeshManager.EXPECTED_NEAR_GRACE_MS + 50)
-    this.nearRevealGraceTimers.set(chunkKey, timer)
-  }
-
-  private clearExpectedGraceTimer(chunkKey: string): void {
-    const timer = this.nearRevealGraceTimers.get(chunkKey)
-    if (timer) {
-      clearTimeout(timer)
-      this.nearRevealGraceTimers.delete(chunkKey)
-    }
-  }
-
   cleanupSection(sectionKey: string, opts?: { forRemesh?: boolean }) {
+    // unloaded (not a remesh): it fades in again when it comes back
+    if (!opts?.forRemesh) this.worldRenderer.blockEffects?.sectionForgotten(sectionKey)
     // Remove section object from scene
     const sectionObject = this.sectionObjects[sectionKey]
     if (sectionObject) {
@@ -1351,6 +1317,11 @@ export class ChunkMeshManager {
           if (list.length === 0) delete this.waitingChunksToDisplay[chunkKey]
         }
       }
+      if (opts?.forRemesh) {
+        this.stashReusableBlockEntities(sectionObject.signsContainer)
+        this.stashReusableBlockEntities(sectionObject.headsContainer)
+        this.stashReusableBlockEntities(sectionObject.bannersContainer)
+      }
       // Cleanup banner textures before disposing
       if (sectionObject.bannersContainer) {
         for (const child of sectionObject.bannersContainer.children) {
@@ -1359,10 +1330,11 @@ export class ChunkMeshManager {
             this.blockEntityLightRegistry.unregister(banner.bannerMaterial)
           }
           if (banner.bannerTexture) {
-            releaseBannerTexture(banner.bannerTexture)
+            this.releaseBlockEntityTexture(releaseBannerTexture, banner.bannerTexture)
           }
         }
-        this.disposeContainer(sectionObject.bannersContainer)
+        // the banner textures are shared (released above), only the meshes go
+        this.disposeContainer(sectionObject.bannersContainer, false)
       }
       if (!opts?.forRemesh) {
         this.globalBlockBuffer?.removeSection(sectionKey)
@@ -1370,21 +1342,13 @@ export class ChunkMeshManager {
         this.globalLegacyBlendBuffer?.removeSection(sectionKey)
         this.maybeUnregisterLegacyCullSection(sectionKey)
         this.unregisterShaderSectionRaycastBox(sectionKey)
-        this.sectionOcclusionCull.unregisterSection(sectionKey)
       }
       this.markCullDirty()
-      delete sectionObject.deferredLegacyOpaque
-      delete sectionObject.deferredLegacyBlend
-      if (sectionObject.shaderMesh) {
-        disposeShaderCubeMesh(sectionObject.shaderMesh)
-        sectionObject.shaderMesh = undefined
-      }
-      delete sectionObject.deferredShaderCubes
       // Release shared sign textures (refcount) before disposing meshes
       if (sectionObject.signsContainer) {
         for (const child of sectionObject.signsContainer.children) {
           const sign = child as THREE.Group & { signTexture?: THREE.Texture }
-          if (sign.signTexture) releaseSignTexture(sign.signTexture)
+          if (sign.signTexture) this.releaseBlockEntityTexture(releaseSignTexture, sign.signTexture)
         }
         this.disposeContainer(sectionObject.signsContainer, false)
       }
@@ -1409,9 +1373,6 @@ export class ChunkMeshManager {
         sectionObject.boxHelper = undefined
       }
       delete this.sectionObjects[sectionKey]
-      if (!opts?.forRemesh) {
-        this.worldRenderer.getModule<{ onSectionRemoved?: (key: string) => void }>('futuristicReveal')?.onSectionRemoved?.(sectionKey)
-      }
     }
   }
 
@@ -1673,59 +1634,6 @@ export class ChunkMeshManager {
     totalBytes += legacyGlobalBytes + legacyBlendGlobalBytes
     positionBytes += legacyGlobalBytes + legacyBlendGlobalBytes
 
-    for (const sectionObject of Object.values(this.sectionObjects)) {
-      const geom = sectionObject.shaderMesh?.geometry
-      if (!geom) continue
-      for (const name of ['a_w0', 'a_w1', 'a_w2', 'a_w3'] as const) {
-        const attr = geom.getAttribute(name)
-        if (attr) {
-          const bytes = attr.array.byteLength
-          shaderInstanceBytes += bytes
-          totalBytes += bytes
-        }
-      }
-    }
-
-    for (const poolEntry of this.meshPool) {
-      if (poolEntry.inUse && poolEntry.mesh.geometry) {
-        const { geometry } = poolEntry.mesh
-
-        const position = geometry.getAttribute('position')
-        if (position) {
-          const bytes = position.array.byteLength
-          positionBytes += bytes
-          totalBytes += bytes
-        }
-
-        const normal = geometry.getAttribute('normal')
-        if (normal) {
-          const bytes = normal.array.byteLength
-          normalBytes += bytes
-          totalBytes += bytes
-        }
-
-        const color = geometry.getAttribute('color')
-        if (color) {
-          const bytes = color.array.byteLength
-          colorBytes += bytes
-          totalBytes += bytes
-        }
-
-        const uv = geometry.getAttribute('uv')
-        if (uv) {
-          const bytes = uv.array.byteLength
-          uvBytes += bytes
-          totalBytes += bytes
-        }
-
-        if (geometry.index) {
-          const bytes = geometry.index.array.byteLength
-          indexBytes += bytes
-          totalBytes += bytes
-        }
-      }
-    }
-
     const totalMB = (totalBytes / (1024 * 1024)).toFixed(2)
 
     return {
@@ -1764,12 +1672,18 @@ export class ChunkMeshManager {
     this.chunkBoxMaterial.dispose()
     this.shaderSectionRaycastBoxes.clear()
     this.lastBufferStateKey = ''
+    this.sectionFadePass?.dispose()
+    this.sectionFadePass = null
+    this._fadeRecheckAtMs = Infinity
     this.globalBlockBuffer?.dispose()
     this.globalBlockBuffer = null
     this.globalLegacyBuffer?.dispose()
     this.globalLegacyBuffer = null
     this.globalLegacyBlendBuffer?.dispose()
     this.globalLegacyBlendBuffer = null
+    for (const material of [this.cubeShaderMaterial, this.legacyShaderMaterial, this.globalLegacyShaderMaterial, this.globalLegacyBlendShaderMaterial]) {
+      if (material) this.worldRenderer.blockEffects.unregister(material)
+    }
     this.cubeShaderMaterial?.dispose()
     this.cubeShaderMaterial = null
     this.legacyShaderMaterial?.dispose()
@@ -1778,12 +1692,8 @@ export class ChunkMeshManager {
     this.globalLegacyShaderMaterial = null
     this.globalLegacyBlendShaderMaterial?.dispose()
     this.globalLegacyBlendShaderMaterial = null
-    // Drop any pending near-first reveal state and cancel safety timers.
     this.pendingNearReveal.clear()
-    for (const timer of this.nearRevealTimers.values()) clearTimeout(timer)
-    this.nearRevealTimers.clear()
-    for (const timer of this.nearRevealGraceTimers.values()) clearTimeout(timer)
-    this.nearRevealGraceTimers.clear()
+    this.sectionOcclusionCull.clear()
   }
 
   // Private helper methods
@@ -1986,7 +1896,10 @@ export class ChunkMeshManager {
    */
   updateSectionsVisibility(): void {
     const cameraPos = this.worldRenderer.cameraSectionPos
-    for (const [sectionKey, sectionObject] of Object.entries(this.sectionObjects)) {
+    const objects = this.sectionObjects
+    // every frame: for..in instead of Object.entries (an array per section per frame was a top main-thread allocation)
+    for (const sectionKey in objects) {
+      const sectionObject = objects[sectionKey]!
       // Don't override "Batch Chunks Display" hiding — those sections must
       // stay invisible until their chunk finishes meshing.
       if (sectionObject._waitingForChunkDisplay) {
@@ -2010,6 +1923,14 @@ export class ChunkMeshManager {
     }
   }
 }
+
+/**
+ * How far (blocks) the sign text plane floats in front of the board's face. It has to be clear of the depth noise between the text
+ * mesh and the block shaders (both write the logarithmic depth, and the values differ by a position dependent amount): with 0.0001
+ * the text was hidden by its own board at about a third of the player positions (measured over 60 random positions near a sign: 19
+ * with hidden text, up to all 6 signs at once; 0 with 0.0011). 0.004 is about 1/16 of a texel: not visible, even at grazing angles.
+ */
+const SIGN_TEXT_DEPTH_GAP = 0.004
 
 class SignHeadsRenderer {
   constructor(public worldRendererThree: WorldRendererThree) {}
@@ -2068,9 +1989,9 @@ class SignHeadsRenderer {
     const thickness = (isHanging ? 2 : 1.5) / 16
     const wallSpacing = 0.25 / 16
     if (isWall && !isHanging) {
-      mesh.position.set(0, 0, -0.5 + thickness + wallSpacing + 0.0001)
+      mesh.position.set(0, 0, -0.5 + thickness + wallSpacing + SIGN_TEXT_DEPTH_GAP)
     } else {
-      mesh.position.set(0, 0, thickness / 2 + 0.0001)
+      mesh.position.set(0, 0, thickness / 2 + SIGN_TEXT_DEPTH_GAP)
     }
 
     const group = new THREE.Group() as THREE.Group & { signTexture?: THREE.Texture }
@@ -2080,8 +2001,45 @@ class SignHeadsRenderer {
     const height = (isHanging ? 10 : 8) / 16
     const heightOffset = (isHanging ? 0 : isWall ? 4.333 : 9.333) / 16
     const textPosition = height / 2 + heightOffset
-    this.worldRendererThree.sceneOrigin.track(group)
+    // static: matrices computed once (and again when the scene origin moves), not composed every frame
+    mesh.matrixAutoUpdate = false
+    mesh.updateMatrix()
+    group.matrixAutoUpdate = false
+    this.worldRendererThree.sceneOrigin.track(group, { updateMatrix: true })
     group.position.set(position.x + 0.5, position.y + textPosition, position.z + 0.5)
     return group
   }
+}
+
+/** FNV-1a and a second multiplicative hash of a string, without allocating. */
+function hashKey(key: string, seed: number, mul: number): number {
+  let h = seed
+  for (let i = 0; i < key.length; i++) {
+    h ^= key.charCodeAt(i)
+    h = Math.imul(h, mul)
+  }
+  return h >>> 0
+}
+
+/** Order-independent hash of a set of keys: count, and sums of two independent per-key hashes (32 bits each). */
+function pushKeySetHash<T>(out: number[], items: readonly T[], keyOf?: (item: T) => string) {
+  let a = 0
+  let b = 0
+  for (const item of items) {
+    const key = keyOf ? keyOf(item) : (item as unknown as string)
+    a = (a + hashKey(key, 2_166_136_261, 16_777_619)) >>> 0
+    b = (b + hashKey(key, 0x9e_37_79_b9, 0x85_eb_ca_6b)) >>> 0
+  }
+  out.push(items.length, a, b)
+}
+
+/** Order-dependent hash of a key list (two independent 32-bit hashes). */
+function pushKeyListHash(out: number[], keys: readonly string[]) {
+  let a = 2_166_136_261
+  let b = 0x9e_37_79_b9
+  for (const key of keys) {
+    a = Math.imul(a ^ hashKey(key, 2_166_136_261, 16_777_619), 16_777_619) >>> 0
+    b = Math.imul(b ^ hashKey(key, 0x9e_37_79_b9, 0x85_eb_ca_6b), 0x85_eb_ca_6b) >>> 0
+  }
+  out.push(keys.length, a, b)
 }

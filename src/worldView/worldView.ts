@@ -9,7 +9,7 @@ import { EventEmitter } from 'events'
 import { Vec3 } from 'vec3'
 import TypedEmitter from 'typed-emitter'
 import type { WorldViewEvents, ChunkPosKey, WorldSizeParams } from './types'
-import { generateSpiralMatrix } from '../lib/spiral'
+import { ColumnLoadQueue, type ColumnPos } from './columnLoadQueue'
 import { sanitizeWorkerEventArgs } from '../lib/workerMessageSanitize'
 
 /**
@@ -36,6 +36,19 @@ export const delayedIterator = async <T>(arr: T[], delay: number, exec: (item: T
     }
     await exec(arr[i], i)
   }
+}
+
+/**
+ * Run `fn` on the next animation frame, or after ~one frame where
+ * `requestAnimationFrame` is unavailable (workers in some browsers, Node tests).
+ */
+const scheduleNextFrame = (fn: () => void): { cancel: () => void } => {
+  if (typeof requestAnimationFrame === 'function') {
+    const id = requestAnimationFrame(fn)
+    return { cancel: () => cancelAnimationFrame(id) }
+  }
+  const id = setTimeout(fn, 16)
+  return { cancel: () => clearTimeout(id) }
 }
 
 type WorkerWorldViewBridge = {
@@ -107,18 +120,33 @@ export interface WorldProvider {
  * - Loading/unloading chunks based on view distance
  * - Emitting block updates to the renderer
  * - Managing loaded chunks state
- * - Spiral chunk loading for optimal player experience
+ * - Giving new columns to the renderer nearest first (see `ColumnLoadQueue`), whatever order they arrive in
  */
 export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldViewEvents>) {
-  spiralNumber = 0
-  gotPanicLastTime = false
-  panicChunksReload = () => {}
+  /** Columns given to the renderer. */
   loadedChunks: Record<ChunkPosKey, boolean> = {}
+  /** Order in which arrived columns go to the renderer. `pumpColumns` is the only place that gives it a new column. */
+  readonly columnQueue = new ColumnLoadQueue()
+  private pumpTimer?: ReturnType<typeof setTimeout>
+  private pumpAt = 0
+  private pumping = false
+  private pumpAgain = false
+  private loadedAllWaiters: Array<() => void> = []
+  private columnUnloadEpoch = new Map<string, number>()
+  private geometryReload?: Promise<void>
+  /**
+   * Columns the server unloaded that the renderer still shows, with their chunk distance (Chebyshev) from the player at that moment. See
+   * `columnUnloadedByServer`.
+   */
+  private readonly serverUnloadedColumns = new Map<ChunkPosKey, number>()
+  /** Columns queued by `queueLightRemesh`, reloaded at most once per frame. */
+  private pendingLightRemesh = new Set<ChunkPosKey>()
+  private lightRemeshFlush?: { cancel: () => void }
+  /** Columns in view are still being given to the renderer. */
   inLoading = false
   chunkReceiveTimes: number[] = []
   lastChunkReceiveTime = 0
   public lastChunkReceiveTimeAvg = 0
-  panicTimeout?: ReturnType<typeof setTimeout>
   readonly lastPos: Vec3
   eventListeners: Record<string, any> = {}
   debugChunksInfo: Record<
@@ -132,9 +160,14 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
     }
   > = {}
 
+  /**
+   * The nearest column that has not arrived while others wait for it (debug screens). Calling it reports the column as arrived; it is kept
+   * for clients that resolve it from their `chunkColumnLoad` handler.
+   */
   waitingSpiralChunksLoad: Record<ChunkPosKey, (value: boolean) => void> = {}
 
-  addWaitTime = 1
+  /** @deprecated unused: columns are given out as soon as their turn comes */
+  addWaitTime = 0
   keepChunksDistance = 0
   isPlayground = false
   allowPositionUpdate = true
@@ -146,6 +179,7 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
   ) {
     super()
     this.lastPos = new Vec3(0, 0, 0).update(position)
+    this.on('end', () => this.cancelPendingLightRemesh())
   }
 
   /**
@@ -184,8 +218,24 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
    * Update the view distance and notify renderer.
    */
   updateViewDistance(viewDistance: number): void {
-    this.viewDistance = viewDistance
-    this.emit('renderDistance', viewDistance)
+    this.requestedViewDistance = viewDistance
+    this.viewDistance = this.viewDistanceLimit ? Math.min(viewDistance, this.viewDistanceLimit) : viewDistance
+    this.emit('renderDistance', this.viewDistance)
+  }
+
+  /** what the host asked for (`updateViewDistance`); `viewDistance` is that or lower while `viewDistanceLimit` is set */
+  requestedViewDistance: number | undefined
+  /** lower render distance the renderer's adaptive pacing asks for (0 / undefined: none); the server's view distance is not touched */
+  viewDistanceLimit: number | undefined
+
+  setViewDistanceLimit(limit: number | undefined): void {
+    const next = limit && limit > 0 ? limit : undefined
+    if (next === this.viewDistanceLimit) return
+    this.viewDistanceLimit = next
+    const before = this.viewDistance
+    this.updateViewDistance(this.requestedViewDistance ?? this.viewDistance)
+    // drop the columns now out of view / load the ones back in view
+    if (this.viewDistance !== before) void this.updatePosition(this.lastPos, true)
   }
 
   /**
@@ -200,6 +250,9 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
     if (bot?.time?.timeOfDay !== undefined) {
       this.emit('time', bot.time.timeOfDay)
     }
+    if (typeof bot?.time?.moonPhase === 'number') {
+      this.emit('moonPhase', bot.time.moonPhase)
+    }
     if (bot?.entity) {
       this.emit('playerEntity', bot.entity)
     }
@@ -207,72 +260,119 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
     // Emit block entities if not in offscreen/worker context
     this.emitterGotConnected(bot)
 
-    const [botX, botZ] = chunkPos(pos)
-    const positions = generateSpiralMatrix(this.viewDistance).map(([x, z]) => new Vec3((botX + x) * 16, 0, (botZ + z) * 16))
-
     this.lastPos.update(pos)
-    await this._loadChunks(positions, pos)
+    const [botX, botZ] = chunkPos(pos)
+    await this.recenter(botX, botZ)
   }
 
-  chunkProgress(): void {
-    if (this.panicTimeout) clearTimeout(this.panicTimeout)
-    if (this.chunkReceiveTimes.length >= 5) {
-      const avgReceiveTime = this.chunkReceiveTimes.reduce((a, b) => a + b, 0) / this.chunkReceiveTimes.length
-      this.lastChunkReceiveTimeAvg = avgReceiveTime
-      const timeoutDelay = avgReceiveTime * 2 + 1000
-
-      if (this.panicTimeout) clearTimeout(this.panicTimeout)
-
-      this.panicTimeout = setTimeout(() => {
-        if (!this.gotPanicLastTime && this.inLoading) {
-          console.warn('Chunk loading seems stuck, triggering panic reload')
-          this.gotPanicLastTime = true
-          this.panicChunksReload()
-        }
-      }, timeoutDelay)
-    }
-  }
-
-  async _loadChunks(positions: Vec3[], centerPos: Vec3): Promise<void> {
-    this.spiralNumber++
-    const { spiralNumber } = this
-
-    // Stop loading previous chunks
-    for (const pos of Object.keys(this.waitingSpiralChunksLoad)) {
-      this.waitingSpiralChunksLoad[pos](false)
-      delete this.waitingSpiralChunksLoad[pos]
-    }
-
-    let continueLoading = true
+  /** Walk columns from this chunk; resolves once every column in view is given to the renderer (or given up on). */
+  private async recenter(chunkX: number, chunkZ: number): Promise<void> {
+    this.columnQueue.setCenter(chunkX, chunkZ, this.viewDistance, Date.now())
     this.inLoading = true
-
-    await delayedIterator(positions, this.addWaitTime, async pos => {
-      if (!continueLoading || this.loadedChunks[`${pos.x},${pos.z}`]) return
-
-      // Wait for chunk to be available from server
-      if (!this.world.getColumnAt(pos)) {
-        continueLoading = await new Promise<boolean>(resolve => {
-          this.waitingSpiralChunksLoad[`${pos.x},${pos.z}`] = resolve
-        })
-      }
-      if (!continueLoading) return
-      await this.loadChunk(pos, undefined, `spiral ${spiralNumber} from ${centerPos.x},${centerPos.z}`)
-      this.chunkProgress()
-    })
-
-    if (spiralNumber !== this.spiralNumber) return
-
-    if (this.panicTimeout) clearTimeout(this.panicTimeout)
-    this.inLoading = false
-    this.gotPanicLastTime = false
-    this.chunkReceiveTimes = []
-    this.lastChunkReceiveTime = 0
+    const loaded = new Promise<void>(resolve => this.loadedAllWaiters.push(resolve))
+    this.requestPump()
+    await loaded
   }
 
   /**
-   * Load a chunk at the given position.
+   * The world has data for this column now (the server sent it). A column already shown is updated at once; a new one waits for its turn
+   * in `columnQueue`, so columns appear nearest first and never in the order the server sends them.
    */
-  async loadChunk(pos: { x: number; z: number; y?: number }, isLightUpdate = false, reason = 'spiral'): Promise<void> {
+  columnArrived(pos: { x: number; z: number }): void {
+    const key = `${pos.x},${pos.z}`
+    this.columnQueue.arrived(key, Date.now())
+    if (this.loadedChunks[key]) {
+      void this.emitColumn(pos, false, 'sent again')
+      return
+    }
+    this.requestPump()
+  }
+
+  private requestPump(at = Date.now()): void {
+    if (this.pumpTimer !== undefined) {
+      if (this.pumpAt <= at) return
+      clearTimeout(this.pumpTimer)
+    }
+    this.pumpAt = at
+    this.pumpTimer = setTimeout(
+      () => {
+        this.pumpTimer = undefined
+        void this.pumpColumns()
+      },
+      Math.max(0, at - Date.now())
+    )
+  }
+
+  /**
+   * Give the renderer every column whose turn has come, in `columnQueue` order. Not split over several tasks: handing a column over is
+   * cheap, and a continuation queued behind the renderer's own work (mesh results) came back hundreds of ms later.
+   */
+  private async pumpColumns(): Promise<void> {
+    if (this.pumping) {
+      this.pumpAgain = true
+      return
+    }
+    this.pumping = true
+    try {
+      for (;;) {
+        const step = this.columnQueue.next(
+          Date.now(),
+          column => this.isColumnReceived(column),
+          key => !!this.loadedChunks[key]
+        )
+        this.waitingSpiralChunksLoad = {}
+        if (step.kind === 'emit') {
+          const taken = await this.emitColumn(step, false, 'in order')
+          if (!taken && !this.loadedChunks[step.key]) this.columnQueue.reject(step.key)
+          continue
+        }
+        if (step.kind === 'done') {
+          this.inLoading = false
+          for (const resolve of this.loadedAllWaiters.splice(0)) resolve()
+          return
+        }
+        const { front } = step
+        if (front) this.waitingSpiralChunksLoad[front.key] = () => this.columnArrived(front)
+        if (step.kind === 'wait') this.requestPump(step.at)
+        return
+      }
+    } finally {
+      this.pumping = false
+      if (this.pumpAgain) {
+        this.pumpAgain = false
+        this.requestPump()
+      }
+    }
+  }
+
+  private isColumnReceived(column: ColumnPos): boolean {
+    // the playground marks a column it has no data for as loaded (empty) instead of waiting for it
+    if (this.isPlayground) return true
+    return !!this.world.getColumnAt(new Vec3(column.x, 0, column.z))
+  }
+
+  /** Note a column's arrival time (average shown on the chunks debug screen). */
+  chunkProgress(): void {
+    if (this.chunkReceiveTimes.length >= 5) {
+      this.lastChunkReceiveTimeAvg = this.chunkReceiveTimes.reduce((a, b) => a + b, 0) / this.chunkReceiveTimes.length
+    }
+  }
+
+  /**
+   * Send a column to the renderer again (light update, reload). A column the renderer does not have yet only joins `columnQueue` (it
+   * appears in its turn, nearest first) and this resolves false.
+   */
+  async loadChunk(pos: { x: number; z: number; y?: number }, isLightUpdate = false, reason = 'reload'): Promise<boolean> {
+    if (!this.loadedChunks[`${pos.x},${pos.z}`]) {
+      this.columnArrived(pos)
+      return false
+    }
+    return this.emitColumn(pos, isLightUpdate, reason)
+  }
+
+  private async emitColumn(pos: { x: number; z: number; y?: number }, isLightUpdate: boolean, reason: string): Promise<boolean> {
+    const key = `${pos.x},${pos.z}`
+    const epoch = this.columnUnloadEpoch.get(key) ?? 0
     const [botX, botZ] = chunkPos(this.lastPos)
     const dx = Math.abs(botX - Math.floor(pos.x / 16))
     const dz = Math.abs(botZ - Math.floor(pos.z / 16))
@@ -280,7 +380,17 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
     if (dx <= this.viewDistance && dz <= this.viewDistance) {
       const column = await this.world.getColumnAt(pos.y !== undefined ? (pos as Vec3) : new Vec3(pos.x, 0, pos.z))
 
+      // An asynchronous fetch must not resurrect a truly unloaded column.
+      const [currentX, currentZ] = chunkPos(this.lastPos)
+      if (
+        (this.columnUnloadEpoch.get(key) ?? 0) !== epoch ||
+        Math.abs(currentX - Math.floor(pos.x / 16)) > this.viewDistance ||
+        Math.abs(currentZ - Math.floor(pos.z / 16)) > this.viewDistance
+      )
+        return false
       if (column) {
+        // the server has it again (`chunkColumnLoad` of a column still drawn comes here through `loadChunk`)
+        this.serverUnloadedColumns.delete(key)
         const chunk = column.toJson()
         const worldConfig: WorldSizeParams = {
           minY: column.minY ?? 0,
@@ -303,8 +413,70 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
           reason,
           time: Date.now()
         })
+        return true
       } else if (this.isPlayground) {
         this.emit('markAsLoaded', { x: pos.x, z: pos.z })
+      }
+    }
+    return false
+  }
+
+  /**
+   * Request a light-only reload of a loaded column (e.g. after `update_light`).
+   *
+   * Servers often send several light packets for the same column within one
+   * frame, and every `loadChunk` re-serializes the whole column and remeshes
+   * all of its sections. Requests are therefore coalesced: each column is
+   * reloaded at most once per frame, reading its latest state at flush time.
+   * Columns that are unloaded (or still waiting for the spiral load) by then
+   * are skipped, so a queued request never resurrects an unloaded column.
+   */
+  queueLightRemesh(x: number, z: number): void {
+    this.pendingLightRemesh.add(`${x},${z}`)
+    this.lightRemeshFlush ??= scheduleNextFrame(() => this.flushLightRemesh())
+  }
+
+  /** Drop queued light reloads and cancel the scheduled flush. */
+  cancelPendingLightRemesh(): void {
+    this.pendingLightRemesh.clear()
+    this.lightRemeshFlush?.cancel()
+    this.lightRemeshFlush = undefined
+  }
+
+  private flushLightRemesh(): void {
+    this.lightRemeshFlush = undefined
+    const keys = [...this.pendingLightRemesh]
+    this.pendingLightRemesh.clear()
+    for (const key of keys) {
+      if (!this.loadedChunks[key] || this.waitingSpiralChunksLoad[key]) continue
+      const [x, z] = key.split(',').map(Number)
+      void this.loadChunk({ x, z }, true, 'update_light')
+    }
+  }
+
+  reloadColumnGeometry(): Promise<void> {
+    this.geometryReload ??= this.runColumnGeometryReload().finally(() => {
+      this.geometryReload = undefined
+    })
+    return this.geometryReload
+  }
+
+  private async runColumnGeometryReload(): Promise<void> {
+    this.dropServerUnloadedColumns()
+    const coords = this.loadedColumnsNearestFirst()
+    for (const [x, z] of coords) this.emit('unloadChunk', { x, z, preserveClientLight: true })
+    for (const [x, z] of coords) {
+      const key = `${x},${z}`
+      if (!this.loadedChunks[key]) continue
+      const epoch = this.columnUnloadEpoch.get(key) ?? 0
+      let reloaded = false
+      try {
+        reloaded = await this.loadChunk({ x, z }, false, 'geometry-reload')
+      } catch (error) {
+        console.warn(`Failed to reload column geometry ${key}`, error)
+      }
+      if (!reloaded && this.loadedChunks[key] && (this.columnUnloadEpoch.get(key) ?? 0) === epoch) {
+        this.unloadChunk({ x, z })
       }
     }
   }
@@ -313,11 +485,19 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
    * Re-fetch and re-emit every loaded chunk (e.g. after mesher workers are recreated).
    */
   async reloadLoadedChunks(): Promise<void> {
-    const coords = Object.keys(this.loadedChunks)
-    for (const key of coords) {
-      const [x, z] = key.split(',').map(Number)
+    // the world has no data for them any more, they could not be meshed again
+    this.dropServerUnloadedColumns()
+    for (const [x, z] of this.loadedColumnsNearestFirst()) {
       await this.loadChunk({ x, z }, false, 'mesher-reconfigure')
     }
+  }
+
+  private loadedColumnsNearestFirst(): Array<[number, number]> {
+    const coords = Object.keys(this.loadedChunks)
+      .filter(key => this.loadedChunks[key])
+      .map(key => key.split(',').map(Number) as [number, number])
+    const { x: px, z: pz } = this.lastPos
+    return coords.sort(([ax, az], [bx, bz]) => (ax - px) ** 2 + (az - pz) ** 2 - (bx - px) ** 2 - (bz - pz) ** 2)
   }
 
   /**
@@ -331,9 +511,45 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
   }
 
   /**
+   * The server unloaded this column (it left the server's view distance). While it is within `keepChunksDistance` beyond the view distance
+   * the renderer keeps showing it, until the player moves farther from it than when it was unloaded. Without this, stepping back and forth
+   * over a chunk border unloaded a whole row of columns at the far edge and faded it in again a moment later, when the server sent it again
+   * (the renderer drops a column at once, so the row blinked). A column sent again is updated in place (`columnArrived`, no fade).
+   */
+  columnUnloadedByServer(pos: { x: number; z: number }): void {
+    const key = `${pos.x},${pos.z}`
+    const distance = this.chunkDistanceFromPlayer(pos.x, pos.z)
+    if (this.keepChunksDistance > 0 && this.loadedChunks[key] && distance > 0 && distance <= this.viewDistance + this.keepChunksDistance) {
+      this.serverUnloadedColumns.set(key, distance)
+      // its data is gone from the world: a queued light reload would find nothing
+      this.pendingLightRemesh.delete(key)
+      return
+    }
+    this.unloadChunk(pos)
+  }
+
+  /** Chebyshev distance in chunks between the column at block `x`, `z` and the player's chunk. */
+  private chunkDistanceFromPlayer(x: number, z: number): number {
+    const [playerX, playerZ] = chunkPos(this.lastPos)
+    return Math.max(Math.abs(Math.floor(x / 16) - playerX), Math.abs(Math.floor(z / 16) - playerZ))
+  }
+
+  private dropServerUnloadedColumns(onlyFartherThanAtUnload = false): void {
+    for (const [key, distanceAtUnload] of [...this.serverUnloadedColumns]) {
+      const [x, z] = key.split(',').map(Number) as [number, number]
+      if (onlyFartherThanAtUnload && this.chunkDistanceFromPlayer(x, z) <= distanceAtUnload) continue
+      this.unloadChunk({ x, z })
+    }
+  }
+
+  /**
    * Unload a specific chunk.
    */
   unloadChunk(pos: { x: number; z: number }): void {
+    const key = `${pos.x},${pos.z}`
+    this.serverUnloadedColumns.delete(key)
+    this.columnUnloadEpoch.set(key, (this.columnUnloadEpoch.get(key) ?? 0) + 1)
+    this.pendingLightRemesh.delete(key)
     this.emit('unloadChunk', { x: pos.x, z: pos.z })
     delete this.loadedChunks[`${pos.x},${pos.z}`]
     delete this.debugChunksInfo[`${pos.x},${pos.z}`]
@@ -419,17 +635,11 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
         this.unloadChunk(p)
       }
 
-      // Load new chunks
-      const positions = generateSpiralMatrix(this.viewDistance)
-        .map(([x, z]) => {
-          const newPos = new Vec3((botX + x) * 16, 0, (botZ + z) * 16)
-          if (!this.loadedChunks[`${newPos.x},${newPos.z}`]) return newPos
-          return undefined!
-        })
-        .filter(a => !!a)
-
       this.lastPos.update(pos)
-      void this._loadChunks(positions, pos)
+      // columns the server already unloaded go once the player moves away from them (a forced update drops them all)
+      this.dropServerUnloadedColumns(!force)
+      // new columns in view, nearest first from here
+      void this.recenter(botX, botZ)
     } else {
       this.emit('chunkPosUpdate', { pos })
       this.lastPos.update(pos)

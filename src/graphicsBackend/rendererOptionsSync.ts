@@ -6,7 +6,7 @@
 import { subscribe } from 'valtio/vanilla'
 import type { AppViewer } from './appViewer'
 import type { RendererStorageOptions } from './rendererDefaultOptions'
-import { rendererShaderCubeDebugModeToValue } from './rendererDefaultOptions'
+import { rendererShaderCubeDebugModeToValue, resolveEnableLighting } from './rendererDefaultOptions'
 import type { MenuBackgroundOptions } from '../three/menuBackground/types'
 import type { MenuBackgroundRenderer } from '../three/menuBackground/renderer'
 import { menuBackgroundSpeedToMultiplier } from '../three/menuBackground/config'
@@ -14,6 +14,14 @@ import type { V2CameraId, V2SceneId, MinecraftBlockGroupId } from '../three/menu
 import { setSkinsConfig } from '../lib/utils/skins'
 
 export type { RendererStorageOptions } from './rendererDefaultOptions'
+
+/** `?clientLight=1` / `?clientLight=0` in the page URL forces the client light owner on / off, whatever the setting says (live testing). */
+export function clientLightUrlOverride(search = typeof location === 'undefined' ? '' : location.search): boolean | undefined {
+  const value = new URLSearchParams(search).get('clientLight')
+  if (value === '1') return true
+  if (value === '0') return false
+  return undefined
+}
 
 export interface ApplyRendererOptionsContext {
   isSafari?: boolean
@@ -112,6 +120,20 @@ function applyFpsLimit(appViewer: AppViewer, o: RendererStorageOptions, windowFo
   }
 }
 
+const RENDER_RESOLUTION_MODES: Record<RendererStorageOptions['renderResolution'], { maxPixelRatio: number; adaptive: boolean }> = {
+  auto: { maxPixelRatio: 2, adaptive: true },
+  native: { maxPixelRatio: 0, adaptive: false },
+  '2x': { maxPixelRatio: 2, adaptive: false },
+  '1.5x': { maxPixelRatio: 1.5, adaptive: false },
+  '1x': { maxPixelRatio: 1, adaptive: false }
+}
+
+function applyRenderResolution(appViewer: AppViewer, o: RendererStorageOptions): void {
+  const mode = RENDER_RESOLUTION_MODES[o.renderResolution] ?? RENDER_RESOLUTION_MODES.auto
+  appViewer.config.maxPixelRatio = mode.maxPixelRatio
+  appViewer.config.adaptiveResolution = mode.adaptive
+}
+
 function applyStatsVisible(appViewer: AppViewer, o: RendererStorageOptions, ctx: ApplyRendererOptionsContext): void {
   const { renderDebug } = o
   if (renderDebug === 'none' || ctx.isCypress) {
@@ -130,10 +152,17 @@ export function applyRendererOptions(appViewer: AppViewer, o: RendererStorageOpt
 
   cfg.showChunkBorders = o.showChunkBorders
   cfg.futuristicReveal = o.rendererFuturisticReveal
+  cfg.chunkFadeMs = o.chunkFadeMs
+  cfg.smartCull = o.rendererSmartCull
   applyMesherWorkersPreset(appViewer, o, wasmActive)
   cfg.renderEntities = o.renderEntities
+  cfg.enableEntityLighting = o.entityLighting
+  cfg.enableClientLight = clientLightUrlOverride() ?? o.clientLighting
+  cfg.animatedTextures = o.animatedTextures
   applyStatsVisible(appViewer, o, ctx)
   applyFpsLimit(appViewer, o, ctx.windowFocused !== false)
+  applyRenderResolution(appViewer, o)
+  appViewer.config.adaptivePacing = o.autoSmoothness
 
   cfg.vrSupport = o.vrSupport
   cfg.vrPageGameRendering = o.vrPageGameRendering
@@ -152,6 +181,16 @@ export function applyRendererOptions(appViewer: AppViewer, o: RendererStorageOpt
   cfg.smoothLighting = o.smoothLighting
   cfg.shadingTheme = o.vanillaLook ? 'vanilla' : 'high-contrast'
   cfg.starfield = o.starfieldRendering
+  cfg.clouds = o.cloudsRendering
+  cfg.wavingGrass = o.wavingGrass
+  cfg.sunShadows = o.sunShadows
+  cfg.sunShadowsDistance = o.sunShadowsDistance
+  cfg.antialiasing = o.antialiasing
+  cfg.bloom = o.bloom
+  cfg.colorGrading = o.colorGrading
+  cfg.godRays = o.godRays
+  cfg.vignette = o.vignette
+  cfg.motionBlur = o.motionBlur
   cfg.defaultSkybox = o.defaultSkybox
   cfg.fov = o.fov
   cfg.shaderCubeDebugMode = rendererShaderCubeDebugModeToValue(o.rendererShaderCubeDebugMode)
@@ -215,6 +254,6 @@ export function subscribeRendererOptions<T extends RendererStorageOptions>(
 }
 
 /** Call when mineflayer bot is created (lighting depends on protocol features). */
-export function applyRendererEnableLighting(appViewer: AppViewer, newVersionsLighting: boolean, blockStateIdSupported: boolean): void {
-  appViewer.inWorldRenderingConfig.enableLighting = !blockStateIdSupported || newVersionsLighting
+export function applyRendererEnableLighting(appViewer: AppViewer, newVersionsLighting: boolean, blockStateIdSupported: boolean | undefined): void {
+  appViewer.inWorldRenderingConfig.enableLighting = resolveEnableLighting(newVersionsLighting, blockStateIdSupported)
 }

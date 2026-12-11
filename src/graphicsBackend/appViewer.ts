@@ -11,6 +11,7 @@
 
 import { Vec3 } from 'vec3'
 import { proxy } from 'valtio'
+import { subscribeKey } from 'valtio/utils'
 import type {
   GraphicsBackend,
   GraphicsBackendConfig,
@@ -24,6 +25,8 @@ import type {
 import { WorldView, WorldProvider, WorldViewWorker } from '../worldView'
 import { getInitialPlayerState } from './playerState'
 import { defaultWorldRendererConfig, defaultGraphicsBackendConfig, getDefaultRendererState, WorldRendererConfig } from './config'
+import { maybeEnableClientLightTraceFromLocation } from '../lighting/debug/clientLightTrace'
+import { clientLightUrlOverride } from './rendererOptionsSync'
 import { PlayerStateReactive } from '../playerState/playerState'
 import { ResourcesManager, ResourcesManagerTransferred } from '../resourcesManager'
 import { preloadMesherWorkerScript } from './preloadWorkers'
@@ -73,6 +76,7 @@ export class AppViewer {
 
   // Renderer state
   rendererState: RendererReactiveState
+  private unsubscribeViewDistanceLimit: (() => void) | undefined
   nonReactiveState: NonReactiveState
 
   // World ready promise
@@ -101,6 +105,18 @@ export class AppViewer {
       ...defaultWorldRendererConfig,
       ...options.rendererConfig
     })
+    // `?clientLight=0|1` forces client light off / on (live testing). An explicit code override wins; without a browser
+    // location this is a no-op (unit tests keep testing the default). Spawn still requires session version 1.17 or newer
+    // (`shouldSpawnClientLightOwner`); other versions keep server light.
+    if (options.rendererConfig?.enableClientLight === undefined && typeof location !== 'undefined') {
+      try {
+        const forced = clientLightUrlOverride()
+        if (forced !== undefined) this.inWorldRenderingConfig.enableClientLight = forced
+      } catch {
+        // ignore malformed URL in non-browser runtimes
+      }
+    }
+    maybeEnableClientLightTraceFromLocation()
 
     const defaultState = getDefaultRendererState()
     this.rendererState = defaultState.reactive
@@ -192,7 +208,6 @@ export class AppViewer {
     this.worldView = new WorldView(world, renderDistance, finalStartPosition)
     this.worldView.isPlayground = this.inWorldRenderingConfig.isPlayground
 
-    // this.inWorldRenderingConfig.futuristicReveal = true
     const displayWorldOptions: DisplayWorldOptions = {
       version: this.resourcesManager?.currentConfig?.version ?? '1.20.4',
       worldView: this.worldView as unknown as WorldViewWorker,
@@ -215,6 +230,13 @@ export class AppViewer {
     this.currentState = { method: 'startWorld', args: [displayWorldOptions] }
 
     await promise
+    // adaptive pacing (renderer, maybe in the render worker) lowers / restores the render distance through rendererState
+    const worldView = this.worldView
+    const rendererState = this.rendererState
+    this.unsubscribeViewDistanceLimit?.()
+    this.unsubscribeViewDistanceLimit = subscribeKey(rendererState.world, 'viewDistanceLimit', limit => {
+      if (this.worldView === worldView) worldView.setViewDistanceLimit(limit)
+    })
     this.resolveWorldReady()
     this.onWorldStart?.()
     return !!promise

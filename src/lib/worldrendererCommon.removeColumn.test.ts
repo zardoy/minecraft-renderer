@@ -56,11 +56,13 @@ function createRenderer() {
       heightmaps: {} as Record<string, Int16Array>,
       allChunksLoaded: false,
       mesherWork: false,
+      viewDistanceLimit: 0,
       instabilityFactors: defaultPerformanceInstabilityFactors(),
       intersectMedia: null
     },
     renderer: '',
-    preventEscapeMenu: false
+    preventEscapeMenu: false,
+    inVrSession: false
   })
 
   const displayOptions = {
@@ -77,7 +79,8 @@ function createRenderer() {
         chunksLoaded: new Set<string>(),
         chunksLoadedCount: 0,
         chunksTotalNumber: 0,
-        chunksFullInfo: ''
+        chunksFullInfo: '',
+        pacingInfo: ''
       },
       renderer: {
         timeline: { live: [], frozen: [], lastSecond: [] }
@@ -125,6 +128,22 @@ describe('WorldRendererCommon.removeColumn sectionsWaiting reconciliation', () =
   afterEach(() => {
     vi.useRealTimers()
     vi.unstubAllGlobals()
+  })
+
+  test('preserves the ready light owner only during geometry reload', () => {
+    const renderer = createRenderer()
+    const owner = { isReady: true, onGeometryReload: vi.fn(), onUnload: vi.fn() }
+    const internal = renderer as any
+    renderer.lightCoordinator.session = owner as any
+    const oldIncarnation = internal.columnIncarnationFor('160,0')
+    renderer.removeColumn(160, 0, { preserveClientLight: true })
+    expect(owner.onGeometryReload).toHaveBeenCalledWith(160, 0)
+    expect(owner.onUnload).not.toHaveBeenCalled()
+    expect(internal.columnIncarnationFor('160,0')).toBe(oldIncarnation + 1)
+    expect(renderer.loadedChunks['160,0']).toBeUndefined()
+    renderer.loadedChunks['160,0'] = true
+    renderer.removeColumn(160, 0)
+    expect(owner.onUnload).toHaveBeenCalledWith(160, 0)
   })
 
   test('clears sectionsWaiting when viewDistance gate blocks setSectionDirty(false)', () => {

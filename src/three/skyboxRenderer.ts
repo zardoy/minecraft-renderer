@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { DebugGui } from '../lib/DebugGui'
+import { DEFAULT_WATER_FOG_COLOR, getWaterFogEnd, waterFogColorToRgb } from './waterFog'
 
 export const DEFAULT_TEMPERATURE = 0.75
 
@@ -16,10 +17,20 @@ export class SkyboxRenderer {
   private temperature = DEFAULT_TEMPERATURE
   private inWater = false
   private waterBreathing = false
+  private underwaterSeconds = 0
+  private readonly waterFogColor = DEFAULT_WATER_FOG_COLOR
   private fogBrightness = 0
   private prevFogBrightness = 0
   private readonly fogOrangeness = 0 // Debug property to control sky color orangeness
   private readonly distanceFactor = 2.7
+  /**
+   * One fog and one background colour, changed in place. A new THREE.Fog every frame made three.js look up the program of every
+   * material with fog (all chunk materials, entities) on every frame: it compares the fog by identity. ~20 % of the main thread on a
+   * Mali-G57 phone.
+   */
+  private readonly fog = new THREE.Fog(0x00_00_00, 0, 1)
+  private readonly backgroundColor = new THREE.Color()
+  private readonly tempColor = new THREE.Color()
 
   private readonly brightnessAtPosition = 1
   debugGui: DebugGui
@@ -97,7 +108,8 @@ export class SkyboxRenderer {
     }
   }
 
-  update(cameraPosition: THREE.Vector3, newViewDistance: number) {
+  update(cameraPosition: THREE.Vector3, newViewDistance: number, deltaSeconds = 0) {
+    if (this.inWater) this.underwaterSeconds += deltaSeconds
     if (newViewDistance !== this.viewDistance) {
       this.viewDistance = newViewDistance
       this.updateSkyColors()
@@ -138,6 +150,8 @@ export class SkyboxRenderer {
   // Update water state
   updateWaterState(inWater: boolean, waterBreathing: boolean) {
     if (this.debugGui.visible) return
+    // Vanilla restarts the vision ramp every time the camera leaves the water.
+    if (!inWater) this.underwaterSeconds = 0
     this.inWater = inWater
     this.waterBreathing = waterBreathing
     this.updateSkyColors()
@@ -341,13 +355,13 @@ export class SkyboxRenderer {
 
     // Handle water fog
     if (this.inWater) {
-      const waterViewDistance = this.waterBreathing ? 100 : 5
-      this.scene.fog = new THREE.Fog(new THREE.Color(0, 0, 1), 0.0025, waterViewDistance)
-      this.scene.background = new THREE.Color(0, 0, 1)
+      const fogColor = this.tempColor.setRGB(...waterFogColorToRgb(this.waterFogColor))
+      const fogEnd = Math.min(getWaterFogEnd(this.underwaterSeconds, this.waterBreathing), this.viewDistance * 16 * this.distanceFactor)
+      this.applyFog(fogColor, 0, fogEnd)
 
-      // Update sky and void colors for underwater effect
-      ;(this.skyMesh.material as THREE.MeshBasicMaterial).color.set(new THREE.Color(0, 0, 1))
-      ;(this.voidMesh.material as THREE.MeshBasicMaterial).color.set(new THREE.Color(0, 0, 0.6))
+      // Looking at the sky or void from below the surface shows the water fog colour.
+      ;(this.skyMesh.material as THREE.MeshBasicMaterial).color.copy(fogColor)
+      ;(this.voidMesh.material as THREE.MeshBasicMaterial).color.copy(fogColor)
       return
     }
 
@@ -369,10 +383,18 @@ export class SkyboxRenderer {
     const green = (fogColor.y + (skyColor.y - fogColor.y) * viewFactor) * clampedBrightness * interpolatedBrightness
     const blue = (fogColor.z + (skyColor.z - fogColor.z) * viewFactor) * clampedBrightness * interpolatedBrightness
 
-    this.scene.background = new THREE.Color(red, green, blue)
-    this.scene.fog = new THREE.Fog(new THREE.Color(red, green, blue), 0.0025, viewDistance * this.distanceFactor)
-    ;(this.skyMesh.material as THREE.MeshBasicMaterial).color.set(new THREE.Color(skyColor.x, skyColor.y, skyColor.z))
-    ;(this.voidMesh.material as THREE.MeshBasicMaterial).color.set(new THREE.Color(skyColor.x * 0.2 + 0.04, skyColor.y * 0.2 + 0.04, skyColor.z * 0.6 + 0.1))
+    this.applyFog(this.tempColor.setRGB(red, green, blue), 0.0025, viewDistance * this.distanceFactor)
+    ;(this.skyMesh.material as THREE.MeshBasicMaterial).color.setRGB(skyColor.x, skyColor.y, skyColor.z)
+    ;(this.voidMesh.material as THREE.MeshBasicMaterial).color.setRGB(skyColor.x * 0.2 + 0.04, skyColor.y * 0.2 + 0.04, skyColor.z * 0.6 + 0.1)
+  }
+
+  private applyFog(color: THREE.Color, near: number, far: number) {
+    this.fog.color.copy(color)
+    this.fog.near = near
+    this.fog.far = far
+    this.backgroundColor.copy(color)
+    if (this.scene.fog !== this.fog) this.scene.fog = this.fog
+    if (this.scene.background !== this.backgroundColor) this.scene.background = this.backgroundColor
   }
 
   dispose() {

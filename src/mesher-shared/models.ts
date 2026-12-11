@@ -3,13 +3,25 @@ import worldBlockProvider, { WorldBlockProvider } from 'mc-assets/dist/worldBloc
 import moreBlockDataGeneratedJson from '../lib/moreBlockDataGenerated.json'
 import { BlockType } from '../playground/shared'
 import { World, BlockModelPartsResolved, WorldBlock as Block, WorldBlock, worldColumnKey } from './world'
-import { BlockElement, buildElementRotation, buildRotationMatrix, elemFaces, matmul3, matmulmat3, vecadd3, vecsub3 } from './modelsGeometryCommon'
+import {
+  BlockElement,
+  buildElementRotation,
+  buildRotationMatrix,
+  aoLayerOffset,
+  elemFaces,
+  faceLightCellOffset,
+  matmul3,
+  matmulmat3,
+  vecadd3,
+  vecsub3
+} from './modelsGeometryCommon'
 import { getSideShading } from './vertexShading'
 import { INVISIBLE_BLOCKS } from './worldConstants'
 import { MesherGeometryOutput, HighestBlockInfo } from './shared'
 import { collectBlockEntityMetadata } from './blockEntityMetadata'
 import { preflatBlockCalculation, resolveBlockPropertiesForMeshing } from './blockPropertiesForMeshing'
 import { faceIsCulled, roundCardinalDir } from './faceOcclusion'
+import { foliageSwayBase, foliageSwayLevel, isFoliageBlockName, tagFoliageUv } from './foliageSway'
 import { getOccludingBlockMeta } from './occludingBlocks'
 import { packVisibilitySet, VisGraph } from './visGraph'
 
@@ -278,6 +290,7 @@ function renderElement(
   biome: string
 ) {
   const position = cursor
+  const swayBase = isFoliageBlockName(block.name) ? foliageSwayBase(block.name, block.getProperties(), isCube(block)) : -1
   // const key = `${position.x},${position.y},${position.z}`
   // if (!globalThis.allowedBlocks.includes(key)) return
   // eslint-disable-next-line guard-for-in
@@ -349,16 +362,19 @@ function renderElement(
     const aos: number[] = []
     const neighborPos = position.plus(new Vec3(...dir))
     const { smoothLighting, shadingTheme, cardinalLight } = world.config
-    const baseChannels = world.getChannelLightNorm(neighborPos)
+    // block-local corners (0..1); the light cell depends on whether the face lies on the block boundary (see faceLightCellOffset)
+    const faceVertices = needTiles
+      ? null
+      : corners.map(pos => {
+          const vertex = [pos[0] ? maxx : minx, pos[1] ? maxy : miny, pos[2] ? maxz : minz]
+          return vecadd3(matmul3(globalMatrix, vecadd3(matmul3(localMatrix, vertex), localShift)), globalShift).map(v => v / 16)
+        })
+    const lightCell = faceVertices ? faceLightCellOffset(worldDir as [number, number, number], faceVertices) : null
+    const baseChannels = world.getChannelLightNorm(lightCell ? position.offset(lightCell[0], lightCell[1], lightCell[2]) : neighborPos)
     const faceDir = dir as [number, number, number]
-    for (const pos of corners) {
-      let vertex = [pos[0] ? maxx : minx, pos[1] ? maxy : miny, pos[2] ? maxz : minz]
-
+    for (const [cornerIndex, pos] of corners.entries()) {
       if (!needTiles) {
-        // 10%
-        vertex = vecadd3(matmul3(localMatrix, vertex), localShift)
-        vertex = vecadd3(matmul3(globalMatrix, vertex), globalShift)
-        vertex = vertex.map(v => v / 16)
+        const vertex = faceVertices![cornerIndex]!
 
         const worldPos = [vertex[0] + (cursor.x & 15) - 8, vertex[1] + (cursor.y & 15) - 8, vertex[2] + (cursor.z & 15) - 8]
 
@@ -370,8 +386,9 @@ function renderElement(
 
         const baseu = (pos[3] - 0.5) * uvcs - (pos[4] - 0.5) * uvsn + 0.5
         const basev = (pos[3] - 0.5) * uvsn + (pos[4] - 0.5) * uvcs + 0.5
-        const finalU = baseu * su + u
-        const finalV = basev * sv + v
+        const [tagu, tagv] = tagFoliageUv(baseu, basev, foliageSwayLevel(swayBase, vertex[1]!))
+        const finalU = tagu * su + u
+        const finalV = tagv * sv + v
         tsLog(
           `[TS]       UV: cornerUV=[${pos[3]},${pos[4]}], baseUV=[${baseu.toFixed(6)},${basev.toFixed(6)}], finalUV=[${finalU.toFixed(6)},${finalV.toFixed(6)}], texture=[u=${u},v=${v},su=${su},sv=${sv}], rotation=${r}`
         )
@@ -385,27 +402,20 @@ function renderElement(
         const dx = pos[0] * 2 - 1
         const dy = pos[1] * 2 - 1
         const dz = pos[2] * 2 - 1
-        const cornerDir = matmul3(globalMatrix, [dx, dy, dz])
-        const side1Dir = matmul3(globalMatrix, [dx * mask1[0], dy * mask1[1], dz * mask1[2]])
-        const side2Dir = matmul3(globalMatrix, [dx * mask2[0], dy * mask2[1], dz * mask2[2]])
+        // AO and smooth light neighbours sit in the light cell's layer: the block's own layer for an inset face (a ladder
+        // in a 1x1 shaft must not take the opposite wall's light and occlusion)
+        const layer = (lightCell ?? worldDir) as [number, number, number]
+        const cornerDir = aoLayerOffset(matmul3(globalMatrix, [dx, dy, dz]), worldDir as [number, number, number], layer)
+        const side1Dir = aoLayerOffset(matmul3(globalMatrix, [dx * mask1[0], dy * mask1[1], dz * mask1[2]]), worldDir as [number, number, number], layer)
+        const side2Dir = aoLayerOffset(matmul3(globalMatrix, [dx * mask2[0], dy * mask2[1], dz * mask2[2]]), worldDir as [number, number, number], layer)
         const side1 = world.getBlock(cursor.offset(...side1Dir))
         const side2 = world.getBlock(cursor.offset(...side2Dir))
         const corner = world.getBlock(cursor.offset(...cornerDir))
 
         if (smoothLighting) {
-          const dirVec = new Vec3(...dir)
-          const getVec = (v: Vec3) => {
-            for (const coord of ['x', 'y', 'z']) {
-              if (Math.abs(dirVec[coord]) > 0) v[coord] = 0
-            }
-            return v.plus(dirVec)
-          }
-          const side1LightDir = getVec(new Vec3(...side1Dir))
-          const side2DirLight = getVec(new Vec3(...side2Dir))
-          const cornerLightDir = getVec(new Vec3(...cornerDir))
-          const s1 = world.getChannelLightNorm(cursor.plus(side1LightDir))
-          const s2 = world.getChannelLightNorm(cursor.plus(side2DirLight))
-          const sc = world.getChannelLightNorm(cursor.plus(cornerLightDir))
+          const s1 = world.getChannelLightNorm(cursor.offset(...side1Dir))
+          const s2 = world.getChannelLightNorm(cursor.offset(...side2Dir))
+          const sc = world.getChannelLightNorm(cursor.offset(...cornerDir))
           blockLightNorm = (s1.block + s2.block + sc.block + baseChannels.block) / 4
           skyLightNorm = (s1.sky + s2.sky + sc.sky + baseChannels.sky) / 4
         }
@@ -742,26 +752,6 @@ export const setBlockStatesData = (
       }
     }
   }
-}
-
-export function computeWireframeEdgesJS(positions: Float32Array | number[], indices: Uint32Array | Uint16Array | number[]): Float32Array {
-  const pos = positions instanceof Float32Array ? positions : new Float32Array(positions as number[])
-  const idx = indices instanceof Uint32Array ? indices : indices instanceof Uint16Array ? new Uint32Array(indices) : new Uint32Array(indices as number[])
-
-  const linePositions: number[] = []
-  const edgeSet = new Set<number>()
-
-  for (let i = 0; i < idx.length; i += 3) {
-    const i0 = idx[i]!
-    const i1 = idx[i + 1]!
-    const i2 = idx[i + 2]!
-
-    addEdgeJS(pos, i0, i1, linePositions, edgeSet)
-    addEdgeJS(pos, i1, i2, linePositions, edgeSet)
-    addEdgeJS(pos, i2, i0, linePositions, edgeSet)
-  }
-
-  return new Float32Array(linePositions)
 }
 
 function addEdgeJS(positions: Float32Array, i0: number, i1: number, linePositions: number[], edgeSet: Set<number>): void {

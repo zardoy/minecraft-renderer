@@ -17,6 +17,23 @@ export function setupLegacySectionMatrix(mesh: THREE.Mesh, sx: number, sy: numbe
   mesh.frustumCulled = false
 }
 
+/** Same test as `sectionIntersectsFrustum` without the result object (it runs for every section on every frame). */
+export function sectionBoxInFrustum(
+  dx: number,
+  dy: number,
+  dz: number,
+  frustum: THREE.Frustum,
+  box: THREE.Box3,
+  boxMin: THREE.Vector3,
+  boxMax: THREE.Vector3
+): boolean {
+  const half = LEGACY_SECTION_HALF_EXTENT + CULL_BOX_EPSILON
+  boxMin.set(dx - half, dy - half, dz - half)
+  boxMax.set(dx + half, dy + half, dz + half)
+  box.set(boxMin, boxMax)
+  return frustum.intersectsBox(box)
+}
+
 export function sectionIntersectsFrustum(
   sectionWorldX: number,
   sectionWorldY: number,
@@ -46,7 +63,7 @@ export function sectionIntersectsFrustum(
 
 /**
  * Per-frame frustum cull + back-to-front renderOrder for one legacy section.
- * Used for pooled per-section meshes (reveal defer + invariant fallback).
+ * Used for pooled per-section meshes (fallback when a global buffer is full).
  */
 export function updateLegacySectionCullState(
   mesh: THREE.Mesh,

@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { sortIndicesByKeyDesc } from '../lib/utils/sortIndicesByKeyDesc'
 import {
   createLegacyMultiDrawScratch,
   detectLegacyMultiDrawCaps,
@@ -9,9 +10,10 @@ import {
   type LegacyMultiDrawScratch
 } from './legacyMultiDraw'
 import { computeCameraRelativeUniforms, type RenderOrigin } from './shaders/legacyBlockShader'
+import { isClientLightTraceEnabled, recordClientLightTrace, recordClientLightTraceGpuSample } from '../lighting/debug/clientLightTrace'
 
 const VERTS_PER_QUAD = 4
-const INDICES_PER_QUAD = 6
+export const INDICES_PER_QUAD = 6
 const FLOATS_PER_VERT = 3
 const FLOATS_PER_UV_VERT = 2
 const FLOATS_PER_LIGHT_VERT = 1
@@ -182,15 +184,35 @@ export class GlobalLegacyBuffer {
     scene.add(this.mesh)
     this.syncDefaultDrawGroups()
 
-    this.mesh.onAfterRender = (renderer, _scene, _camera, _geometry, material) => {
-      if (this.visibleIndexSpans.length === 0) return
-      const gl = renderer.getContext() as WebGL2RenderingContext
-      if (!this.multiDrawCaps) {
-        this.multiDrawCaps = detectLegacyMultiDrawCaps(gl)
-        logLegacyMultiDrawTierOnce(this.multiDrawCaps.tier, this.debugOverlay)
-      }
-      drawLegacySpans(gl, this.multiDrawCaps, this.visibleIndexSpans, this._drawScratch)
+    this.mesh.onAfterRender = renderer => {
+      this.drawIndexSpans(renderer, this.visibleIndexSpans)
     }
+  }
+
+  /** Issue indexed draws for `spans` with the program three just bound (see GlobalBlockBuffer.drawSpans). */
+  drawIndexSpans(renderer: THREE.WebGLRenderer, spans: readonly LegacyDrawSpan[]): void {
+    if (spans.length === 0) return
+    const gl = renderer.getContext() as WebGL2RenderingContext
+    if (!this.multiDrawCaps) {
+      this.multiDrawCaps = detectLegacyMultiDrawCaps(gl)
+      logLegacyMultiDrawTierOnce(this.multiDrawCaps.tier, this.debugOverlay)
+    }
+    drawLegacySpans(gl, this.multiDrawCaps, spans, this._drawScratch)
+  }
+
+  /** Drawable index spans of the sections accepted by `include` (fully uploaded ones only), adjacent slots merged. */
+  collectSectionIndexSpans(include: (sectionKey: string) => boolean): LegacyDrawSpan[] {
+    const quads: Array<{ start: number; count: number }> = []
+    for (const key of this.sectionSlots.keys()) {
+      if (!include(key)) continue
+      const start = this.getSectionDrawStart(key)
+      const count = this.getSectionDrawCount(key)
+      if (start === undefined || !count) continue
+      quads.push({ start, count })
+    }
+    quads.sort((a, b) => a.start - b.start)
+    this.mergeOpaqueSpans(quads)
+    return quads.map(q => ({ indexStart: q.start * INDICES_PER_QUAD, indexCount: q.count * INDICES_PER_QUAD }))
   }
 
   setDebugOverlay(enabled: boolean): void {
@@ -336,6 +358,20 @@ export class GlobalLegacyBuffer {
     this.markDirty(slot.start, slot.start + quadCount - 1)
     this.syncDefaultDrawGroups()
     this.layoutVersion++
+    if (isClientLightTraceEnabled()) {
+      const gpu = this.getGpuSlotTrace(sectionKey)
+      recordClientLightTrace({
+        phase: 'gpuStaged',
+        sectionKey,
+        displayedStart: gpu?.displayedStart,
+        displayedCount: gpu?.displayedCount,
+        candidateStart: gpu?.candidateStart,
+        candidateCount: gpu?.candidateCount,
+        pendingReplace: gpu?.pendingReplace,
+        pendingMove: gpu?.pendingMove,
+        unuploadedRanges: gpu?.unuploadedRanges
+      })
+    }
     return true
   }
 
@@ -366,9 +402,9 @@ export class GlobalLegacyBuffer {
   getSectionDrawStart(sectionKey: string): number | undefined {
     const slot = this.sectionSlots.get(sectionKey)
     if (!slot) return undefined
-    if (this.pendingMove?.key === sectionKey) return this.pendingMove.oldStart
     const replace = this.pendingReplace.get(sectionKey)
     if (replace) return replace.oldStart
+    if (this.pendingMove?.key === sectionKey) return this.pendingMove.oldStart
     if (!this.rangeFullyUploaded(slot.start, slot.start + slot.count - 1)) return undefined
     return slot.start
   }
@@ -376,11 +412,35 @@ export class GlobalLegacyBuffer {
   getSectionDrawCount(sectionKey: string): number | undefined {
     const slot = this.sectionSlots.get(sectionKey)
     if (!slot) return undefined
-    if (this.pendingMove?.key === sectionKey) return this.pendingMove.count
     const replace = this.pendingReplace.get(sectionKey)
     if (replace) return replace.oldCount
+    if (this.pendingMove?.key === sectionKey) return this.pendingMove.count
     if (!this.rangeFullyUploaded(slot.start, slot.start + slot.count - 1)) return undefined
     return slot.count
+  }
+
+  getGpuSlotTrace(sectionKey: string):
+    | {
+        displayedStart?: number
+        displayedCount?: number
+        candidateStart: number
+        candidateCount: number
+        pendingReplace: boolean
+        pendingMove: boolean
+        unuploadedRanges: number
+      }
+    | undefined {
+    const slot = this.sectionSlots.get(sectionKey)
+    if (!slot) return undefined
+    return {
+      displayedStart: this.getSectionDrawStart(sectionKey),
+      displayedCount: this.getSectionDrawCount(sectionKey),
+      candidateStart: slot.start,
+      candidateCount: slot.count,
+      pendingReplace: this.pendingReplace.has(sectionKey),
+      pendingMove: this.pendingMove?.key === sectionKey,
+      unuploadedRanges: this.pendingRanges.length
+    }
   }
 
   getPendingMove(): PendingMove | null {
@@ -424,6 +484,20 @@ export class GlobalLegacyBuffer {
     this.markDirty(newStart, newStart + section.count - 1)
     this.pendingMove = { key: section.key, oldStart, newStart, count: section.count }
     this.layoutVersion++
+    if (isClientLightTraceEnabled()) {
+      const gpu = this.getGpuSlotTrace(section.key)
+      recordClientLightTrace({
+        phase: 'gpuStaged',
+        sectionKey: section.key,
+        displayedStart: gpu?.displayedStart,
+        displayedCount: gpu?.displayedCount,
+        candidateStart: gpu?.candidateStart,
+        candidateCount: gpu?.candidateCount,
+        pendingReplace: gpu?.pendingReplace,
+        pendingMove: true,
+        unuploadedRanges: gpu?.unuploadedRanges
+      })
+    }
   }
 
   updateDrawSpans(visible: VisibleSectionSpan[], mode: 'opaque' | 'sortedBlend'): void {
@@ -624,15 +698,11 @@ export class GlobalLegacyBuffer {
       const dz = wz - camZ
       distSq[p] = dx * dx + dy * dy + dz * dz
     }
-    const orderView = order.subarray(0, slotCount)
-    orderView.sort((a, b) => {
-      const d = distSq[b]! - distSq[a]!
-      if (d !== 0) return d
-      return a - b
-    })
+    // farthest first, ties by quad order (in place, no allocation)
+    sortIndicesByKeyDesc(order, slotCount, distSq)
 
     for (let k = 0; k < slotCount; k++) {
-      const src = orderView[k]!
+      const src = order[k]!
       const srcVertBase = (slotStart + src) * VERTS_PER_QUAD
       const dstIdxBase = (slotStart + k) * INDICES_PER_QUAD
       const tmplBase = (slotStart + src) * INDICES_PER_QUAD
@@ -695,6 +765,13 @@ export class GlobalLegacyBuffer {
       r.start = quadOffset + quadCount
     }
     this.uploadEpoch++
+    if (isClientLightTraceEnabled()) {
+      recordClientLightTraceGpuSample('gpuUploaded', this.highWatermark, () => ({
+        phase: 'gpuUploaded',
+        unuploadedRanges: this.pendingRanges.length,
+        drawableFaces: this.highWatermark
+      }))
+    }
   }
 
   uploadDirtyIndexRange(): void {
@@ -897,6 +974,9 @@ export class GlobalLegacyBuffer {
   private findMovableSection(maxCount: number): { key: string; start: number; count: number } | undefined {
     const sections: Array<{ key: string; start: number; count: number }> = []
     for (const [key, slot] of this.sectionSlots) {
+      if (this.pendingReplace.has(key)) continue
+      if (this.pendingMove?.key === key) continue
+      if (!this.rangeFullyUploaded(slot.start, slot.start + slot.count - 1)) continue
       sections.push({ key, start: slot.start, count: slot.count })
     }
     if (sections.length === 0) return undefined
@@ -1005,11 +1085,26 @@ export class GlobalLegacyBuffer {
     this.syncDefaultDrawGroups()
     this.layoutVersion++
     this.uploadEpoch++
+    if (isClientLightTraceEnabled()) {
+      const gpu = this.getGpuSlotTrace(key)
+      recordClientLightTrace({
+        phase: 'gpuCommitted',
+        sectionKey: key,
+        displayedStart: gpu?.displayedStart,
+        displayedCount: gpu?.displayedCount,
+        candidateStart: gpu?.candidateStart,
+        candidateCount: gpu?.candidateCount,
+        pendingReplace: false,
+        pendingMove: gpu?.pendingMove,
+        unuploadedRanges: gpu?.unuploadedRanges
+      })
+    }
   }
 
   private finalizePendingMove(): void {
     const move = this.pendingMove
     if (!move) return
+    const movedKey = move.key
 
     const { oldStart, count } = move
     this.zeroAndFreeSlot(oldStart, count)
@@ -1018,6 +1113,20 @@ export class GlobalLegacyBuffer {
     this.pendingMove = null
     this.layoutVersion++
     this.uploadEpoch++
+    if (isClientLightTraceEnabled()) {
+      const gpu = this.getGpuSlotTrace(movedKey)
+      recordClientLightTrace({
+        phase: 'gpuCommitted',
+        sectionKey: movedKey,
+        displayedStart: gpu?.displayedStart,
+        displayedCount: gpu?.displayedCount,
+        candidateStart: gpu?.candidateStart,
+        candidateCount: gpu?.candidateCount,
+        pendingReplace: gpu?.pendingReplace,
+        pendingMove: false,
+        unuploadedRanges: gpu?.unuploadedRanges
+      })
+    }
   }
 
   private growCapacity(minQuads: number): void {

@@ -5,6 +5,7 @@
  * and off-thread implementations.
  */
 
+import { getInstalledSignatures, getRemeshStats, getSectionSignatures, getSectionTrace, setSectionTraceEnabled } from '../lib/sectionTrace'
 import * as THREE from 'three'
 import { Vec3 } from 'vec3'
 import type { GraphicsBackend, GraphicsInitOptions, DisplayWorldOptions, UpdateCameraOptions } from '../graphicsBackend'
@@ -12,6 +13,7 @@ import { createWorkerProxy, restoreTransferred } from '../lib/workerProxy'
 import { ResourcesManager } from '../resourcesManager'
 import { FrameTimingCollector } from '../lib/frameTimingCollector'
 import { WorldRendererThree } from './worldRendererThree'
+import type { BlockBreakParticlesModule } from './modules/blockBreakParticles'
 import { DocumentRenderer, isWebWorker, ThreeRendererMainData } from './documentRenderer'
 import { MenuBackgroundRenderer } from './menuBackground'
 import type { MenuBackgroundOptions } from './menuBackground/types'
@@ -34,6 +36,7 @@ export const getBackendMethods = (worldRenderer: WorldRendererThree): any => {
     playEntityAnimation: worldRenderer.entities.playAnimation.bind(worldRenderer.entities),
     damageEntity: worldRenderer.entities.handleDamageEvent.bind(worldRenderer.entities),
     updatePlayerSkin: worldRenderer.entities.updatePlayerSkin.bind(worldRenderer.entities),
+    setPlayerVoiceState: worldRenderer.entities.setPlayerVoiceState.bind(worldRenderer.entities),
     applyTemporaryPlayerSkinOverride: worldRenderer.entities.applyTemporaryPlayerSkinOverride.bind(worldRenderer.entities),
     changeHandSwingingState: worldRenderer.changeHandSwingingState.bind(worldRenderer),
     getHighestBlocks: worldRenderer.getHighestBlocks.bind(worldRenderer),
@@ -71,11 +74,15 @@ export const getBackendMethods = (worldRenderer: WorldRendererThree): any => {
     // Rain methods
     setRain: worldRenderer.setRain.bind(worldRenderer),
     spawnBlockBreakParticles(x: number, y: number, z: number, blockName: string, floorMap: number[], biomeName?: string) {
-      const module = worldRenderer.getModule<import('./modules/blockBreakParticles').BlockBreakParticlesModule>('blockBreakParticles')
+      const module = worldRenderer.getModule<BlockBreakParticlesModule>('blockBreakParticles')
       module?.spawnBlockBreakParticles(x, y, z, blockName, floorMap, biomeName)
     },
+    spawnItemParticles(x: number, y: number, z: number, itemName: string, particleCount: number, floorMap?: number[]) {
+      const module = worldRenderer.getModule<BlockBreakParticlesModule>('blockBreakParticles')
+      module?.spawnItemParticles(x, y, z, itemName, particleCount, floorMap)
+    },
     spawnBlockCrackParticle(x: number, y: number, z: number, face: number, blockName: string, floorMap: number[], biomeName?: string) {
-      const module = worldRenderer.getModule<import('./modules/blockBreakParticles').BlockBreakParticlesModule>('blockBreakParticles')
+      const module = worldRenderer.getModule<BlockBreakParticlesModule>('blockBreakParticles')
       module?.spawnCrackParticle(x, y, z, face, blockName, floorMap, biomeName)
     },
     async loadGeometryExport(exportData: any) {
@@ -85,14 +92,56 @@ export const getBackendMethods = (worldRenderer: WorldRendererThree): any => {
     },
     feedChunkPacket(payload: FeedChunkPacketPayload) {
       // Forward parsed/raw map_chunk + update_light packets from the
-      // web-client to all WASM mesher workers. The fan-out below uses
-      // structured clone (one Uint8Array can only be transferred to a
-      // single recipient); useWorkerProxy still gives zero-copy transfer
-      // from main into the off-thread renderer worker for free.
-      const { kind, ...rest } = payload
-      const message = { type: kind, ...rest }
-      for (const worker of worldRenderer.workers) {
-        worker.postMessage(message)
+      // web-client to WASM mesher workers (and the light owner when flagged).
+      worldRenderer.feedChunkPacket(payload)
+    },
+    /** Turns the per-section meshing trace on or off (see `sectionTrace.ts`); needed for the off-thread renderer, which cannot read the page URL. */
+    setSectionTrace(enabled: boolean) {
+      setSectionTraceEnabled(enabled)
+    },
+    /**
+     * Debug: remeshes every loaded section in full from the mesher's current data and returns how many it asked for. With the trace on,
+     * compare `signatures` before and after: a section whose mesh changes was showing a stale mesh.
+     */
+    remeshAllSectionsForDebug() {
+      const keys = Object.keys(worldRenderer.finishedSections)
+      for (const key of keys) worldRenderer.requestFullGeometry(key)
+      return keys.length
+    },
+    /**
+     * Per section (not per column): which sections have a mesh in the scene, which count as finished, which still wait for the mesher, and the
+     * trace of recent events per section when it is on. A section with terrain but no mesh that is neither waiting nor finished is a hole.
+     */
+    getSectionsDebugState() {
+      return {
+        meshed: Object.keys(worldRenderer.sectionObjects),
+        finished: Object.keys(worldRenderer.finishedSections),
+        waiting: [...worldRenderer.sectionsWaiting.entries()],
+        trace: getSectionTrace(),
+        // every mesh after the first of a section: identical to the previous one, only shading changed, or geometry changed; by what asked for it
+        remesh: getRemeshStats(),
+        // checksum of the newest mesh per section (with the trace on): same replay, same world -> same checksums
+        signatures: getSectionSignatures(),
+        // checksum of the mesh each section shows (installed), for the stale check after remeshAllSectionsForDebug
+        installedSignatures: getInstalledSignatures(),
+        // render side: time handling mesher results (new sections install here) and installing buffered remeshes
+        renderSide: {
+          handleMs: Math.round(worldRenderer.workerCustomHandleTime),
+          flushMs: Math.round(worldRenderer.sectionFlushMs),
+          geometryMB: +(worldRenderer.geometryBytes.received / 1e6).toFixed(1),
+          skippedMB: +(worldRenderer.geometryBytes.skipped / 1e6).toFixed(1)
+        },
+        // time the mesher workers spent on the sections they finished
+        mesherWork: {
+          sections: worldRenderer.workersProcessAverageTimeCount,
+          ms: Math.round(worldRenderer.workersProcessAverageTime * worldRenderer.workersProcessAverageTimeCount)
+        },
+        // light engine: relights it did itself (no trusted server light before the blocks), publications so far, columns it was given
+        lightEngine: {
+          fallbackRelights: worldRenderer.lightCoordinator.session?.fallbackRelights ?? null,
+          publicationVersion: worldRenderer.lightCoordinator.session?.gate.lastVersion ?? null,
+          columnsIngested: worldRenderer.columnsIngestedForLight
+        }
       }
     },
     getChunksDebugState() {
@@ -140,6 +189,7 @@ export const createGraphicsBackendBase = () => {
   // Private state
   let initOptions!: GraphicsInitOptions
   let documentRenderer: DocumentRenderer | null = null
+  let stopPacingStat: (() => void) | undefined
   let menuBackgroundRenderer: MenuBackgroundRenderer | null = null
   let worldRenderer: WorldRendererThree | null = null
   let frameTimingCollector: FrameTimingCollector | null = null
@@ -216,6 +266,12 @@ export const createGraphicsBackendBase = () => {
 
     worldRenderer = new WorldRendererThree(documentRenderer.renderer, initOptions, displayOptions)
 
+    if (!isWebWorker) {
+      const vrWorldRenderer = worldRenderer
+      const vrDocumentRenderer = documentRenderer
+      void import('./world/vr').then(({ initVR }) => initVR(vrWorldRenderer, vrDocumentRenderer)).catch(err => console.error('Failed to init VR', err))
+    }
+
     await worldRenderer.worldReadyPromise
 
     frameTimingCollector = displayOptions.inWorldRenderingConfig.enableDebugOverlay ? new FrameTimingCollector(displayOptions.nonReactiveState) : null
@@ -238,10 +294,35 @@ export const createGraphicsBackendBase = () => {
     documentRenderer.inWorldRenderingConfig = displayOptions.inWorldRenderingConfig
     ;(globalThis as any).world = worldRenderer
 
+    // adaptive pacing: judged on this world from now on; its render distance limit goes to the WorldView (main thread) via rendererState
+    const pacedRenderer = worldRenderer
+    const pacingDocument = documentRenderer
+    const resetPacing = () => {
+      pacingDocument.pacing.reset(performance.now())
+      displayOptions.rendererState.world.viewDistanceLimit = 0
+    }
+    resetPacing()
+    pacingDocument.pacingViewDistance = () => pacedRenderer.viewDistance
+    pacingDocument.onPacingChange = change => {
+      displayOptions.rendererState.world.viewDistanceLimit = change.viewDistanceLimit ?? 0
+      console.log(`[adaptive pacing] ${change.reason}`)
+    }
+    pacedRenderer.onWorldSwitched.push(resetPacing)
+    // compact Auto smoothness / resolution line in the advanced stats: first line of the main-thread debug pane; off-thread the main side
+    // appends nonReactiveState.world.pacingInfo (synced from here) to its chunks pane
+    pacedRenderer.pacingStatusText = () => pacingDocument.pacingStatusText()
+    stopPacingStat?.()
+    const pacingStatTimer = setInterval(() => {
+      if ((initOptions.config.statsVisible ?? 0) > 1) displayOptions.nonReactiveState.world.pacingInfo = pacingDocument.pacingStatusText()
+    }, 500)
+    stopPacingStat = () => clearInterval(pacingStatTimer)
+
     callModsMethod('worldReady', worldRenderer)
   }
 
   const disconnect = () => {
+    stopPacingStat?.()
+    stopPacingStat = undefined
     if (menuBackgroundRenderer) {
       menuBackgroundRenderer.dispose()
       menuBackgroundRenderer = null

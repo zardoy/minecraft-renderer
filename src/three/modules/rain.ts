@@ -10,6 +10,9 @@ interface RainParticleData {
 
 const PARTICLE_COUNT = 2000
 const RANGE = 32
+/** chunks around the camera chunk that particles can be in (RANGE blocks, plus drift) */
+const HEIGHTMAP_GRID_RADIUS = Math.ceil(RANGE / 16) + 1
+const HEIGHTMAP_GRID_SIZE = HEIGHTMAP_GRID_RADIUS * 2 + 1
 const HEIGHT = 32
 const FALL_SPEED_MIN = 12
 const FALL_SPEED_MAX = 24
@@ -22,11 +25,10 @@ export class RainModule implements RendererModuleController {
   private material?: THREE.MeshBasicMaterial
   private particles: RainParticleData[] = []
   private enabled = false
-  private readonly dummy = new THREE.Matrix4()
   private readonly tempPosition = new THREE.Vector3()
-  private readonly tempQuaternion = new THREE.Quaternion()
-  private readonly tempScale = new THREE.Vector3()
   private readonly configUnsubs: Array<() => void> = []
+  private readonly heightmapGrid: Array<Int16Array | undefined> = new Array(HEIGHTMAP_GRID_SIZE * HEIGHTMAP_GRID_SIZE)
+  private readonly heightmapGridFilled = new Uint8Array(HEIGHTMAP_GRID_SIZE * HEIGHTMAP_GRID_SIZE)
 
   constructor(private readonly worldRenderer: WorldRendererThree) {
     this.configUnsubs.push(
@@ -66,17 +68,27 @@ export class RainModule implements RendererModuleController {
 
     const heightmaps = this.worldRenderer.reactiveState.world.heightmaps
 
-    const { dummy, tempPosition: position, tempQuaternion: quaternion, tempScale: scale } = this
+    const { tempPosition: position } = this
+    // particles only move (no rotation or scale): read and write the translation of each instance matrix directly, a decompose and
+    // compose per particle per frame was most of the rain's cost on a phone
+    const matrices = this.instancedMesh.instanceMatrix.array as Float32Array
 
-    // Cache chunk key lookup to avoid redundant Map.get and string allocation
+    // Heightmap per chunk, looked up once per frame in a small grid around the camera: neighbouring particles are rarely in the same
+    // chunk, and a string key (or a numeric key past the small-integer range, far from 0,0) per particle per frame was the biggest
+    // allocation of the main thread while it rained (Mali-G57 phone)
+    const camChunkX = Math.floor(cameraPos.x / 16)
+    const camChunkZ = Math.floor(cameraPos.z / 16)
+    const gridFilled = this.heightmapGridFilled
+    const grid = this.heightmapGrid
+    gridFilled.fill(0)
     let prevChunkX = NaN
     let prevChunkZ = NaN
     let cachedHeightmap: Int16Array | undefined
 
     for (let i = 0; i < PARTICLE_COUNT; i++) {
       const particle = this.particles[i]
-      this.instancedMesh.getMatrixAt(i, dummy)
-      dummy.decompose(position, quaternion, scale)
+      const m = i * 16
+      position.set(matrices[m + 12]!, matrices[m + 13]!, matrices[m + 14]!)
 
       position.addScaledVector(particle.velocity, deltaTime)
 
@@ -92,7 +104,18 @@ export class RainModule implements RendererModuleController {
       const chunkX = Math.floor(worldX / 16)
       const chunkZ = Math.floor(worldZ / 16)
       if (chunkX !== prevChunkX || chunkZ !== prevChunkZ) {
-        cachedHeightmap = heightmaps[`${chunkX},${chunkZ}`]
+        const gx = chunkX - camChunkX + HEIGHTMAP_GRID_RADIUS
+        const gz = chunkZ - camChunkZ + HEIGHTMAP_GRID_RADIUS
+        if (gx >= 0 && gx < HEIGHTMAP_GRID_SIZE && gz >= 0 && gz < HEIGHTMAP_GRID_SIZE) {
+          const cell = gx * HEIGHTMAP_GRID_SIZE + gz
+          if (!gridFilled[cell]) {
+            grid[cell] = heightmaps[`${chunkX},${chunkZ}`]
+            gridFilled[cell] = 1
+          }
+          cachedHeightmap = grid[cell]
+        } else {
+          cachedHeightmap = heightmaps[`${chunkX},${chunkZ}`]
+        }
         prevChunkX = chunkX
         prevChunkZ = chunkZ
       }
@@ -112,8 +135,9 @@ export class RainModule implements RendererModuleController {
         particle.despawnOffset = Math.random() * 0.5
       }
 
-      dummy.compose(position, quaternion, scale)
-      this.instancedMesh.setMatrixAt(i, dummy)
+      matrices[m + 12] = position.x
+      matrices[m + 13] = position.y
+      matrices[m + 14] = position.z
     }
 
     this.instancedMesh.instanceMatrix.needsUpdate = true

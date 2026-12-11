@@ -1,11 +1,18 @@
+import { clearUnusedItemGeometries } from './itemMesh'
 import * as THREE from 'three'
 import { Vec3 } from 'vec3'
 import nbt from 'prismarine-nbt'
 import * as tweenJs from '@tweenjs/tween.js'
 import { Biome } from 'minecraft-data'
 import { DisplayWorldOptions, GraphicsInitOptions } from '../graphicsBackend/types'
+import { AnimatedBlockTextures, createAnimatedBlockTextures } from './blockAnimations'
+import { BlockEffects } from './blockEffects'
+import { needsBlockEmission, POST_EFFECTS_OFF, PostProcessing, type PostEffectSettings, type PostFrameInfo } from './postProcessing'
+import { sunDirectionFromTime, sunShadowStrength } from './sunShadowMath'
+import { rawLightAtEyes } from './vignetteMath'
 import { sectionPos } from '../lib/simpleUtils'
 import { WorldRendererCommon } from '../lib/worldrendererCommon'
+import { noteInstalledSignature, sectionTrace } from '../lib/sectionTrace'
 import { calculateSkyLightSimple } from '../lib/skyLight'
 import { addNewStat, MC_RENDERER_DEBUG_OVERLAY_CLASS } from '../lib/ui/newStats'
 import { MesherGeometryOutput } from '../mesher-shared/shared'
@@ -39,12 +46,19 @@ import { FireworksManager } from './fireworks'
 import { SceneOrigin } from './sceneOrigin'
 import { downloadWorldGeometry } from './worldGeometryExport'
 import { ChunkMeshManager } from './chunkMeshManager'
+import { selectReadySectionFlushes } from '../lighting/versioning/pendingSectionFlush'
+import { isClientLightTraceEnabled, recordClientLightTrace } from '../lighting/debug/clientLightTrace'
+import { EntityLightController } from '../lighting/entity/entityLightController'
 import { raycastVoxelSolid } from './thirdPersonVoxelRaycast'
 import type { RendererModuleManifest, RegisteredModule, RendererModuleController } from './rendererModuleSystem'
 import { BUILTIN_MODULES } from './modules/index'
 import { formatPerformanceFactorsDebug, PerformanceMonitor } from '../performanceMonitor'
+import { ShaderWarmup } from './shaderWarmup'
 
 type SectionKey = string
+
+/** the futuristic reveal: edges first, then the blocks (longer than the plain fade) */
+const FUTURISTIC_REVEAL_SECONDS = 1.4
 
 export class WorldRendererThree extends WorldRendererCommon {
   outputFormat = 'threeJs' as const
@@ -58,12 +72,27 @@ export class WorldRendererThree extends WorldRendererCommon {
 
   /** Section occlusion graph (smart / cave cull); forced off in spectator per issue #77. */
   isSmartCullEnabled(): boolean {
-    return this.worldRendererConfig.smartCull !== false && this.reactiveDebugParams.smartCull !== false && this.playerStateReactive.gameMode !== 'spectator'
+    if (this.playerStateReactive.gameMode === 'spectator') return false
+    return this.worldRendererConfig.smartCull === true
   }
 
   isSectionOcclusionVisible(sectionKey: string): boolean {
     if (!this.isSmartCullEnabled()) return true
     return this.chunkMeshManager.isSectionOcclusionVisible(sectionKey)
+  }
+
+  /** Entity visibility gate — vanilla LevelRenderer.extractEntities + this project's occlusion requirement. */
+  isPositionOcclusionVisible(worldX: number, worldY: number, worldZ: number): boolean {
+    if (worldY < this.worldSizeParams.minY || worldY >= this.worldMaxYRender) return true
+    const key = this.entitySectionKey(worldX, worldY, worldZ)
+    if (this.chunkMeshManager.hasRegisteredOcclusionSection(key) && !this.finishedSections[key]) return false
+    return this.isSectionOcclusionVisible(key)
+  }
+
+  override addColumn(x: number, z: number, chunk: any, isLightUpdate: boolean) {
+    if (!this.active) return
+    super.addColumn(x, z, chunk, isLightUpdate)
+    this.chunkMeshManager.registerColumnOcclusionGrid(x, z, this.worldMinYRender, this.worldMaxYRender, this.getSectionHeight())
   }
 
   entitySectionKey(worldX: number, worldY: number, worldZ: number): string {
@@ -85,17 +114,26 @@ export class WorldRendererThree extends WorldRendererCommon {
   get realScene() {
     return this.scene
   }
+  /** item / entity shader variants compiled before they first come into view */
+  shaderWarmup = new ShaderWarmup()
   ambientLight = new THREE.AmbientLight(0xcc_cc_cc, WorldRendererThree.LEGACY_TO_PHYSICAL_LIGHT)
   directionalLight = new THREE.DirectionalLight(0xff_ff_ff, 0.5 * WorldRendererThree.LEGACY_TO_PHYSICAL_LIGHT)
   entities = new Entities(this, (globalThis as any).mcData)
+  entityLightController?: EntityLightController
   performanceMonitor!: PerformanceMonitor
   cameraGroupVr?: THREE.Object3D
   material = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, alphaTest: 0.1 })
   itemsTexture!: THREE.Texture
+  blockAnimations?: AnimatedBlockTextures
+  /** Optional chunk shader effects (waving foliage...), survives world resets unlike chunkMeshManager */
+  readonly blockEffects = new BlockEffects()
+  /** Screen-space effects (FXAA, bloom, grading...), no-op while all are off */
+  readonly postProcessing = new PostProcessing()
+  private readonly postEffectSettings: PostEffectSettings = { ...POST_EFFECTS_OFF }
+  private postFrameInfo?: PostFrameInfo
   cursorBlock: CursorBlock
   onRender: Array<(deltaTime: number) => void> = []
   private lastRenderTime = 0
-  private lastSciFiTickMs = 0
   private animatedFov = 0
   private lastFovAnimTime = 0
   private static readonly FOV_TRANSITION_MS = 200
@@ -117,7 +155,7 @@ export class WorldRendererThree extends WorldRendererCommon {
    */
   camera!: THREE.PerspectiveCamera
   renderTimeAvg = 0
-  private pendingSectionUpdates = new Map<string, { geometry: MesherGeometryOutput; key: string; type: string }>()
+  private pendingSectionUpdates = new Map<string, { geometry: MesherGeometryOutput; key: string; type: string; urgent?: boolean; geometryId?: number }>()
   /**
    * Per-section buffering timestamps for `applyPendingSectionUpdates`.
    * Each section gets its own deadline so a continuous stream of updates
@@ -203,6 +241,14 @@ export class WorldRendererThree extends WorldRendererCommon {
 
     // Initialize chunk mesh manager
     this.chunkMeshManager = new ChunkMeshManager(this, this.scene, this.material, this.worldSizeParams.worldHeight, this.viewDistance)
+    this.entityLightController = new EntityLightController({
+      getLight: (x, y, z) => this.rendererLightCache.getLight(x, y, z),
+      getSkyLevel: () => this.chunkMeshManager.getSkyLevel(),
+      getLightmapParams: () => this.chunkMeshManager.getLightmapParams(),
+      getColumnRevision: (cx, cz) => this.rendererLightCache.getColumnRevision(cx, cz),
+      getGlobalRevision: () => this.rendererLightCache.getGlobalRevision(),
+      lightingEnabled: () => this.worldRendererConfig.enableLighting !== false && this.worldRendererConfig.enableEntityLighting !== false
+    })
     this.onRenderDistanceChanged = viewDistance => {
       this.chunkMeshManager.updateViewDistance(viewDistance)
     }
@@ -475,7 +521,7 @@ export class WorldRendererThree extends WorldRendererCommon {
 
   worldSwitchActions() {
     this.onWorldSwitched.push(() => {
-      this.getModule<{ onWorldSwitched?: () => void }>('futuristicReveal')?.onWorldSwitched?.()
+      this.blockEffects.sectionFade?.reset()
       // clear custom blocks
       this.protocolCustomBlocks.clear()
       // Reset section animations
@@ -562,6 +608,9 @@ export class WorldRendererThree extends WorldRendererCommon {
       this.cursorBlock.setHighlightCursorBlock(value ? new Vec3(value.x, value.y, value.z) : null, value?.shapes)
     })
     this.onReactivePlayerStateUpdated('diggingBlock', value => {
+      if (value && (value.stage == null || value.stage === 0) && isClientLightTraceEnabled()) {
+        recordClientLightTrace({ phase: 'inputClick', sectionKey: `${value.x},${value.y},${value.z}` })
+      }
       this.cursorBlock.updateBreakAnimation(value ? { x: value.x, y: value.y, z: value.z } : undefined, value?.stage ?? null, value?.mergedShape)
     })
     this.onReactivePlayerStateUpdated('perspective', value => {
@@ -590,9 +639,20 @@ export class WorldRendererThree extends WorldRendererCommon {
     }
     this.onReactiveConfigUpdated('shadingTheme', pushShading)
     this.onReactiveConfigUpdated('cardinalLight', pushShading)
+    // set the fade mode right away: block materials then compile with it (switching it later recompiles them once)
     this.onReactiveConfigUpdated('futuristicReveal', () => {
-      this.updateModulesFromConfig()
+      this.syncSectionFade(performance.now())
     })
+    this.onReactiveConfigUpdated('chunkFadeMs', () => {
+      this.syncSectionFade(performance.now())
+    })
+    this.onReactiveConfigUpdated(
+      'enableLighting',
+      () => {
+        this.rerenderAllChunks()
+      },
+      false
+    )
     this.onReactiveDebugUpdated('disableEntities', () => {
       this.entities.syncSceneAttachment()
     })
@@ -691,7 +751,11 @@ export class WorldRendererThree extends WorldRendererCommon {
     const texture = loadThreeJsTextureFromBitmap(resources.blocksAtlasImage!)
     texture.needsUpdate = true
     texture.flipY = false
+    // nearest filtering never samples mipmaps, but three would regenerate them for the whole atlas on every animated texture update
+    texture.generateMipmaps = false
     this.material.map = texture
+    this.setupBlockAnimations(texture, resources)
+    this.blockEffects.setTileFlagsFromAtlas(resources.blocksAtlasJson)
     this.chunkMeshManager.syncCubeShaderUniforms()
     this.chunkMeshManager.syncLegacyShaderUniforms()
 
@@ -706,12 +770,34 @@ export class WorldRendererThree extends WorldRendererCommon {
     if (oldItemsTexture) {
       oldItemsTexture.dispose()
     }
+    // cached 3D item meshes cut from the old atlases
+    clearUnusedItemGeometries()
 
     await super.updateAssetsData()
     this.onAllTexturesLoaded()
     if (Object.keys(this.loadedChunks).length > 0) {
       console.log('rerendering chunks because of texture update')
       this.rerenderAllChunks()
+    }
+  }
+
+  private setupBlockAnimations(atlasTexture: THREE.Texture, resources: NonNullable<typeof this.resourcesManager.currentResources>) {
+    this.blockAnimations?.dispose()
+    this.blockAnimations = undefined
+    if (!resources.blockAnimationAssets) return
+    try {
+      const { animations, framesImage } = resources.blockAnimationAssets
+      const replaced = new Set(resources.replacedBlockTextures)
+      this.blockAnimations = createAnimatedBlockTextures({
+        atlasTexture,
+        atlasJson: resources.blocksAtlasJson,
+        version: resources.texturesVersion,
+        animations,
+        framesImage,
+        skip: name => replaced.has(name)
+      })
+    } catch (err) {
+      console.warn('Animated block textures are disabled:', err)
     }
   }
 
@@ -731,14 +817,18 @@ export class WorldRendererThree extends WorldRendererCommon {
   }
 
   timeUpdated(newTime: number): void {
-    // Update starfield module with time
-    const starfieldModule = this.getModule<any>('starfield')
-    if (starfieldModule?.updateTimeOfDay) {
-      starfieldModule.updateTimeOfDay(newTime)
+    for (const module of Object.values(this.modules)) {
+      ;(module.controller as { updateTimeOfDay?: (time: number) => void }).updateTimeOfDay?.(newTime)
     }
 
     this.skyboxRenderer.updateTime(newTime)
     this.syncSkyLevelFromTime(newTime)
+  }
+
+  moonPhaseUpdated(phase: number): void {
+    for (const module of Object.values(this.modules)) {
+      ;(module.controller as { updateMoonPhase?: (phase: number) => void }).updateMoonPhase?.(phase)
+    }
   }
 
   private syncSkyLevelFromTime(timeOfDay: number): void {
@@ -794,6 +884,10 @@ export class WorldRendererThree extends WorldRendererCommon {
   }
 
   debugOverlayAdded = false
+
+  /** Auto smoothness / resolution line for the advanced stats (set by the backend, see DocumentRenderer.pacingStatusText) */
+
+  pacingStatusText: (() => string) | undefined
   addDebugOverlay() {
     if (this.debugOverlayAdded) return
     this.debugOverlayAdded = true
@@ -827,8 +921,13 @@ export class WorldRendererThree extends WorldRendererCommon {
         }
         const pf = formatPerformanceFactorsDebug(this.reactiveState.world.instabilityFactors)
         if (pf) text += `PF: ${pf} `
+        const occStats = this.chunkMeshManager.getOcclusionRebuildStats()
+        if (occStats.nodeCount > 0) {
+          text += `OCC: ${occStats.durationMs.toFixed(1)}ms/${occStats.nodeCount}n `
+        }
         // entities can be seen in F3
-        pane.updateText(text)
+        const pacing = this.pacingStatusText?.()
+        pane.updateText(pacing ? `${pacing}\n${text}` : text)
         this.backendInfoReport = text
       }
     }, 200)
@@ -847,7 +946,7 @@ export class WorldRendererThree extends WorldRendererCommon {
     const renderOrder = 500 - chunkDistance
 
     // Cubes in globalBlockBuffer may leave sectionObj.mesh unset.
-    const drawable = sectionObj.mesh ?? sectionObj.shaderMesh ?? sectionObj.children.find(child => child.name === 'mesh' || child.name === 'shaderMesh')
+    const drawable = sectionObj.mesh ?? sectionObj.children.find(child => child.name === 'mesh')
     if (drawable) {
       drawable.renderOrder = renderOrder
     }
@@ -872,73 +971,92 @@ export class WorldRendererThree extends WorldRendererCommon {
     // "Batch Chunks Display" (`_renderByChunks`) option. No-op when the
     // option is off — `waitingChunksToDisplay` is empty in that case.
     this.chunkMeshManager.finishChunkDisplay(chunkKey)
-    this.getModule<{ onChunkFinished?: () => void }>('futuristicReveal')?.onChunkFinished?.()
   }
+
+  /** time spent installing buffered section meshes (debug, `getSectionsDebugState`) */
+  sectionFlushMs = 0
 
   private applyPendingSectionUpdates() {
     if (this.pendingSectionUpdates.size === 0) return
-
-    const now = performance.now()
-    const sectionHeight = this.getSectionHeight()
-    const ready: string[] = []
-
-    for (const key of this.pendingSectionUpdates.keys()) {
-      const startedAt = this.pendingSectionBufferStartTimes.get(key) ?? now
-      const sinceFirst = now - startedAt
-
-      if (sinceFirst < WorldRendererThree.MAX_SECTION_UPDATE_BUFFER_MS) {
-        // Still within this section's grace window — wait if any neighbor is
-        // currently being re-meshed so we don't briefly expose a hole between
-        // the just-updated section and a stale neighbor (sky-flicker bug).
-        const [sx, sy, sz] = key.split(',').map(Number)
-        const neighborKeys = [
-          `${sx - 16},${sy},${sz}`,
-          `${sx + 16},${sy},${sz}`,
-          `${sx},${sy - sectionHeight},${sz}`,
-          `${sx},${sy + sectionHeight},${sz}`,
-          `${sx},${sy},${sz - 16}`,
-          `${sx},${sy},${sz + 16}`
-        ]
-        let neighborBusy = false
-        for (const neighborKey of neighborKeys) {
-          if (this.sectionsWaiting.has(neighborKey) && !this.pendingSectionUpdates.has(neighborKey) && this.sectionObjects[neighborKey]) {
-            neighborBusy = true
-            break
-          }
-        }
-        if (neighborBusy) continue
-      }
-
-      ready.push(key)
+    const flushStart = performance.now()
+    try {
+      this.applyPendingSectionUpdatesInner()
+    } finally {
+      this.sectionFlushMs += performance.now() - flushStart
     }
+  }
+
+  private applyPendingSectionUpdatesInner() {
+    const now = performance.now()
+    // Face-adjacent buffered sections are installed as one group: a lone
+    // install would show the neighbour's faces still culled against the old
+    // block state, i.e. a see-through hole (sky flash) on dig/place.
+    const ready = selectReadySectionFlushes({
+      pendingKeys: this.pendingSectionUpdates.keys(),
+      startedAt: key => this.pendingSectionBufferStartTimes.get(key),
+      now,
+      maxBufferMs: WorldRendererThree.MAX_SECTION_UPDATE_BUFFER_MS,
+      sectionHeight: this.getSectionHeight(),
+      isOutstanding: key => this.sectionsWaiting.has(key) && !this.pendingSectionUpdates.has(key),
+      ...(this.lightCoordinator.isSessionLive()
+        ? {
+            isTopologyOutstanding: (key: string) => this.lightCoordinator.pendingTopologyBySection.has(key) && !this.pendingSectionUpdates.has(key)
+          }
+        : {}),
+      hasSectionObject: key => !!this.sectionObjects[key],
+      isBlockChanged: key => this.blockChangedSections.has(key),
+      isBlockChangeUpdate: key => !!this.pendingSectionUpdates.get(key)?.urgent
+    })
 
     if (ready.length === 0) return
 
-    for (const key of ready) {
+    // a block change installed without its neighbour: the hole shows the sky until that neighbour arrives (slow worker / busy main thread)
+    const late = ready.find(item => item.missingBlockChangeNeighbors)
+    if (late) {
+      console.warn(
+        `[renderer] block change at ${late.key} installed after ${WorldRendererThree.MAX_SECTION_UPDATE_BUFFER_MS} ms without its neighbour(s), a hole may show until they arrive:`,
+        Object.fromEntries(late.missingBlockChangeNeighbors!.map(key => [key, this.describeSectionPipeline(key)]))
+      )
+    }
+
+    for (const { key, reason } of ready) {
       const update = this.pendingSectionUpdates.get(key)!
       this.pendingSectionUpdates.delete(key)
       this.pendingSectionBufferStartTimes.delete(key)
+      if (isClientLightTraceEnabled()) {
+        recordClientLightTrace({
+          phase: 'flush',
+          sectionKey: key,
+          flushReason: reason
+        })
+      }
 
       const chunkCoords = update.key.split(',')
       const chunkKey = `${chunkCoords[0]},${chunkCoords[2]}`
 
       if (!this.loadedChunks[chunkKey] || !this.active) {
         this.chunkMeshManager.releaseSection(update.key)
+        this.installedGeometryIds.delete(update.key)
         continue
       }
 
+      const decision = this.lightCoordinator.evaluateOwnerGeometry(update)
+      if (!decision.accepted || update.geometry?.hadErrors) {
+        this.lightCoordinator.noteRejectedOwnerGeometry(update.key, undefined, { expectLaterFinished: false })
+        continue
+      }
+      this.lightCoordinator.acknowledgeAcceptedTopology(update)
+      if (decision.keepCovering) this.lightCoordinator.maybeDispatchCoveringRemesh(update.key)
+
+      this.noteInstalledGeometry(update.key, update.geometryId, update.geometry)
       if (!this.chunkMeshManager.sectionHasRenderableContent(update.geometry)) {
         this.chunkMeshManager.releaseSection(update.key)
+        this.chunkMeshManager.registerSectionOcclusion(update.key, update.geometry)
         continue
       }
 
-      const sectionObject = this.chunkMeshManager.updateSection(update.key, update.geometry)
+      this.chunkMeshManager.updateSection(update.key, update.geometry)
       this.updatePosDataChunk(update.key)
-      if (sectionObject) {
-        this.getModule<{ onSectionMeshed?: (key: string, geometry: MesherGeometryOutput, section: typeof sectionObject) => void }>(
-          'futuristicReveal'
-        )?.onSectionMeshed?.(update.key, update.geometry, sectionObject)
-      }
     }
   }
 
@@ -951,13 +1069,38 @@ export class WorldRendererThree extends WorldRendererCommon {
     }
   }
 
-  handleWorkerMessage(data: { geometry: MesherGeometryOutput; key; type }): void {
+  /** which mesher geometry the section shows now (undefined: one without an id, so the mesher must send the next in full) */
+  private noteInstalledGeometry(key: string, geometryId: number | undefined, geometry: MesherGeometryOutput) {
+    if (sectionTrace.enabled) noteInstalledSignature(key, geometry as unknown as Parameters<typeof noteInstalledSignature>[1])
+    if (typeof geometryId === 'number') this.installedGeometryIds.set(key, geometryId)
+    else this.installedGeometryIds.delete(key)
+  }
+
+  handleWorkerMessage(data: { geometry: MesherGeometryOutput; key; type; geometryId?: number; unchanged?: boolean; sameAs?: number }): void {
     if (data.type === 'geometry') {
       const chunkCoords = data.key.split(',')
       const chunkKey = `${chunkCoords[0]},${chunkCoords[2]}`
       if (!this.loadedChunks[chunkKey] || !this.active) {
         this.pendingSectionUpdates.delete(data.key)
         this.pendingSectionBufferStartTimes.delete(data.key)
+        return
+      }
+
+      const decision = this.lightCoordinator.evaluateOwnerGeometry(data)
+      if (!decision.accepted || data.geometry?.hadErrors) {
+        // A live owner will publish a replacement mesh. A plain mesher error will not, and
+        // swallowing its sectionFinished leaves the column unfinished forever.
+        const expectLaterFinished = !decision.accepted && this.lightCoordinator.isSessionLive()
+        this.lightCoordinator.noteRejectedOwnerGeometry(data.key, undefined, { expectLaterFinished })
+        return
+      }
+      this.lightCoordinator.acknowledgeAcceptedTopology(data)
+      if (decision.keepCovering) this.lightCoordinator.maybeDispatchCoveringRemesh(data.key)
+
+      if (data.unchanged) {
+        // the mesher made the same mesh the section shows: keep it. If what is shown is not the mesh it compared with (replaced or dropped
+        // meanwhile, or a newer one is buffered), ask for the full mesh.
+        if (this.installedGeometryIds.get(data.key) !== data.sameAs || this.pendingSectionUpdates.has(data.key)) this.requestFullGeometry(data.key)
         return
       }
 
@@ -968,20 +1111,24 @@ export class WorldRendererThree extends WorldRendererCommon {
         if (!this.pendingSectionBufferStartTimes.has(data.key)) {
           this.pendingSectionBufferStartTimes.set(data.key, performance.now())
         }
+        if (isClientLightTraceEnabled()) {
+          recordClientLightTrace({
+            phase: 'pending',
+            sectionKey: data.key,
+            queueDepth: this.pendingSectionUpdates.size
+          })
+        }
         return
       }
 
+      this.noteInstalledGeometry(data.key, data.geometryId, data.geometry)
       if (!this.chunkMeshManager.sectionHasRenderableContent(data.geometry)) {
         this.chunkMeshManager.releaseSection(data.key)
+        this.chunkMeshManager.registerSectionOcclusion(data.key, data.geometry)
         return
       }
-      const sectionObject = this.chunkMeshManager.updateSection(data.key, data.geometry)
+      this.chunkMeshManager.updateSection(data.key, data.geometry)
       this.updatePosDataChunk(data.key)
-      if (sectionObject) {
-        this.getModule<{ onSectionMeshed?: (key: string, geometry: MesherGeometryOutput, section: typeof sectionObject) => void }>(
-          'futuristicReveal'
-        )?.onSectionMeshed?.(data.key, data.geometry, sectionObject)
-      }
     }
   }
 
@@ -1324,7 +1471,7 @@ export class WorldRendererThree extends WorldRendererCommon {
 
     // Update skybox position to follow camera
     const cameraPos = this.getCameraPosition()
-    this.skyboxRenderer.update(cameraPos, this.viewDistance)
+    this.skyboxRenderer.update(cameraPos, this.viewDistance, deltaTime)
 
     this.updateSmoothFov()
     if (sizeChanged) {
@@ -1340,12 +1487,7 @@ export class WorldRendererThree extends WorldRendererCommon {
       this.cameraGroupVr instanceof THREE.Group
         ? (this.cameraGroupVr.children.find(child => child instanceof THREE.PerspectiveCamera) as THREE.PerspectiveCamera)
         : this.camera
-    // Flush buffered section geometry before reveal tick (calls onSectionMeshed synchronously in handleWorkerMessage).
     this.applyPendingSectionUpdates()
-    const sciFiNow = performance.now()
-    const sciFiDeltaMs = sciFiNow - this.lastSciFiTickMs
-    this.lastSciFiTickMs = sciFiNow
-    this.getModule<{ tick?: (deltaMs: number, now?: number) => void }>('futuristicReveal')?.tick?.(sciFiDeltaMs, sciFiNow)
     const camX = this.cameraWorldPos.x
     const camY = this.cameraWorldPos.y
     const camZ = this.cameraWorldPos.z
@@ -1386,6 +1528,7 @@ export class WorldRendererThree extends WorldRendererCommon {
     this.chunkMeshManager.updateCullDirtyFromCamera(cam, camX, camY, camZ)
     const smartCull = this.isSmartCullEnabled()
     this.chunkMeshManager.notifySmartCullChanged(smartCull)
+    this.chunkMeshManager.markCullDirtyIfFadeEnded()
     if (this.chunkMeshManager.cullDirty) {
       this.chunkMeshManager.updateSectionCullAndSort(cam, this.cameraWorldPos.x, this.cameraWorldPos.y, this.cameraWorldPos.z, smartCull)
       this.chunkMeshManager.clearCullDirty()
@@ -1398,7 +1541,18 @@ export class WorldRendererThree extends WorldRendererCommon {
     if (!didBlendAllAttrUpload && globalLegacyBlendBuffer?.hasPendingIndexUploads()) {
       globalLegacyBlendBuffer.uploadDirtyIndexRange()
     }
-    this.renderer.render(this.scene, cam)
+    this.blockAnimations?.update(this.renderer, start, this.worldRendererConfig.animatedTextures)
+    const postEffects = this.syncPostEffectSettings()
+    this.blockEffects.setBlockEmission(needsBlockEmission(postEffects))
+    this.blockEffects.setColorGrading(this.worldRendererConfig.colorGrading)
+    this.syncSectionFade(start)
+    this.shaderWarmup.update(this.renderer, this.scene, cam, this.material)
+    if (this.postProcessing.begin(this.renderer, postEffects)) {
+      this.renderer.render(this.scene, cam)
+      this.postProcessing.afterWorld(this.renderer, this.updatePostFrameInfo(cam))
+    } else {
+      this.renderer.render(this.scene, cam)
+    }
 
     if (
       this.displayOptions.inWorldRenderingConfig.showHand &&
@@ -1421,6 +1575,7 @@ export class WorldRendererThree extends WorldRendererCommon {
 
     this.waypoints.render()
     this.fireworks.update()
+    this.postProcessing.end(this.renderer)
 
     for (const onRender of this.onRender) {
       onRender(deltaTime)
@@ -1440,6 +1595,52 @@ export class WorldRendererThree extends WorldRendererCommon {
       loadedTextureCount: this.renderer.info.memory.textures,
       fps: this.lastFps
     })
+  }
+
+  private syncPostEffectSettings(): PostEffectSettings {
+    const cfg = this.worldRendererConfig
+    const s = this.postEffectSettings
+    s.antialiasing = cfg.antialiasing
+    s.bloom = cfg.bloom
+    s.godRays = cfg.godRays
+    s.vignette = cfg.vignette
+    s.motionBlur = cfg.motionBlur
+    return s
+  }
+
+  private updatePostFrameInfo(camera: THREE.PerspectiveCamera): PostFrameInfo {
+    const cfg = this.worldRendererConfig
+    const info = (this.postFrameInfo ??= {
+      camera,
+      cameraWorldPosition: { x: 0, y: 0, z: 0 },
+      inWater: false,
+      sunDirection: new THREE.Vector3(),
+      sunStrength: 0
+    })
+    info.camera = camera
+    const e = camera.matrixWorld.elements
+    info.cameraWorldPosition.x = this.sceneOrigin.toWorldX(e[12]!)
+    info.cameraWorldPosition.y = this.sceneOrigin.toWorldY(e[13]!)
+    info.cameraWorldPosition.z = this.sceneOrigin.toWorldZ(e[14]!)
+    info.inWater = this.playerStateReactive.inWater
+    sunDirectionFromTime(this.timeOfTheDay, info.sunDirection)
+    const hasSun = cfg.defaultSkybox && cfg.cardinalLight !== 'nether'
+    info.sunStrength = hasSun ? sunShadowStrength(info.sunDirection.y) : 0
+    if (cfg.vignette) {
+      const light = this.getLightingDebugInfo(info.cameraWorldPosition.x, info.cameraWorldPosition.y, info.cameraWorldPosition.z)
+      info.eyeLight = rawLightAtEyes(light.block, light.sky, hasSun ? calculateSkyLightSimple(this.timeOfTheDay) : 15)
+    }
+    return info
+  }
+
+  /** New sections fade in (vanilla chunk fade) or, with the futuristic reveal, show their edges first. See shaders/sectionFadeGlsl.ts. */
+  private syncSectionFade(nowMs: number): void {
+    const cfg = this.worldRendererConfig
+    const scifi = cfg.futuristicReveal === true
+    this.blockEffects.setSectionFade(scifi ? 'scifi' : 'fade', scifi ? FUTURISTIC_REVEAL_SECONDS : (cfg.chunkFadeMs ?? 0) / 1000)
+    if (this.blockEffects.getSectionFadeMode() === 'off') return
+    this.blockEffects.setSectionFadeWorldMinY(this.worldSizeParams.minY)
+    this.blockEffects.updateSectionFade(nowMs)
   }
 
   renderHead(position: Vec3, rotation: number, isWall: boolean, blockEntity) {
@@ -1467,10 +1668,12 @@ export class WorldRendererThree extends WorldRendererCommon {
       // move head model down as armor have a different offset than blocks
       mesh.position.y -= 23 / 16
       group.add(mesh)
-      this.sceneOrigin.track(group)
-      group.position.set(position.x + 0.5, position.y + 0.045, position.z + 0.5)
       group.rotation.set(0, -THREE.MathUtils.degToRad(rotation * (isWall ? 90 : 45 / 2)), 0)
       group.scale.set(0.8, 0.8, 0.8)
+      // static: the group's matrix is computed once (and again when the scene origin moves), not composed every frame
+      group.matrixAutoUpdate = false
+      this.sceneOrigin.track(group, { updateMatrix: true })
+      group.position.set(position.x + 0.5, position.y + 0.045, position.z + 0.5)
       return group
     } catch (err) {
       console.error('Error decoding player texture:', err)
@@ -1478,8 +1681,8 @@ export class WorldRendererThree extends WorldRendererCommon {
   }
 
   lightUpdate(chunkX: number, chunkZ: number) {
-    // set all sections in the chunk dirty
-    for (let y = this.worldSizeParams.minY; y < this.worldSizeParams.worldHeight; y += 16) {
+    const sectionHeight = this.getSectionHeight()
+    for (let y = this.worldMinYRender; y < this.worldMaxYRender; y += sectionHeight) {
       this.setSectionDirty(new Vec3(chunkX, y, chunkZ))
     }
   }
@@ -1547,21 +1750,14 @@ export class WorldRendererThree extends WorldRendererCommon {
     }
   }
 
-  removeColumn(x, z) {
-    super.removeColumn(x, z)
+  removeColumn(x, z, opts?: { preserveClientLight?: boolean }) {
+    super.removeColumn(x, z, opts)
 
     this.clearPendingSectionUpdatesForChunk(x, z)
-    const sectionHeight = this.getSectionHeight()
-    const worldMinY = this.worldMinYRender
-    for (let y = worldMinY; y < this.worldSizeParams.worldHeight; y += sectionHeight) {
-      const key = `${x},${y},${z}`
-      if (this.chunkMeshManager.sectionObjects[key]) {
-        this.chunkMeshManager.releaseSection(key)
-      }
-    }
-    // Drop near-first reveal state and re-check any farther chunks
-    // that may have been blocked by this column.
+    this.chunkMeshManager.unregisterColumnOcclusionGrid(x, z, this.worldMinYRender, this.worldMaxYRender, this.getSectionHeight())
     this.chunkMeshManager.onChunkRemovedFromGate(`${x},${z}`)
+    // when the column comes back it fades in again
+    this.blockEffects.sectionFade?.columnForgotten(x, z)
   }
 
   override updateViewerPosition(pos: Vec3) {
@@ -1597,7 +1793,11 @@ export class WorldRendererThree extends WorldRendererCommon {
     this.pendingSectionUpdates.clear()
     this.pendingSectionBufferStartTimes.clear()
     this.chunkMeshManager.dispose()
+    this.blockAnimations?.dispose()
     this.disposeModules()
+    this.blockEffects.dispose()
+    this.postProcessing.dispose()
+    this.shaderWarmup.dispose()
     this.fireworksLegacy.destroy()
     super.destroy()
     this.skyboxRenderer.dispose()
