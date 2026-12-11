@@ -80,10 +80,9 @@ export function webgpuBackendModule(options: WebGpuBackendOptions = {}): Playgro
       renderer = await DocumentRendererGPU.create({
         canvas,
         atlas: options.atlas ?? placeholderAtlas(),
-        tintPalette: options.tintPalette ?? placeholderTintPalette(),
-        disableCulling: options.disableCulling,
-        enableLegacyGeometry: options.enableLegacyGeometry
+        tintPalette: options.tintPalette ?? placeholderTintPalette()
       })
+      if (options.disableCulling) renderer.setCulling(false, false)
 
       const applySize = () => {
         renderer?.setSize(globalThis.innerWidth, globalThis.innerHeight, Math.min(globalThis.devicePixelRatio || 1, 2))
@@ -94,7 +93,7 @@ export function webgpuBackendModule(options: WebGpuBackendOptions = {}): Playgro
 
       ctx.provide('gpuRenderer', renderer)
       ctx.provide('gpuBlocks', renderer.blocks)
-      if (renderer.legacy) ctx.provide('gpuLegacy', renderer.legacy)
+      ctx.provide('gpuLegacy', renderer.legacy)
       ctx.log('webgpu.ready', {
         adapter: `${support.adapterInfo.vendor} ${support.adapterInfo.architecture}`,
         maxStorageBufferBindingSizeMB: support.limits.maxStorageBufferBindingSize / 1_048_576

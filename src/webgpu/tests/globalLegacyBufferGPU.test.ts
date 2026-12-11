@@ -3,168 +3,219 @@ import {
   GlobalLegacyBufferGPU,
   VERTS_PER_QUAD,
   DRAW_VERTS_PER_QUAD,
-  FLOATS_PER_POS,
-  FLOATS_PER_UV,
-  FLOATS_PER_COLOR,
   SECTION_INDEX_SHIFT,
+  quadCornerPermutation,
   type LegacySectionGeometry
 } from '../globalLegacyBufferGPU'
 import { SECTION_META_STRIDE } from '../globalBlockBufferGPU'
 
 /** Standard two-triangle quad winding, matching the WebGL quadIndexTemplate. */
 const QUAD_TEMPLATE = [0, 1, 2, 2, 1, 3]
+/** Same quad split along the other diagonal (AO flip). */
+const FLIPPED_TEMPLATE = [0, 3, 2, 0, 1, 3]
+/** The shared index pattern every quad is drawn with (see cullCompute.createChunkIndex). */
+const DRAW_PATTERN = [0, 1, 2, 2, 1, 3]
 
-function geometry(quadCount: number, seed = 1): LegacySectionGeometry {
+function geometry(quadCount: number, seed = 1, template = QUAD_TEMPLATE): LegacySectionGeometry {
   const verts = quadCount * VERTS_PER_QUAD
-  const positions = new Float32Array(verts * FLOATS_PER_POS)
-  const colors = new Float32Array(verts * FLOATS_PER_COLOR)
-  const uvs = new Float32Array(verts * FLOATS_PER_UV)
+  const positions = new Float32Array(verts * 3)
+  const colors = new Float32Array(verts * 3)
+  const uvs = new Float32Array(verts * 2)
   const skyLights = new Float32Array(verts)
   const blockLights = new Float32Array(verts)
   const indices = new Uint32Array(quadCount * DRAW_VERTS_PER_QUAD)
 
   for (let v = 0; v < verts; v++) {
-    positions[v * FLOATS_PER_POS] = seed * 100 + v
-    colors[v * FLOATS_PER_COLOR] = v / 255
-    uvs[v * FLOATS_PER_UV] = v / 16
-    skyLights[v] = 15
-    blockLights[v] = 0
+    positions[v * 3] = seed * 100 + v
+    positions[v * 3 + 1] = -v
+    positions[v * 3 + 2] = v / 2
+    colors[v * 3] = v / 255
+    colors[v * 3 + 1] = 0.5
+    colors[v * 3 + 2] = 1
+    uvs[v * 2] = v / 16
+    uvs[v * 2 + 1] = seed / 16
+    skyLights[v] = 15 / 15
+    blockLights[v] = (v % 16) / 15
   }
   for (let q = 0; q < quadCount; q++) {
-    for (const [i, corner] of QUAD_TEMPLATE.entries()) {
-      indices[q * DRAW_VERTS_PER_QUAD + i] = q * VERTS_PER_QUAD + corner
-    }
+    for (const [i, corner] of template.entries()) indices[q * DRAW_VERTS_PER_QUAD + i] = q * VERTS_PER_QUAD + corner
   }
   return { positions, colors, uvs, skyLights, blockLights, indices }
 }
 
 const quadMetaOf = (b: GlobalLegacyBufferGPU) => b.quadMeta.array as Uint32Array
 const metaOf = (b: GlobalLegacyBufferGPU) => b.sectionMeta.array as Int32Array
+const posSkyOf = (b: GlobalLegacyBufferGPU) => b.posSky.array as Float32Array
+const colBlockOf = (b: GlobalLegacyBufferGPU) => b.colBlock.array as Float32Array
 
-/** Mirrors the unpack the TSL vertex shader performs. */
-function unpackCorners(packed: number): number[] {
-  return Array.from({ length: DRAW_VERTS_PER_QUAD }, (_, i) => (packed >>> (i * 2)) & 0x3)
-}
+/** Mirrors the vertex shader: corner of draw-pattern slot s = (packed >> 2s) & 3. */
+const cornerOf = (packed: number, slot: number) => (packed >>> (slot * 2)) & 0x3
 const unpackSectionIndex = (packed: number) => (packed >>> SECTION_INDEX_SHIFT) & 0xf_ff_ff
 
+/** Triangles as drawn, each rotated to start at its smallest corner (keeps the winding). */
+function canonicalTriangles(indices: number[]): string[] {
+  const triangles: string[] = []
+  for (let t = 0; t < indices.length; t += 3) {
+    const tri = indices.slice(t, t + 3)
+    const start = tri.indexOf(Math.min(...tri))
+    triangles.push([0, 1, 2].map(i => tri[(start + i) % 3]).join(','))
+  }
+  return triangles.sort()
+}
+
+const drawnTriangles = (packed: number) => canonicalTriangles(DRAW_PATTERN.map(slot => cornerOf(packed, slot)))
+
+describe('quadCornerPermutation', () => {
+  it('draws the mesher triangles for the standard template', () => {
+    const packed = quadCornerPermutation(QUAD_TEMPLATE, 0, 0)
+    expect(drawnTriangles(packed)).toEqual(canonicalTriangles(QUAD_TEMPLATE))
+  })
+
+  it('draws the mesher triangles for the flipped diagonal, same winding', () => {
+    const packed = quadCornerPermutation(FLIPPED_TEMPLATE, 0, 0)
+    expect(drawnTriangles(packed)).toEqual(canonicalTriangles(FLIPPED_TEMPLATE))
+  })
+
+  it('reads templates relative to the quad vertex base', () => {
+    const indices = FLIPPED_TEMPLATE.map(c => c + 40)
+    expect(drawnTriangles(quadCornerPermutation(indices, 0, 40))).toEqual(canonicalTriangles(FLIPPED_TEMPLATE))
+  })
+
+  it('falls back to the identity order for a degenerate template', () => {
+    const packed = quadCornerPermutation([0, 0, 0, 0, 0, 0], 0, 0)
+    expect([0, 1, 2, 3].map(s => cornerOf(packed, s))).toEqual([0, 1, 2, 3])
+  })
+})
+
 describe('GlobalLegacyBufferGPU', () => {
-  it('packs the corner template so the shader can recover it', () => {
+  it('packs each quad its own corner permutation', () => {
     const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
-    buffer.addSection('a', geometry(1), 0, 0, 0)
-
-    expect(unpackCorners(quadMetaOf(buffer)[1])).toEqual(QUAD_TEMPLATE)
-  })
-
-  it('packs a flipped-diagonal template independently per quad', () => {
-    const flipped = [0, 3, 2, 0, 1, 3]
     const geo = geometry(2)
-    for (const [i, corner] of flipped.entries()) {
-      geo.indices[DRAW_VERTS_PER_QUAD + i] = VERTS_PER_QUAD + corner
-    }
+    geo.indices.set(
+      FLIPPED_TEMPLATE.map(c => c + VERTS_PER_QUAD),
+      DRAW_VERTS_PER_QUAD
+    )
+    expect(buffer.addSection('a', geo, 0, 0, 0)).toBe(true)
 
-    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
-    buffer.addSection('a', geo, 0, 0, 0)
-
-    expect(unpackCorners(quadMetaOf(buffer)[1])).toEqual(QUAD_TEMPLATE)
-    expect(unpackCorners(quadMetaOf(buffer)[3])).toEqual(flipped)
+    expect(drawnTriangles(quadMetaOf(buffer)[1]!)).toEqual(canonicalTriangles(QUAD_TEMPLATE))
+    expect(drawnTriangles(quadMetaOf(buffer)[3]!)).toEqual(canonicalTriangles(FLIPPED_TEMPLATE))
   })
 
-  it('packs the section index alongside the template without collision', () => {
-    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 256 })
-    buffer.addSection('a', geometry(1), 0, 0, 0)
-    buffer.addSection('b', geometry(1), 1, 0, 0)
-
-    const packedA = quadMetaOf(buffer)[1]
-    const packedB = quadMetaOf(buffer)[3]
-
-    // Templates identical, section indices distinct — proves the fields don't overlap.
-    expect(unpackCorners(packedA)).toEqual(unpackCorners(packedB))
-    expect(unpackSectionIndex(packedA)).toBe(0)
-    expect(unpackSectionIndex(packedB)).toBe(1)
-  })
-
-  it('resolves the section origin the shader will read via the packed index', () => {
+  it('packs the section index next to the permutation and resolves the section origin', () => {
     const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
-    buffer.addSection('a', geometry(1), -7, 2, 19)
+    buffer.addSection('a', geometry(1), 1, 2, 3)
+    buffer.addSection('b', geometry(1, 2), -7, 2, 19)
 
-    const sectionIndex = unpackSectionIndex(quadMetaOf(buffer)[1])
-    const meta = metaOf(buffer)
-    const base = sectionIndex * SECTION_META_STRIDE
-    expect([meta[base], meta[base + 1], meta[base + 2]]).toEqual([-7, 2, 19])
+    const packed = quadMetaOf(buffer)[3]!
+    const index = unpackSectionIndex(packed)
+    expect(index).toBe(1)
+    expect(drawnTriangles(packed)).toEqual(canonicalTriangles(QUAD_TEMPLATE))
+    const o = index * SECTION_META_STRIDE
+    expect([...metaOf(buffer).slice(o, o + 3)]).toEqual([-7, 2, 19])
   })
 
   it('points each quad at its own vertex base', () => {
     const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
     buffer.addSection('a', geometry(3), 0, 0, 0)
-
     const meta = quadMetaOf(buffer)
-    expect([meta[0], meta[2], meta[4]]).toEqual([0, VERTS_PER_QUAD, VERTS_PER_QUAD * 2])
+    expect([meta[0], meta[2], meta[4]]).toEqual([0, 4, 8])
   })
 
-  it('copies vertex attributes verbatim (no repacking on the CPU)', () => {
+  it('packs position + sky light and colour + block light per vertex', () => {
     const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
-    const geo = geometry(2, 5)
+    const geo = geometry(1, 3)
     buffer.addSection('a', geo, 0, 0, 0)
-
-    const positions = buffer.positions.array as Float32Array
-    expect(positions.slice(0, geo.positions.length)).toEqual(geo.positions)
+    const posSky = posSkyOf(buffer)
+    const colBlock = colBlockOf(buffer)
+    for (let v = 0; v < VERTS_PER_QUAD; v++) {
+      expect([...posSky.slice(v * 4, v * 4 + 4)]).toEqual([geo.positions[v * 3], geo.positions[v * 3 + 1], geo.positions[v * 3 + 2], geo.skyLights[v]])
+      expect([...colBlock.slice(v * 4, v * 4 + 4)]).toEqual([geo.colors[v * 3], geo.colors[v * 3 + 1], geo.colors[v * 3 + 2], geo.blockLights[v]])
+    }
+    expect([...(buffer.uvs.array as Float32Array).slice(0, VERTS_PER_QUAD * 2)]).toEqual([...geo.uvs])
   })
 
   it('rejects non-quad topology instead of corrupting the buffer', () => {
     const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
     const geo = geometry(1)
-    // A lone triangle: 3 indices, not a multiple of 6.
-    const broken = { ...geo, indices: new Uint32Array([0, 1, 2]) }
-
-    expect(buffer.addSection('a', broken, 0, 0, 0)).toBe(false)
+    geo.indices = new Uint32Array([0, 1, 2])
+    expect(buffer.addSection('a', geo, 0, 0, 0)).toBe(false)
     expect(buffer.sectionCount).toBe(0)
   })
 
   it('publishes quad ranges for the cull pass', () => {
     const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
-    buffer.addSection('a', geometry(4), 1, 2, 3)
-
+    buffer.addSection('a', geometry(4), 0, 0, 0)
+    buffer.addSection('b', geometry(2), 0, 0, 0)
     const meta = metaOf(buffer)
-    expect(meta[3]).toBe(0) // quadStart
-    expect(meta[4]).toBe(4) // quadCount
+    expect([meta[3], meta[4]]).toEqual([0, 4])
+    expect([meta[SECTION_META_STRIDE + 3], meta[SECTION_META_STRIDE + 4]]).toEqual([4, 2])
+    expect(buffer.sectionDispatchCount).toBe(2)
   })
 
-  it('zeroes metadata on removal so the cull pass skips the section', () => {
+  it('zeroes the section record on removal so the cull pass skips it', () => {
     const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
-    buffer.addSection('a', geometry(4), 0, 0, 0)
+    buffer.addSection('a', geometry(4), 5, 6, 7)
     buffer.removeSection('a')
-
     expect(metaOf(buffer)[4]).toBe(0)
     expect(buffer.sectionCount).toBe(0)
-    expect(buffer.usedQuads).toBe(0)
   })
 
   it('reuses a freed range for a later same-size section', () => {
     const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
     buffer.addSection('a', geometry(4), 0, 0, 0)
-    buffer.addSection('b', geometry(4), 1, 0, 0)
+    buffer.addSection('b', geometry(4), 0, 0, 0)
     buffer.removeSection('a')
-    buffer.addSection('c', geometry(4), 2, 0, 0)
-
+    buffer.addSection('c', geometry(4), 0, 0, 0)
     expect(buffer.usedQuads).toBe(8)
-    expect(buffer.sectionCount).toBe(2)
+    // c took a's record slot and range
+    expect(metaOf(buffer)[3]).toBe(0)
+    expect(metaOf(buffer)[4]).toBe(4)
   })
 
-  it('refuses to grow past the adapter capacity ceiling', () => {
-    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 4, maxCapacityQuads: 4 })
+  it('grows when full, keeps the contents and bumps the generation', () => {
+    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 4 })
+    buffer.addSection('a', geometry(4, 1), 0, 0, 0)
+    const generation = buffer.generation
+    const before = [...posSkyOf(buffer).slice(0, 16 * 4)]
+    expect(buffer.addSection('b', geometry(4, 2), 0, 0, 0)).toBe(true)
+    expect(buffer.generation).toBe(generation + 1)
+    expect(buffer.capacity).toBeGreaterThanOrEqual(8)
+    expect([...posSkyOf(buffer).slice(0, 16 * 4)]).toEqual(before)
+  })
+
+  it('refuses to grow past the capacity ceiling', () => {
+    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 4, maxCapacityQuads: 6 })
     expect(buffer.addSection('a', geometry(4), 0, 0, 0)).toBe(true)
-    expect(buffer.addSection('b', geometry(1), 1, 0, 0)).toBe(false)
+    expect(buffer.addSection('b', geometry(4), 0, 0, 0)).toBe(false)
+    expect(buffer.sectionCount).toBe(1)
   })
 
   it('overwrites in place when re-added at the same size', () => {
     const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
     buffer.addSection('a', geometry(2, 1), 0, 0, 0)
-    const startBefore = metaOf(buffer)[3]
-
     buffer.addSection('a', geometry(2, 9), 0, 0, 0)
+    expect(buffer.usedQuads).toBe(2)
+    expect(posSkyOf(buffer)[0]).toBe(900)
+  })
 
-    expect(metaOf(buffer)[3]).toBe(startBefore)
-    expect((buffer.positions.array as Float32Array)[0]).toBe(900)
-    expect(buffer.sectionCount).toBe(1)
+  it('clear() drops every section and zeroes the records', () => {
+    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
+    buffer.addSection('a', geometry(2), 1, 2, 3)
+    buffer.addSection('b', geometry(2), 4, 5, 6)
+    buffer.clear()
+    expect(buffer.sectionCount).toBe(0)
+    expect(buffer.usedQuads).toBe(0)
+    expect([...metaOf(buffer).slice(0, SECTION_META_STRIDE * 2)].every(v => v === 0)).toBe(true)
+  })
+
+  it('uploads only the changed quads', () => {
+    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
+    buffer.addSection('a', geometry(2), 0, 0, 0)
+    buffer.flushUploads()
+    buffer.posSky.clearUpdateRanges()
+    buffer.addSection('b', geometry(3), 0, 0, 0)
+    buffer.flushUploads()
+    // b sits at quads 2..4: 3 quads x 4 vertices x 4 floats from float 32
+    expect(buffer.posSky.updateRanges).toEqual([{ start: 2 * VERTS_PER_QUAD * 4, count: 3 * VERTS_PER_QUAD * 4 }])
   })
 })

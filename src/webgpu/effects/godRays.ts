@@ -12,7 +12,7 @@
  */
 
 import * as THREE from 'three/webgpu'
-import { Fn, vec2, vec3, vec4, float, uniform, uv, texture, max, pow, clamp, smoothstep, dot, length } from 'three/tsl'
+import { Fn, vec2, vec3, vec4, float, uniform, uv, texture, max, pow, clamp, smoothstep, dot, length, pass } from 'three/tsl'
 
 export type GodRaysUniforms = ReturnType<typeof createGodRaysUniforms>
 
@@ -67,7 +67,11 @@ export function godRaysNode(sceneColor: any, u: GodRaysUniforms = createGodRaysU
     const offscreen = clamp(length(u.sunScreenPos.sub(vec2(0.5))).mul(1.6), 0, 1)
     const falloff = float(1).sub(pow(offscreen, float(2)))
 
-    const rays = accum.mul(u.exposure).mul(u.rayColor).mul(u.intensity).mul(max(falloff, float(0)))
+    const rays = accum
+      .mul(u.exposure)
+      .mul(u.rayColor)
+      .mul(u.intensity)
+      .mul(max(falloff, float(0)))
     return vec4(base.rgb.add(rays), base.a)
   })()
 }
@@ -95,7 +99,7 @@ export function updateSunScreenPos(u: GodRaysUniforms, sunDirection: THREE.Vecto
  */
 export function createGodRaysPostProcessing(renderer: THREE.WebGPURenderer, scene: THREE.Scene, camera: THREE.Camera, u = createGodRaysUniforms()) {
   const post = new THREE.PostProcessing(renderer)
-  const scenePass = (THREE as any).pass(scene, camera)
+  const scenePass = pass(scene, camera)
   post.outputNode = godRaysNode(scenePass.getTextureNode(), u)
   return { post, uniforms: u }
 }

@@ -1,14 +1,10 @@
 /**
  * WebGPU graphics backend.
  *
- * Registers through the same `GraphicsBackendLoader` seam as the three.js backends
- * (`graphicsBackendSingleThread` / `graphicsBackendOffThread`), so it can be selected at
- * runtime without touching the WebGL path.
- *
- * Scope: the **shader-cube** geometry path — full blocks, which are the large majority of
- * world geometry. Legacy indexed-triangle geometry (stairs, slabs, models) is not ported
- * yet; sections carrying it will render their cube faces only. See `globalLegacyBuffer.ts`
- * for the WebGL implementation that still needs a GPU-driven equivalent.
+ * Registers through the same `GraphicsBackendLoader` seam as the three.js backends, so the app can
+ * select it at runtime. Renders the world geometry (full blocks, other block shapes, water and
+ * glass) with GPU culling and indirect draws (see `documentRendererGPU.ts`). Not ported yet:
+ * entities, sky, hand, particles, block break, section fade, smart cull.
  */
 
 import { Vec3 } from 'vec3'
@@ -16,13 +12,14 @@ import * as THREE from 'three/webgpu'
 
 import type { GraphicsBackend, GraphicsBackendLoader, GraphicsInitOptions, DisplayWorldOptions } from '../graphicsBackend'
 import type { UpdateCameraOptions } from '../graphicsBackend/types'
+import type { FeedChunkPacketPayload } from '../worldView/types'
+import { setSectionTraceEnabled } from '../lib/sectionTrace'
 import { DocumentRendererGPU } from './documentRendererGPU'
 import { detectWebGpuSupport } from './capabilities'
-import type { LegacySectionGeometry } from './globalLegacyBufferGPU'
 import { WorldRendererWebGPU } from './worldRendererWebGPU'
 import { getShaderCubeResources } from '../wasm-mesher/bridge/shaderCubeBridge'
 
-/** Nearest-filtered, non-flipped atlas texture — matches the WebGL path's setup. */
+/** Nearest-filtered, non-flipped atlas texture, like the WebGL path's. */
 function textureFromBitmap(bitmap: ImageBitmap): THREE.Texture {
   const texture = new THREE.Texture(bitmap as unknown as HTMLImageElement)
   texture.magFilter = THREE.NearestFilter
@@ -42,14 +39,52 @@ function whiteTintPalette(): THREE.DataTexture {
   return texture
 }
 
-export type SectionGeometryUpdate = {
-  sectionKey: string
-  /** Interleaved uvec4 face words straight from the mesher. */
-  words: Uint32Array
-  count: number
-  sx: number
-  sy: number
-  sz: number
+/** Faces to reserve up front: about 6000 per loaded column, so a normal world rarely grows the buffer. */
+function estimateFaces(viewDistance: number): number {
+  const side = viewDistance * 2 + 1
+  return Math.max(512_000, side * side * 6000)
+}
+
+/** World methods the client calls through `backend.backendMethods`; the rest are no-ops for now. */
+function createBackendMethods(world: WorldRendererWebGPU) {
+  const methods: Record<string, (...args: any[]) => any> = {
+    feedChunkPacket(payload: FeedChunkPacketPayload) {
+      world.feedChunkPacket(payload)
+    },
+    getHighestBlocks: world.getHighestBlocks.bind(world),
+    getBlockInfo: world.getBlockInfo.bind(world),
+    updateCustomBlock: world.updateCustomBlock.bind(world),
+    downloadMesherLog: world.downloadMesherLog.bind(world),
+    reloadWorld() {},
+    setSectionTrace(enabled: boolean) {
+      setSectionTraceEnabled(enabled)
+    },
+    remeshAllSectionsForDebug() {
+      const keys = Object.keys(world.finishedSections)
+      for (const key of keys) world.requestFullGeometry(key)
+      return keys.length
+    },
+    getChunksDebugState() {
+      return {
+        loadedSectionsChunks: { ...world.finishedChunks },
+        loadedChunks: { ...world.loadedChunks },
+        finishedChunks: { ...world.finishedChunks }
+      }
+    }
+  }
+  const warned = new Set<string>()
+  return new Proxy(methods, {
+    get(target, name) {
+      if (typeof name !== 'string' || name === 'then') return undefined
+      if (name in target) return target[name]
+      return (..._args: any[]) => {
+        if (!warned.has(name)) {
+          warned.add(name)
+          console.debug(`[webgpu] backend method ${name} is not supported yet`)
+        }
+      }
+    }
+  })
 }
 
 class WebGPUBackend implements GraphicsBackend {
@@ -58,118 +93,69 @@ class WebGPUBackend implements GraphicsBackend {
 
   private documentRenderer: DocumentRendererGPU | undefined
   private worldRenderer: WorldRendererWebGPU | undefined
+  private methods: ReturnType<typeof createBackendMethods> | undefined
+  private canvas: HTMLCanvasElement | undefined
   private rendering = true
-  private readonly canvas: HTMLCanvasElement
+  private frameRequest: number | undefined
 
-  constructor(
-    private readonly initOptions: GraphicsInitOptions,
-    canvas?: HTMLCanvasElement,
-    /** Opt in to non-full-block geometry (stairs, slabs, models). */
-    private readonly enableLegacyGeometry = false,
-    /** Opt in to the blended pass (water, glass, ice). */
-    private readonly enableTransparency = false
-  ) {
-    this.canvas = canvas ?? this.createCanvas()
-  }
-
-  private createCanvas(): HTMLCanvasElement {
-    const canvas = document.createElement('canvas')
-    canvas.id = 'webgpu-viewer-canvas'
-    Object.assign(canvas.style, { position: 'fixed', inset: '0', width: '100%', height: '100%' })
-    document.body.append(canvas)
-    return canvas
-  }
+  constructor(private readonly initOptions: GraphicsInitOptions) {}
 
   private readonly resize = (): void => {
-    if (!this.documentRenderer) return
-    const width = globalThis.innerWidth
-    const height = globalThis.innerHeight
-    this.documentRenderer.setSize(width, height, Math.min(globalThis.devicePixelRatio || 1, 2))
+    this.documentRenderer?.setSize(globalThis.innerWidth, globalThis.innerHeight, Math.min(globalThis.devicePixelRatio || 1, 2))
   }
 
-  /** Feed mesher output. Mirrors chunkMeshManager's globalBlockBuffer.addSection call. */
-  addSectionGeometry(update: SectionGeometryUpdate): boolean {
-    const blocks = this.documentRenderer?.blocks
-    if (!blocks) return false
-    return blocks.addSection(update.sectionKey, update.words, update.count, update.sx, update.sy, update.sz)
+  private readonly tick = (): void => {
+    this.frameRequest = requestAnimationFrame(this.tick)
+    if (!this.rendering || !this.worldRenderer?.active) return
+    this.worldRenderer.render()
   }
 
-  removeSectionGeometry(sectionKey: string): void {
-    this.documentRenderer?.blocks.removeSection(sectionKey)
-    this.documentRenderer?.legacy?.removeSection(sectionKey)
-  }
-
-  /**
-   * Feed non-full-block geometry. Mirrors chunkMeshManager's
-   * `getGlobalLegacyBuffer().addSection(...)` call. No-op unless the backend was
-   * initialised with `enableLegacyGeometry`.
-   */
-  addLegacySectionGeometry(sectionKey: string, geo: LegacySectionGeometry, sx: number, sy: number, sz: number): boolean {
-    const legacy = this.documentRenderer?.legacy
-    if (!legacy) return false
-    return legacy.addSection(sectionKey, geo, sx, sy, sz)
-  }
-
-  get supportsLegacyGeometry(): boolean {
-    return this.documentRenderer?.legacy !== undefined
+  get backendMethods() {
+    return this.methods
   }
 
   async startMenuBackground(): Promise<void> {
-    // The menu background is a three.js WebGL scene; the WebGPU backend renders the world
-    // only. Left as a no-op so backend switching doesn't crash on the menu.
+    // The menu background is a WebGL scene; this backend renders the world only.
   }
 
-  /**
-   * Builds the renderer from the world's resources and connects it to the world view.
-   *
-   * The atlas only exists once `resourcesManager` has loaded, which is why initialisation
-   * happens here rather than in the loader — the loader has no resources to work with.
-   */
+  /** Builds the renderer from the world's resources (the atlas exists only once they loaded). */
   async startWorld(options: DisplayWorldOptions): Promise<void> {
+    this.disconnect()
     const resources = options.resourcesManager.currentResources
-    if (!resources?.blocksAtlasImage) {
-      throw new Error('WebGPU backend: resourcesManager has no blocksAtlasImage')
-    }
+    if (!resources?.blocksAtlasImage) throw new Error('WebGPU backend: resourcesManager has no blocksAtlasImage')
 
     const atlas = textureFromBitmap(resources.blocksAtlasImage)
-
-    // The tint palette is built by the shader-cube bridge during meshing, not carried on
-    // the transferred resources. Mirror the WebGL path's lazy `createTexture()` so both
-    // backends render from the same palette; fall back to white before meshing has run.
+    // the tint palette is built by the shader-cube bridge, like on the WebGL path
     const palette = getShaderCubeResources()?.tintPalette
     if (palette && !palette.isReady()) palette.createTexture()
     const tintPalette = (palette?.getTexture() as unknown as THREE.Texture | null) ?? whiteTintPalette()
 
-    this.documentRenderer = await DocumentRendererGPU.create({
-      canvas: this.canvas,
-      atlas,
-      tintPalette,
-      enableLegacyGeometry: this.enableLegacyGeometry,
-      enableTransparency: this.enableTransparency
-    })
+    const canvas = document.createElement('canvas')
+    canvas.id = 'viewer-canvas'
+    document.body.append(canvas)
+    this.canvas = canvas
+
+    const viewDistance = Number((options.worldView as any)?.viewDistance) || 8
+    this.documentRenderer = await DocumentRendererGPU.create({ canvas, atlas, tintPalette, initialCapacityFaces: estimateFaces(viewDistance) })
     this.resize()
     globalThis.addEventListener('resize', this.resize, { passive: true })
 
-    // WorldRendererCommon connects itself to the world view and owns the mesher workers.
+    // WorldRendererCommon connects itself to the world view and owns the mesher workers
     this.worldRenderer = new WorldRendererWebGPU(this.documentRenderer, this.initOptions, options)
+    this.methods = createBackendMethods(this.worldRenderer)
+    ;(globalThis as any).world = this.worldRenderer
+    await this.worldRenderer.worldReadyPromise
 
-    this.documentRenderer.setSkyLevel(1)
-    this.documentRenderer.setFog(null)
-
-    this.documentRenderer.startLoop(() => {
-      this.worldRenderer?.render()
-    })
+    this.frameRequest = requestAnimationFrame(this.tick)
   }
 
   updateCamera(pos: Vec3 | null, yaw: number, pitch: number, options?: UpdateCameraOptions): void {
-    this.worldRenderer?.updateCamera(pos, yaw, pitch, options)
+    this.worldRenderer?.setFirstPersonCamera(pos, yaw, pitch, options)
   }
 
   setRendering(rendering: boolean): void {
-    if (rendering === this.rendering) return
     this.rendering = rendering
-    if (rendering) this.documentRenderer?.startLoop()
-    else this.documentRenderer?.stopLoop()
+    if (this.worldRenderer) this.worldRenderer.renderingActive = rendering
   }
 
   getDebugOverlay(): { left?: Record<string, string>; right?: Record<string, string> } {
@@ -178,26 +164,27 @@ class WebGPUBackend implements GraphicsBackend {
     const s = dr.stats
     return {
       left: {
-        backend: 'WebGPU (GPU-driven)',
-        adapter: dr.support?.supported ? `${dr.support.adapterInfo.vendor} ${dr.support.adapterInfo.architecture}` : 'unknown',
-        visibleFaces: s.visibleFaces.toLocaleString(),
-        usedFaces: `${s.usedFaces.toLocaleString()} / ${s.capacityFaces.toLocaleString()}`,
-        sections: String(s.sectionCount),
-        cpuFrame: `${s.cpuFrameMs.toFixed(2)} ms`,
-        uploads: s.uploadsPending ? 'pending' : 'idle',
-        legacy: s.legacy ? `${s.legacy.visibleQuads.toLocaleString()} quads / ${s.legacy.sectionCount} sections` : 'disabled',
-        transparent: s.blend ? `${s.blend.visibleQuads.toLocaleString()} quads / ${s.blend.sectionCount} sections` : 'disabled'
+        Renderer: `WebGPU ${dr.support.adapterInfo.vendor} ${dr.support.adapterInfo.architecture}`,
+        'GPU faces': `${(s.visibleFaces / 1e6).toFixed(2)}M visible / ${(s.usedFaces / 1e6).toFixed(2)}M (cap ${(s.capacityFaces / 1e6).toFixed(1)}M)`,
+        'GPU quads': `${(s.visibleQuads / 1e3).toFixed(0)}k / ${(s.usedQuads / 1e3).toFixed(0)}k, blend ${(s.visibleBlendQuads / 1e3).toFixed(0)}k / ${(s.usedBlendQuads / 1e3).toFixed(0)}k`,
+        'GPU frame CPU': `${s.cpuFrameMs.toFixed(2)} ms${s.uploadsPending ? ' (uploading)' : ''}`,
+        'Geo Memory': `${(dr.gpuBytes / 1024 / 1024).toFixed(0)} MB`
       }
     }
   }
 
   disconnect(): void {
+    if (this.frameRequest !== undefined) cancelAnimationFrame(this.frameRequest)
+    this.frameRequest = undefined
     globalThis.removeEventListener('resize', this.resize)
-    this.worldRenderer?.worldStop()
+    this.worldRenderer?.destroy()
     this.worldRenderer = undefined
+    this.methods = undefined
     this.documentRenderer?.dispose()
     this.documentRenderer = undefined
-    this.canvas.remove()
+    this.canvas?.remove()
+    this.canvas = undefined
+    if ((globalThis as any).world instanceof WorldRendererWebGPU) (globalThis as any).world = undefined
   }
 }
 
@@ -208,16 +195,12 @@ const createGraphicsBackendWebGPU: GraphicsBackendLoader = async (initOptions: G
     initOptions.callbacks.displayCriticalError(error)
     throw error
   }
-  // Opt in to non-full-block geometry via rendererSpecificSettings:
-  //   viewer.loadBackend(createGraphicsBackendWebGPU)  // cubes only (default)
-  //   ... rendererSpecificSettings: { enableLegacyGeometry: true }
-  const settings = initOptions.rendererSpecificSettings as any
-  return new WebGPUBackend(initOptions, undefined, Boolean(settings?.enableLegacyGeometry), Boolean(settings?.enableTransparency))
+  return new WebGPUBackend(initOptions)
 }
 
 createGraphicsBackendWebGPU.id = 'webgpu'
 createGraphicsBackendWebGPU.displayName = 'WebGPU (GPU-driven)'
-createGraphicsBackendWebGPU.description = 'Compute-culled world geometry rendered as a single indirect draw. Requires WebGPU.'
+createGraphicsBackendWebGPU.description = 'World geometry culled on the GPU and drawn with indirect draws. Requires WebGPU.'
 
 export default createGraphicsBackendWebGPU
 export { createGraphicsBackendWebGPU, WebGPUBackend }

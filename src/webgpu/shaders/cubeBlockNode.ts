@@ -6,8 +6,8 @@
  *  - Face words are read from a **storage buffer** as `uvec4` (interleaved, exactly the
  *    layout the mesher already emits) instead of 4 planar instanced attributes. The
  *    WebGL path de-interleaves on the CPU; here we upload the mesher output as-is.
- *  - The instance index is an indirection through `visibleFaces`, a compacted list
- *    produced by the culling compute pass, so the draw is a single `drawIndirect`.
+ *  - Faces come through `visibleFaces`, the list the cull compute pass writes, and are drawn
+ *    with one indexed indirect draw in chunks (see `cullCompute.ts`).
  *  - Geometry/UV tables are imported from `faceTables.ts` rather than duplicated as
  *    GLSL literals.
  *
@@ -40,19 +40,16 @@ import {
   abs,
   clamp,
   pow,
-  exp,
   smoothstep,
-  fract,
-  log2
+  fract
 } from 'three/tsl'
 
 import { WORD0, WORD1, WORD2, WORD3 } from '../../three/shaders/cubeBlockShader'
-import { FACE_BASE, FACE_DU, FACE_DV, FACE_NORMAL, VI_NORMAL, VI_FLIPPED } from './faceTables'
+import { FACE_BASE, FACE_DU, FACE_DV, FACE_NORMAL } from './faceTables'
 import { faceUvTsl } from './faceUvTsl'
 import { storageTyped, ivec2n } from './tslCompat'
+import { DRAW_CHUNK_QUADS, VISIBLE_SENTINEL } from '../cullCompute'
 import { DEFAULT_LIGHTMAP_PARAMS, type BlockLightmapParams } from '../../lib/blockEntityLighting'
-
-export const VERTICES_PER_FACE = 6
 
 /** Uniforms mirrored from the GLSL material, exposed for the renderer to drive. */
 export type CubeBlockUniforms = ReturnType<typeof createCubeBlockUniforms>
@@ -87,14 +84,6 @@ function selectVec3(table: readonly (readonly [number, number, number])[], idx: 
   return node
 }
 
-function selectInt(table: readonly number[], idx: any) {
-  let node: any = int(table[table.length - 1])
-  for (let i = table.length - 2; i >= 0; i--) {
-    node = select(idx.equal(int(i)), int(table[i]), node)
-  }
-  return node
-}
-
 /** Mirrors `applyLightmap` in blockEntityLighting.ts / APPLY_LIGHTMAP_GLSL. */
 const applyLightmapTsl = (L: any, u: CubeBlockUniforms) => {
   const curved = L.div(float(4).sub(L.mul(3)))
@@ -117,11 +106,25 @@ const sideShadingTsl = (faceId: any, theme: any, cardinal: any) => {
 export type CubeBlockNodeResources = {
   /** Interleaved uvec4 face words, one per face slot. */
   faceWords: THREE.StorageBufferAttribute
-  /** Compacted visible face indices written by the culling compute pass. */
+  /** Visible face slots written by the cull pass, sentinel-padded to whole draw chunks. */
   visibleFaces: THREE.StorageBufferAttribute
   atlas: THREE.Texture
   tintPalette: THREE.Texture
 }
+
+/**
+ * Corner (vi, 0..3) for each slot of the shared [0,1,2, 2,1,3] quad pattern, per face mode:
+ *   0 normal, 1 reversed winding (SOUTH/NORTH), 2 flipped diagonal (AO), 3 flipped + reversed.
+ * Gives the same triangles as VI_NORMAL / VI_FLIPPED and the corner 1<->2 swap of the GLSL
+ * shader. Packed 2 bits per entry into one constant.
+ */
+const CORNER_PERMUTATIONS = [
+  [0, 1, 2, 3],
+  [0, 2, 1, 3],
+  [1, 3, 0, 2],
+  [2, 3, 0, 1]
+] as const
+const CORNER_PERMUTATION_BITS = CORNER_PERMUTATIONS.flat().reduce<number>((bits, corner, i) => (bits | (corner << (i * 2))) >>> 0, 0)
 
 export function createCubeBlockNodeMaterial(res: CubeBlockNodeResources, u: CubeBlockUniforms = createCubeBlockUniforms()) {
   const material = new THREE.NodeMaterial()
@@ -141,34 +144,30 @@ export function createCubeBlockNodeMaterial(res: CubeBlockNodeResources, u: Cube
   const vFaceId = int(0).toVar('vFaceId').toVarying()
 
   material.vertexNode = Fn(() => {
-    // Indirection: instanceIndex addresses the compacted visible list, not the raw buffer.
-    const faceSlot = visibleBuf.element(instanceIndex).toVar()
-    const w = faceWordsBuf.element(faceSlot).toVar()
+    // one instance = one chunk of the visible list, 4 indexed corners per face
+    const listIndex = uint(instanceIndex)
+      .mul(uint(DRAW_CHUNK_QUADS))
+      .add(uint(vertexIndex).shiftRight(uint(2)))
+      .toVar()
+    const listed = visibleBuf.element(listIndex).toVar()
+    const live = listed.notEqual(uint(VISIBLE_SENTINEL)).toVar()
+    const w = faceWordsBuf.element(select(live, listed, uint(0))).toVar()
     const w0 = w.x.toVar()
     const w1 = w.y.toVar()
     const w2 = w.z.toVar()
     const w3 = w.w.toVar()
 
-    // 6 non-indexed verts per face instance (2 triangles).
-    const viTotal = int(vertexIndex).mod(int(VERTICES_PER_FACE)).toVar()
-    const triangle = viTotal.div(int(3)).toVar()
-    const corner = viTotal.sub(triangle.mul(int(3))).toVar()
-
     const faceId = w0.shiftRight(uint(WORD0.FACE_SHIFT)).bitAnd(uint(0x7)).toVar()
     const faceIdI = int(faceId).toVar()
     const diagonalFlag = w2.shiftRight(uint(WORD2.DIAGONAL_FLAG_SHIFT)).bitAnd(uint(0x1)).toVar()
-
-    // SOUTH/NORTH need reversed winding for FrontSide culling: swap corner 1 <-> 2.
-    const effCorner = corner.toVar()
-    If(faceIdI.equal(int(4)).or(faceIdI.equal(int(5))), () => {
-      If(corner.equal(int(1)), () => {
-        effCorner.assign(int(2))
-      }).ElseIf(corner.equal(int(2)), () => {
-        effCorner.assign(int(1))
-      })
-    })
-    const effViTotal = triangle.mul(int(3)).add(effCorner).toVar()
-    const vi: any = int(select(diagonalFlag.equal(uint(0)), selectInt(VI_NORMAL, effViTotal), selectInt(VI_FLIPPED, effViTotal))).toVar()
+    const reversed = select(faceIdI.equal(int(4)).or(faceIdI.equal(int(5))), uint(1), uint(0))
+    const permutation = diagonalFlag.mul(uint(2)).add(reversed)
+    const slot = uint(vertexIndex).bitAnd(uint(3))
+    const viU = uint(CORNER_PERMUTATION_BITS)
+      .shiftRight(permutation.mul(uint(4)).add(slot).mul(uint(2)))
+      .bitAnd(uint(3))
+      .toVar()
+    const vi: any = int(viU).toVar()
 
     const u01 = float(vi.bitAnd(int(1))).toVar()
     const v01 = float(vi.shiftRight(int(1)).bitAnd(int(1))).toVar()
@@ -179,12 +178,12 @@ export function createCubeBlockNodeMaterial(res: CubeBlockNodeResources, u: Cube
     const lz = w0.shiftRight(uint(WORD0.LZ_SHIFT)).bitAnd(uint(0xf))
     const tint = w0.shiftRight(uint(WORD0.TINT_SHIFT)).bitAnd(uint(0xff))
 
-    const aoShift = uint(WORD0.AO_SHIFT).add(uint(vi).mul(uint(WORD0.AO_BITS_PER_CORNER)))
+    const aoShift = uint(WORD0.AO_SHIFT).add(viU.mul(uint(WORD0.AO_BITS_PER_CORNER)))
     const aoLevel = w0.shiftRight(aoShift).bitAnd(uint(0x3))
     vAo.assign(float(aoLevel).add(1).div(4))
 
     // --- word1: per-corner sky (high nibble) + block (low nibble) light ---
-    const lightRaw = w1.shiftRight(uint(vi).mul(uint(WORD1.LIGHT_BITS_PER_CORNER))).bitAnd(uint(0xff))
+    const lightRaw = w1.shiftRight(viU.mul(uint(WORD1.LIGHT_BITS_PER_CORNER))).bitAnd(uint(0xff))
     vSkyLight.assign(float(lightRaw.shiftRight(uint(4)).bitAnd(uint(0xf))).div(15))
     vBlockLight.assign(float(lightRaw.bitAnd(uint(0xf))).div(15))
 
@@ -204,7 +203,9 @@ export function createCubeBlockNodeMaterial(res: CubeBlockNodeResources, u: Cube
     vUv.assign(uv)
 
     // --- Position: section base (x16) + face quad + block-local, all camera-relative ---
-    const sX = int(w3.bitAnd(uint(0xffff)).bitOr(w2.shiftRight(uint(WORD2.SECTION_X_HI_SHIFT)).bitAnd(uint(0x3f)).shiftLeft(uint(16)))).sub(int(WORD3.SECTION_BIAS))
+    const sX = int(w3.bitAnd(uint(0xffff)).bitOr(w2.shiftRight(uint(WORD2.SECTION_X_HI_SHIFT)).bitAnd(uint(0x3f)).shiftLeft(uint(16)))).sub(
+      int(WORD3.SECTION_BIAS)
+    )
     const sZ = int(
       w3
         .shiftRight(uint(16))
@@ -226,9 +227,9 @@ export function createCubeBlockNodeMaterial(res: CubeBlockNodeResources, u: Cube
     const mvPosition = modelViewMatrix.mul(vec4(relativePos, 1))
     vFogDepth.assign(mvPosition.z.negate())
 
-    // Empty-slot sentinel: push offscreen rather than discarding, matching the GLSL path.
+    // sentinel (past this frame's visible count): all corners on one point outside the clip volume
     const clip = cameraProjectionMatrix.mul(mvPosition).toVar()
-    If(w2.shiftRight(uint(WORD2.EMPTY_SHIFT)).bitAnd(uint(0x1)).notEqual(uint(0)), () => {
+    If(live.not(), () => {
       clip.assign(vec4(2, 2, 2, 1))
     })
     return clip
