@@ -209,7 +209,8 @@ export class DocumentRendererGPU {
     let uploadsPending = false
     for (const pass of this.passes) uploadsPending = pass.prepare() || uploadsPending
 
-    this.camera.updateMatrixWorld()
+    // the camera sits in a container (yaw / pitch / roll) inside the scene: parents first
+    this.camera.updateWorldMatrix(true, false)
     updateFrustumPlanes(this.frustumPlanes, this.camera, (this.camera as any).reversedDepth === true)
     for (const pass of this.passes) pass.cullAndFinalize()
     this.renderer.render(this.scene, this.camera)

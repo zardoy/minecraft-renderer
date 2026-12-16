@@ -1804,7 +1804,7 @@ export class WorldRendererThree extends WorldRendererCommon {
     this.fireworks.dispose()
   }
 
-  shouldObjectVisible(object: THREE.Object3D) {
+  shouldObjectVisible(object: THREE.Object3D): boolean {
     // Get chunk coordinates - use world coords from userData if available, otherwise convert from scene coords
     const CHUNK_SIZE = 16
     const sectionHeight = this.getSectionHeight()

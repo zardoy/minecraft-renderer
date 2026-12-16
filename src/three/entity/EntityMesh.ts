@@ -9,7 +9,8 @@ import spectralArrowTexture from 'mc-assets/dist/other-textures/1.21.2/entity/pr
 import tippedArrowTexture from 'mc-assets/dist/other-textures/1.21.2/entity/projectiles/tipped_arrow.png'
 import { loadNearestFilterTexture, loadTexture } from '../threeJsUtils'
 import { createEntityMaterial } from './entityMaterials'
-import { WorldRendererThree } from '../worldRendererThree'
+import type { WorldRendererThree } from '../worldRendererThree'
+import type { Entities } from '../entities'
 import entities from './entities.json'
 import { externalModels } from './objModels'
 import externalTexturesJson from './externalTextures.json'
@@ -17,6 +18,9 @@ import { createAnimatedObject } from './gltfAnimationUtils'
 import { BOAT_OBJ_OFFSET_Y } from './boatRenderSetup'
 import { VANILLA_117_HORSE_ENTITY_SCALES } from './horseEntityScale'
 import { createHorseHeadRig } from './horseHeadAnimation'
+
+/** The world renderer members entity models read (block textures, the entity registry). */
+export type EntityMeshHost = Pick<WorldRendererThree, 'material' | 'resourcesManager'> & { entities: Pick<Entities, 'onEntityMeshReady'> }
 
 interface ElemFace {
   dir: [number, number, number]
@@ -254,7 +258,7 @@ function addCube(
 }
 
 export function getMesh(
-  worldRenderer: WorldRendererThree | undefined,
+  worldRenderer: EntityMeshHost | undefined,
   texture: string,
   jsonModel: JsonModel,
   overrides: EntityOverrides = {},
@@ -479,7 +483,7 @@ export class EntityMesh {
   animations?: THREE.AnimationClip[]
   private animationControllers: Array<ReturnType<typeof createAnimatedObject>> = []
 
-  constructor(version: string, type: string, worldRenderer?: WorldRendererThree, overrides: EntityOverrides = {}, debugFlags: EntityDebugFlags = {}) {
+  constructor(version: string, type: string, worldRenderer?: EntityMeshHost, overrides: EntityOverrides = {}, debugFlags: EntityDebugFlags = {}) {
     const originalType = type
     const mappedValue = getEntityMapping(type)
     if (mappedValue) {

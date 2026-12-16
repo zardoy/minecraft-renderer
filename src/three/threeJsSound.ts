@@ -1,11 +1,14 @@
 import * as THREE from 'three'
-import { WorldRendererThree } from './worldRendererThree'
+import type { WorldRendererThree } from './worldRendererThree'
 import { SoundSystem } from '../graphicsBackend/types'
 import { applyVanillaLinearPanner, computePositionalAudioParams, DEFAULT_ATTENUATION_DISTANCE, setPannerPositionImmediate } from './positionalAudioAttenuation'
 
 const _pannerPosition = /*@__PURE__*/ new THREE.Vector3()
 const _pannerQuaternion = /*@__PURE__*/ new THREE.Quaternion()
 const _pannerScale = /*@__PURE__*/ new THREE.Vector3()
+
+/** What positional sounds need from the world renderer: the camera to hear from and the scene origin to place sounds in. */
+export type ThreeJsSoundHost = Pick<WorldRendererThree, 'camera' | 'cameraWorldPos' | 'sceneOrigin' | 'onWorldSwitched' | 'onReactiveConfigUpdated'>
 
 export class ThreeJsSound implements SoundSystem {
   audioListener: THREE.AudioListener | undefined
@@ -15,7 +18,7 @@ export class ThreeJsSound implements SoundSystem {
   private readonly soundVolumes = new Map<THREE.PositionalAudio, number>()
   baseVolume = 1
 
-  constructor(public worldRenderer: WorldRendererThree) {
+  constructor(public worldRenderer: ThreeJsSoundHost) {
     worldRenderer.onWorldSwitched.push(() => {
       this.stopAll()
     })

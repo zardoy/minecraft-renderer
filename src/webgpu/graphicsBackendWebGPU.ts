@@ -3,12 +3,14 @@
  *
  * Registers through the same `GraphicsBackendLoader` seam as the three.js backends, so the app can
  * select it at runtime. Renders the world geometry (full blocks, other block shapes, water and
- * glass) with GPU culling and indirect draws (see `documentRendererGPU.ts`). Not ported yet:
- * entities, sky, hand, particles, block break, section fade, smart cull.
+ * glass) with GPU culling and indirect draws (see `documentRendererGPU.ts`), plus entities and
+ * positional sound through the three.js modules. Not ported yet: sky, hand, particles, block break,
+ * cursor box, section fade, smart cull.
  */
 
 import { Vec3 } from 'vec3'
 import * as THREE from 'three/webgpu'
+import * as tween from '@tweenjs/tween.js'
 
 import type { GraphicsBackend, GraphicsBackendLoader, GraphicsInitOptions, DisplayWorldOptions } from '../graphicsBackend'
 import type { UpdateCameraOptions } from '../graphicsBackend/types'
@@ -55,6 +57,17 @@ function createBackendMethods(world: WorldRendererWebGPU) {
     getBlockInfo: world.getBlockInfo.bind(world),
     updateCustomBlock: world.updateCustomBlock.bind(world),
     downloadMesherLog: world.downloadMesherLog.bind(world),
+    // entities are the three.js Entities module running in the WebGPU scene
+    updateMap: world.entities.updateMap.bind(world.entities),
+    playEntityAnimation: world.entities.playAnimation.bind(world.entities),
+    damageEntity: world.entities.handleDamageEvent.bind(world.entities),
+    updatePlayerSkin: world.entities.updatePlayerSkin.bind(world.entities),
+    setPlayerVoiceState: world.entities.setPlayerVoiceState.bind(world.entities),
+    applyTemporaryPlayerSkinOverride: world.entities.applyTemporaryPlayerSkinOverride.bind(world.entities),
+    updateEntityModel: world.entities.updateEntityModel.bind(world.entities),
+    playEntityModelAnimation: world.entities.playEntityModelAnimation.bind(world.entities),
+    shakeFromDamage: world.cameraShake.shakeFromDamage.bind(world.cameraShake),
+    changeHandSwingingState: world.changeHandSwingingState.bind(world),
     reloadWorld() {},
     setSectionTrace(enabled: boolean) {
       setSectionTraceEnabled(enabled)
@@ -107,11 +120,18 @@ class WebGPUBackend implements GraphicsBackend {
   private readonly tick = (): void => {
     this.frameRequest = requestAnimationFrame(this.tick)
     if (!this.rendering || !this.worldRenderer?.active) return
+    // entity movement and damage tints run on the global tween group (the WebGL backend updates it the same way)
+    tween.update()
     this.worldRenderer.render()
   }
 
   get backendMethods() {
     return this.methods
+  }
+
+  /** Positional world sounds (the client plays every block / entity sound through this). */
+  get soundSystem() {
+    return this.worldRenderer?.soundSystem
   }
 
   async startMenuBackground(): Promise<void> {

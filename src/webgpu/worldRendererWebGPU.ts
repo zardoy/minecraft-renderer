@@ -6,6 +6,11 @@
  * WebGPU-specific members live here: installing mesher output into the GPU buffers, the camera and
  * the per-frame uniforms (sky level, fog).
  *
+ * Entities and positional sound are the three.js modules (`Entities`, `ThreeJsSound`, `CameraShake`)
+ * running on this renderer: `three` and `three/webgpu` share one core, so their objects go into
+ * the WebGPU scene as they are and WebGPURenderer draws their standard materials. This class
+ * provides the few world renderer members they read (`EntitiesHost` and friends).
+ *
  * `outputFormat` is deliberately `'threeJs'`, not `'webgpu'`: `GlobalLegacyBufferGPU` consumes the
  * threeJs shape (positions / colors / skyLights / blockLights / uvs / indices) and the shader-cube
  * words are identical either way.
@@ -18,9 +23,19 @@ import { WorldRendererCommon } from '../lib/worldrendererCommon'
 import type { GraphicsInitOptions, DisplayWorldOptions } from '../graphicsBackend'
 import type { UpdateCameraOptions } from '../graphicsBackend/types'
 import { getCameraMovementTweenDurationMs, shouldRestartCameraPositionTween, type CameraMovementMode } from '../three/entity/interpolationPolicy'
+import { resolveEntityHeadPose } from '../three/entity/entityHeadPose'
 import type { MesherGeometryOutput } from '../mesher-shared/shared'
 import { calculateSkyLightSimple } from '../lib/skyLight'
+import { DEFAULT_LIGHTMAP_PARAMS } from '../lib/blockEntityLighting'
 import { sectionTrace, noteInstalledSignature } from '../lib/sectionTrace'
+import { EntityLightController } from '../lighting/entity/entityLightController'
+import { SceneOrigin } from '../three/sceneOrigin'
+import { CameraShake } from '../three/cameraShake'
+import { Entities } from '../three/entities'
+import { ThreeJsSound } from '../three/threeJsSound'
+import { getItemUv } from '../three/appShared'
+import { loadThreeJsTextureFromBitmap } from '../three/threeJsUtils'
+import type { ItemSpecificContextProperties } from '../playerState/types'
 import { DocumentRendererGPU, type FrameStats } from './documentRendererGPU'
 import type { GlobalLegacyBufferGPU, LegacySectionGeometry } from './globalLegacyBufferGPU'
 
@@ -74,6 +89,9 @@ function feedQuadBuffer(
   if (!buffer.addSection(key, geo, sx, sy, sz)) buffer.removeSection(key)
 }
 
+/** Physically based lights since three r155: the WebGL renderer scales its legacy intensities by π, same here. */
+const LEGACY_TO_PHYSICAL_LIGHT = Math.PI
+
 export class WorldRendererWebGPU extends WorldRendererCommon {
   outputFormat = 'threeJs' as const
 
@@ -83,6 +101,27 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   private readonly _cameraOriginFrac = new THREE.Vector3()
   private readonly _fogColor = new THREE.Color()
   private readonly backgroundColor = new THREE.Color(0.47, 0.65, 1)
+
+  // --- what the three.js entity, sound and camera modules read (see EntitiesHost) ---
+  /** The WebGPU scene: world passes, entities, the camera rig. Scene coordinates are relative to `sceneOrigin` (the camera). */
+  readonly scene: THREE.Scene
+  readonly sceneOrigin: SceneOrigin
+  /** Yaw, pitch and roll go on the container (CameraShake); view bobbing and the third-person offset on the camera inside it. */
+  readonly cameraContainer = new THREE.Object3D()
+  readonly cameraGroupVr: THREE.Object3D | undefined = undefined
+  readonly cameraShake: CameraShake
+  /** Per-frame callbacks (CameraShake), called with the frame time in seconds. */
+  readonly onRender: Array<(deltaTime: number) => void> = []
+  /** Block models of held items and item frames: vertex colours over the blocks atlas, like the WebGL renderer's world material. */
+  readonly material = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, alphaTest: 0.1 })
+  itemsTexture!: THREE.Texture
+  readonly entityLightController: EntityLightController
+  readonly entities: Entities
+  readonly ambientLight = new THREE.AmbientLight(0xcc_cc_cc, LEGACY_TO_PHYSICAL_LIGHT)
+  readonly directionalLight = new THREE.DirectionalLight(0xff_ff_ff, 0.5 * LEGACY_TO_PHYSICAL_LIGHT)
+  private skyLevel = 1
+  private lastRenderTime = 0
+  private readonly _cameraPos = new THREE.Vector3()
 
   constructor(
     public documentRenderer: DocumentRendererGPU,
@@ -96,9 +135,102 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
       ? `WebGPU (${this.documentRenderer.support.adapterInfo.vendor} ${this.documentRenderer.support.adapterInfo.architecture})`
       : 'WebGPU'
 
-    this.documentRenderer.scene.background = this.backgroundColor
+    this.scene = this.documentRenderer.scene
+    this.scene.background = this.backgroundColor
+    this.sceneOrigin = new SceneOrigin(this.scene)
+    this.cameraContainer.add(this.documentRenderer.camera)
+    this.scene.add(this.cameraContainer)
+    this.scene.add(this.ambientLight)
+    this.directionalLight.position.set(1, 1, 0.5).normalize()
+    this.scene.add(this.directionalLight)
+
+    this.cameraShake = new CameraShake(this, this.onRender)
+    this.entityLightController = new EntityLightController({
+      getLight: (x, y, z) => this.rendererLightCache.getLight(x, y, z),
+      getSkyLevel: () => this.skyLevel,
+      getLightmapParams: () => DEFAULT_LIGHTMAP_PARAMS,
+      getColumnRevision: (cx, cz) => this.rendererLightCache.getColumnRevision(cx, cz),
+      getGlobalRevision: () => this.rendererLightCache.getGlobalRevision(),
+      lightingEnabled: () => this.worldRendererConfig.enableLighting !== false && this.worldRendererConfig.enableEntityLighting !== false
+    })
+    this.entities = new Entities(this, (globalThis as any).mcData)
+    this.soundSystem = new ThreeJsSound(this)
+
     this.syncSkyLevelFromTime(this.timeOfTheDay)
     void this.init()
+  }
+
+  get camera(): THREE.PerspectiveCamera {
+    return this.documentRenderer.camera
+  }
+
+  get cameraObject(): THREE.Object3D {
+    return this.cameraGroupVr ?? this.cameraContainer
+  }
+
+  getCameraPosition(target?: THREE.Vector3): THREE.Vector3 {
+    return (target ?? this._cameraPos).set(this.cameraWorldPos.x, this.cameraWorldPos.y, this.cameraWorldPos.z)
+  }
+
+  getItemRenderData(item: Record<string, any>, specificProps: ItemSpecificContextProperties) {
+    return getItemUv(item, specificProps, this.resourcesManager, this.playerStateReactive)
+  }
+
+  /** Entities farther than the near ring show only over terrain that is meshed (no mobs floating over unloaded holes). */
+  shouldObjectVisible(object: THREE.Object3D): boolean {
+    const world = this.sceneOrigin.getWorldPosition(object) ?? {
+      x: this.sceneOrigin.toWorldX(object.position.x),
+      y: this.sceneOrigin.toWorldY(object.position.y),
+      z: this.sceneOrigin.toWorldZ(object.position.z)
+    }
+    return !!this.finishedChunks[`${Math.floor(world.x / 16) * 16},${Math.floor(world.z / 16) * 16}`]
+  }
+
+  /** No occlusion culling on this backend: every entity in range is a candidate. */
+  isPositionOcclusionVisible(_worldX: number, _worldY: number, _worldZ: number): boolean {
+    return true
+  }
+
+  /** Atlases for entity item / block models; the world shaders keep sampling the backend's own atlas copy. */
+  override async updateAssetsData(): Promise<void> {
+    const resources = this.resourcesManager.currentResources
+    if (resources?.blocksAtlasImage) {
+      const previous = this.material.map
+      const blocks = loadThreeJsTextureFromBitmap(resources.blocksAtlasImage)
+      blocks.flipY = false
+      blocks.generateMipmaps = false
+      blocks.needsUpdate = true
+      this.material.map = blocks
+      this.material.needsUpdate = true
+      previous?.dispose()
+    }
+    if (resources?.itemsAtlasImage) {
+      const previous = this.itemsTexture as THREE.Texture | undefined
+      const items = loadThreeJsTextureFromBitmap(resources.itemsAtlasImage)
+      items.flipY = false
+      items.needsUpdate = true
+      this.itemsTexture = items
+      previous?.dispose()
+    }
+    await super.updateAssetsData()
+  }
+
+  override updateEntity(e: any, isPosUpdate = false): void {
+    const headPose = resolveEntityHeadPose(e)
+    const overrides = { rotation: { head: { x: headPose.pitch, y: headPose.headYaw, z: 0 } } }
+    if (isPosUpdate) {
+      this.entities.updateEntityPosition(e, false, overrides, e.headRotationOnly === true)
+    } else {
+      this.entities.update(e, overrides)
+    }
+  }
+
+  updatePlayerEntity(e: any): void {
+    this.entities.handlePlayerEntity(e)
+  }
+
+  changeHandSwingingState(_isAnimationPlaying: boolean, _isLeft = false): void {
+    // the first-person hand is not drawn by this backend yet
   }
 
   handleWorkerMessage(data: GeometryMessage): void {
@@ -191,7 +323,11 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
         if (this.cameraTweenMs === 0) this.placeCamera(target.x, target.y, target.z)
       }
     }
-    this.documentRenderer.camera.rotation.set(pitch, yaw, 0, 'ZYX')
+    // yaw / pitch (+ damage roll, bobbing) go through CameraShake onto the camera container
+    this.cameraShake.setBaseRotation(pitch, yaw)
+    // first person only for now: clear any offset left on the camera inside the container (x/y belong to bobbing)
+    this.camera.position.z = 0
+    this.camera.rotation.set(0, 0, 0)
   }
 
   private cameraTarget: { x: number; y: number; z: number } | null = null
@@ -220,7 +356,9 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this._originDelta.set(0, 0, 0)
     this._cameraOriginFrac.set(x - sxi * 16, y - syi * 16, z - szi * 16)
     this.documentRenderer.setCameraOrigin(this._sectionOriginRel, this._originDelta, this._cameraOriginFrac)
-    this.documentRenderer.camera.position.set(0, 0, 0)
+    // entities, sounds: scene coordinates are relative to the camera, same as the world passes
+    this.sceneOrigin.update(x, y, z)
+    this.cameraContainer.position.set(0, 0, 0)
   }
 
   timeUpdated(newTime: number): void {
@@ -229,6 +367,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
 
   private syncSkyLevelFromTime(timeOfDay: number): void {
     const skyLevel = calculateSkyLightSimple(timeOfDay) / 15
+    this.skyLevel = skyLevel
     this.documentRenderer.setSkyLevel(skyLevel)
     // Sky / fog colour follows the same daylight factor until the skybox is ported.
     const day = Math.max(0, Math.min(1, (skyLevel - 0.25) / 0.75))
@@ -239,7 +378,11 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   render(): void {
     this.currentRenderedFrames++
     const start = performance.now()
+    const deltaTime = this.lastRenderTime > 0 ? Math.min(Math.max((start - this.lastRenderTime) / 1000, 0), 0.1) : 1 / 60
+    this.lastRenderTime = start
     this.advanceCamera(start)
+    this.entities.render()
+    for (const onRender of this.onRender) onRender(deltaTime)
 
     const config = this.displayOptions.inWorldRenderingConfig
     const camera = this.documentRenderer.camera
@@ -273,15 +416,13 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     // Chunk-border debug geometry is not ported to the WebGPU backend yet.
   }
 
-  updatePlayerEntity(_e: any): void {
-    // Entities are not rendered by this backend yet.
-  }
-
   worldStop(): void {
+    this.entities.clear()
     this.documentRenderer.clearWorld()
   }
 
   destroy(): void {
+    this.entities.clear()
     super.destroy()
     this.documentRenderer.clearWorld()
   }

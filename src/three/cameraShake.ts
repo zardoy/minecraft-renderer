@@ -1,6 +1,9 @@
 import * as THREE from 'three'
 import { computeCameraBob, type CameraBobInput } from '../lib/cameraBobbing'
-import { WorldRendererThree } from './worldRendererThree'
+import type { WorldRendererThree } from './worldRendererThree'
+
+/** The camera rig CameraShake turns: the container gets yaw, pitch and roll, the camera inside it the view bobbing offset. */
+export type CameraShakeHost = Pick<WorldRendererThree, 'cameraObject' | 'cameraGroupVr' | 'camera' | 'playerStateUtils' | 'playerStateReactive'>
 
 export class CameraShake {
   private rollAngle = 0
@@ -20,7 +23,7 @@ export class CameraShake {
   }
 
   constructor(
-    public worldRenderer: WorldRendererThree,
+    public worldRenderer: CameraShakeHost,
     public onRenderCallbacks: Array<(deltaTime: number) => void>
   ) {
     onRenderCallbacks.push(() => {
