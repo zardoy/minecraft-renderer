@@ -110,7 +110,7 @@ export class GlobalBlockBufferGPU {
   private readonly dirtyFaces = new DirtyRanges(4096)
   private readonly dirtyMeta = new DirtyRanges(64)
   /** Reused destination for the direction sort, so uploads don't allocate per section. */
-  private sortScratch: Uint32Array<ArrayBufferLike> = new Uint32Array(0)
+  private sortScratch: Uint32Array = new Uint32Array(0)
 
   constructor(opts: GlobalBlockBufferGPUOptions = {}) {
     this.maxCapacityFaces = opts.maxCapacityFaces ?? Number.POSITIVE_INFINITY

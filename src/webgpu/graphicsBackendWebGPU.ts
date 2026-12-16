@@ -16,6 +16,7 @@ import type { GraphicsBackend, GraphicsBackendLoader, GraphicsInitOptions, Displ
 import type { UpdateCameraOptions } from '../graphicsBackend/types'
 import type { FeedChunkPacketPayload } from '../worldView/types'
 import { setSectionTraceEnabled } from '../lib/sectionTrace'
+import { TopRightStats } from '../three/documentRenderer'
 import { DocumentRendererGPU } from './documentRendererGPU'
 import { detectWebGpuSupport } from './capabilities'
 import { WorldRendererWebGPU } from './worldRendererWebGPU'
@@ -108,6 +109,7 @@ class WebGPUBackend implements GraphicsBackend {
   private worldRenderer: WorldRendererWebGPU | undefined
   private methods: ReturnType<typeof createBackendMethods> | undefined
   private canvas: HTMLCanvasElement | undefined
+  private stats: TopRightStats | undefined
   private rendering = true
   private frameRequest: number | undefined
 
@@ -119,10 +121,14 @@ class WebGPUBackend implements GraphicsBackend {
 
   private readonly tick = (): void => {
     this.frameRequest = requestAnimationFrame(this.tick)
+    const { statsVisible } = this.initOptions.config
+    if (statsVisible !== undefined) this.stats?.setVisibility(statsVisible)
     if (!this.rendering || !this.worldRenderer?.active) return
+    this.stats?.markStart()
     // entity movement and damage tints run on the global tween group (the WebGL backend updates it the same way)
     tween.update()
     this.worldRenderer.render()
+    this.stats?.markEnd()
   }
 
   get backendMethods() {
@@ -154,6 +160,7 @@ class WebGPUBackend implements GraphicsBackend {
     canvas.id = 'viewer-canvas'
     document.body.append(canvas)
     this.canvas = canvas
+    this.stats = new TopRightStats(canvas, this.initOptions.config.statsVisible, { gpuPanel: false })
 
     const viewDistance = Number((options.worldView as any)?.viewDistance) || 8
     this.documentRenderer = await DocumentRendererGPU.create({ canvas, atlas, tintPalette, initialCapacityFaces: estimateFaces(viewDistance) })
@@ -202,6 +209,8 @@ class WebGPUBackend implements GraphicsBackend {
     this.methods = undefined
     this.documentRenderer?.dispose()
     this.documentRenderer = undefined
+    this.stats?.dispose()
+    this.stats = undefined
     this.canvas?.remove()
     this.canvas = undefined
     if ((globalThis as any).world instanceof WorldRendererWebGPU) (globalThis as any).world = undefined

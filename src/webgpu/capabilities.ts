@@ -39,13 +39,20 @@ export function detectWebGpuSupport(force = false): Promise<WebGpuSupport> {
   return cached
 }
 
+/**
+ * The few WebGPU members the probe reads, typed here: apps compile this file from source and may not have the WebGPU
+ * globals (`@webgpu/types`) in their TypeScript setup.
+ */
+type ProbedAdapter = { limits: Record<string, number>; features: Iterable<string>; info?: unknown }
+type ProbedGpu = { requestAdapter(options?: { powerPreference?: 'high-performance' | 'low-power' }): Promise<ProbedAdapter | null> }
+
 async function probe(): Promise<WebGpuSupport> {
-  const nav = globalThis.navigator as Navigator & { gpu?: GPU }
+  const nav = globalThis.navigator as unknown as { gpu?: ProbedGpu } | undefined
   if (!nav?.gpu) {
     return { supported: false, reason: 'navigator.gpu is unavailable (no WebGPU in this browser/context)' }
   }
 
-  let adapter: GPUAdapter | null = null
+  let adapter: ProbedAdapter | null = null
   try {
     adapter = await nav.gpu.requestAdapter({ powerPreference: 'high-performance' })
   } catch (err: any) {
