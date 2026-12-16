@@ -37,7 +37,7 @@ export class HandScene {
     return this.scene
   }
 
-  getViewerSize(renderer: THREE.WebGLRenderer): THREE.Vector2 {
+  getViewerSize(renderer: { getSize(target: THREE.Vector2): THREE.Vector2 }): THREE.Vector2 {
     return renderer.getSize(this.viewerSize)
   }
 

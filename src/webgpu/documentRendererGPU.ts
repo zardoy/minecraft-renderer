@@ -213,6 +213,8 @@ export class DocumentRendererGPU {
     this.camera.updateWorldMatrix(true, false)
     updateFrustumPlanes(this.frustumPlanes, this.camera, (this.camera as any).reversedDepth === true)
     for (const pass of this.passes) pass.cullAndFinalize()
+    // the hand pass after the world turns autoClear off; the world always starts from a cleared frame
+    this.renderer.autoClear = true
     this.renderer.render(this.scene, this.camera)
 
     this.frame++

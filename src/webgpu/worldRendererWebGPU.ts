@@ -33,6 +33,8 @@ import { SceneOrigin } from '../three/sceneOrigin'
 import { CameraShake } from '../three/cameraShake'
 import { Entities } from '../three/entities'
 import { ThreeJsSound } from '../three/threeJsSound'
+import { createHoldingBlock } from '../three/holdingBlockFactory'
+import type { IHoldingBlock } from '../three/holdingBlockTypes'
 import { getItemUv } from '../three/appShared'
 import { loadThreeJsTextureFromBitmap } from '../three/threeJsUtils'
 import type { ItemSpecificContextProperties } from '../playerState/types'
@@ -117,6 +119,9 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   itemsTexture!: THREE.Texture
   readonly entityLightController: EntityLightController
   readonly entities: Entities
+  /** First-person hand / held item, main and off hand (drawn after the world, over a cleared depth buffer). */
+  holdingBlock: IHoldingBlock
+  holdingBlockLeft: IHoldingBlock
   readonly ambientLight = new THREE.AmbientLight(0xcc_cc_cc, LEGACY_TO_PHYSICAL_LIGHT)
   readonly directionalLight = new THREE.DirectionalLight(0xff_ff_ff, 0.5 * LEGACY_TO_PHYSICAL_LIGHT)
   private skyLevel = 1
@@ -155,6 +160,14 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     })
     this.entities = new Entities(this, (globalThis as any).mcData)
     this.soundSystem = new ThreeJsSound(this)
+    this.holdingBlock = createHoldingBlock(this)
+    this.holdingBlockLeft = createHoldingBlock(this, true)
+    let currentHandRenderer = this.displayOptions.inWorldRenderingConfig.handRenderer
+    this.onReactiveConfigUpdated('handRenderer', value => {
+      if (value === currentHandRenderer) return
+      currentHandRenderer = value
+      this.replaceHands()
+    })
 
     this.syncSkyLevelFromTime(this.timeOfTheDay)
     void this.init()
@@ -213,6 +226,9 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
       previous?.dispose()
     }
     await super.updateAssetsData()
+    // held items are cut from the atlases above
+    this.readyHand(this.holdingBlock)
+    this.readyHand(this.holdingBlockLeft)
   }
 
   override updateEntity(e: any, isPosUpdate = false): void {
@@ -229,8 +245,35 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.entities.handlePlayerEntity(e)
   }
 
-  changeHandSwingingState(_isAnimationPlaying: boolean, _isLeft = false): void {
-    // the first-person hand is not drawn by this backend yet
+  changeHandSwingingState(isAnimationPlaying: boolean, isLeft = false): void {
+    const hand = isLeft ? this.holdingBlockLeft : this.holdingBlock
+    if (isAnimationPlaying) hand.startSwing()
+    else hand.stopSwing()
+  }
+
+  /** Hand renderer switched in the settings (vanilla / legacy): new hands, ready at once if the old ones were. */
+  private replaceHands(): void {
+    const wasReady = this.holdingBlock.ready
+    const wasReadyLeft = this.holdingBlockLeft.ready
+    this.holdingBlock.dispose()
+    this.holdingBlockLeft.dispose()
+    this.holdingBlock = createHoldingBlock(this)
+    this.holdingBlockLeft = createHoldingBlock(this, true)
+    if (wasReady) this.readyHand(this.holdingBlock)
+    if (wasReadyLeft) this.readyHand(this.holdingBlockLeft)
+  }
+
+  private readyHand(hand: IHoldingBlock): void {
+    hand.ready = true
+    hand.updateItem()
+  }
+
+  private renderHands(): void {
+    const config = this.displayOptions.inWorldRenderingConfig
+    if (!config.showHand || this.playerStateReactive.gameMode === 'spectator' || this.playerStateReactive.perspective !== 'first_person') return
+    const { renderer } = this.documentRenderer
+    this.holdingBlock.render(this.camera, renderer, this.ambientLight, this.directionalLight)
+    this.holdingBlockLeft.render(this.camera, renderer, this.ambientLight, this.directionalLight)
   }
 
   handleWorkerMessage(data: GeometryMessage): void {
@@ -397,6 +440,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.documentRenderer.setFog(this._fogColor, viewBlocks * 0.75, viewBlocks)
 
     this.documentRenderer.renderFrame()
+    this.renderHands()
 
     const totalTime = performance.now() - start
     this.renderTimeAvgCount++
@@ -423,6 +467,8 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
 
   destroy(): void {
     this.entities.clear()
+    this.holdingBlock.dispose()
+    this.holdingBlockLeft.dispose()
     super.destroy()
     this.documentRenderer.clearWorld()
   }

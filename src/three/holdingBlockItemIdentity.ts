@@ -1,7 +1,9 @@
 import type { HandItemBlock, ItemSpecificContextProperties } from '../playerState/types'
 import type { WorldRendererThree } from './worldRendererThree'
 
-export const getFirstPersonItemSpecificProps = (worldRenderer: WorldRendererThree): ItemSpecificContextProperties => ({
+type ItemIdentityHost = Pick<WorldRendererThree, 'playerStateReactive' | 'resourcesManager' | 'getItemRenderData'>
+
+export const getFirstPersonItemSpecificProps = (worldRenderer: ItemIdentityHost): ItemSpecificContextProperties => ({
   'minecraft:display_context': 'firstperson',
   'minecraft:use_duration': worldRenderer.playerStateReactive.itemUsageTicks,
   'minecraft:using_item': !!worldRenderer.playerStateReactive.itemUsageTicks
@@ -11,7 +13,7 @@ const getFirstPersonItemIdentityProps = (): ItemSpecificContextProperties => ({
   'minecraft:display_context': 'firstperson'
 })
 
-export const getHandItemRenderKey = (worldRenderer: WorldRendererThree, handItem?: HandItemBlock) => {
+export const getHandItemRenderKey = (worldRenderer: ItemIdentityHost, handItem?: HandItemBlock) => {
   if (!handItem) return 'empty'
   if (handItem.type === 'hand') return 'hand'
 
