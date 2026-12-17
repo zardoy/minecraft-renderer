@@ -41,7 +41,7 @@ import { storageTyped, node } from './shaders/tslCompat'
 export const CULL_WORKGROUP_SIZE = 64
 const FINALIZE_WORKGROUP_SIZE = 256
 
-/** Quads per draw instance: 65536 corner vertices, so the shared index buffer stays 16-bit. */
+/** Quads per draw instance (65536 corner vertices, indices 0..65535). */
 export const DRAW_CHUNK_QUADS = 16_384
 export const DRAW_CHUNK_INDICES = DRAW_CHUNK_QUADS * 6
 
@@ -71,9 +71,17 @@ export function createVisibleList(capacity: number): THREE.StorageBufferAttribut
   return new THREE.StorageBufferAttribute(new Uint32Array(size), 1)
 }
 
-/** Shared index buffer: DRAW_CHUNK_QUADS quads of [0,1,2, 2,1,3]. */
+/**
+ * Shared index buffer: DRAW_CHUNK_QUADS quads of [0,1,2, 2,1,3].
+ *
+ * 32-bit on purpose. three.js widens 16-bit index buffers to 32-bit on WebGPU and rewrites 0xFFFF
+ * to the 32-bit primitive-restart value, so the last corner of every chunk (index 65535) became
+ * 0xFFFFFFFF: the second triangle of the quad in the last slot of each full chunk was dropped
+ * (Safari, a one-frame hole) or stretched to the sentinel position (Chrome, a thin line to the top
+ * right). As a Uint32Array three uploads it unchanged.
+ */
 export function createChunkIndex(): THREE.BufferAttribute {
-  const indices = new Uint16Array(DRAW_CHUNK_INDICES)
+  const indices = new Uint32Array(DRAW_CHUNK_INDICES)
   for (let q = 0; q < DRAW_CHUNK_QUADS; q++) {
     const v = q * 4
     const i = q * 6
