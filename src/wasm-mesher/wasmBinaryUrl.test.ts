@@ -13,6 +13,12 @@ describe('getWasmMesherBinaryUrl', () => {
     expect(getWasmMesherBinaryUrl('https://mcraft.fun/mesher.js')).toBe('https://mcraft.fun/wasm_mesher_bg.wasm')
   })
 
+  it('uses the binary a single file build inlined, whatever the base', () => {
+    const inlined = 'data:application/wasm;base64,AGFzbQEAAAA='
+    expect(getWasmMesherBinaryUrl('blob:null/0f1e2d3c', inlined)).toBe(inlined)
+    expect(getWasmMesherBinaryUrl('https://mcraft.fun/mesher.js', inlined)).toBe(inlined)
+  })
+
   it('keeps the root path when there is no usable base', () => {
     expect(getWasmMesherBinaryUrl('blob:https://mcraft.fun/0f1e2d3c')).toBe('/wasm_mesher_bg.wasm')
     expect(getWasmMesherBinaryUrl('')).toBe('/wasm_mesher_bg.wasm')

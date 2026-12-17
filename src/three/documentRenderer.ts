@@ -108,7 +108,8 @@ class WorkerFrameReporter {
   }
 }
 
-class TopRightStats {
+/** FPS strip in the top right corner, plus the JS heap and GPU panels at the advanced level. The WebGPU backend uses it too, without the GPU panel. */
+export class TopRightStats {
   private readonly timeline: FrameTimeline
   private readonly onResize = () => {
     const { width, height } = timelineSize(this.denseMode)
@@ -117,17 +118,19 @@ class TopRightStats {
     this.stats2.dom.style.right = `${width}px`
   }
   private readonly stats2: Stats
-  private readonly statsGl: StatsGl
+  /** stats-gl reads GPU time through a WebGL context: absent for a WebGPU canvas */
+  private readonly statsGl: StatsGl | undefined
   private total = 0
   private level = 0
   private readonly denseMode: boolean
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
-    initialStatsVisible = 0
+    initialStatsVisible = 0,
+    opts: { gpuPanel?: boolean } = {}
   ) {
     this.stats2 = new Stats()
-    this.statsGl = new StatsGl({ minimal: true })
+    this.statsGl = opts.gpuPanel === false ? undefined : new StatsGl({ minimal: true })
     this.stats2.showPanel(2)
     this.denseMode = (typeof process !== 'undefined' && process.env?.NODE_ENV === 'production') || (typeof window !== 'undefined' && window.innerHeight < 500)
 
@@ -167,6 +170,7 @@ class TopRightStats {
       this.addStat(this.stats2.dom)
     }
 
+    if (!this.statsGl) return
     this.statsGl.init(this.canvas)
     this.statsGl.container.style.display = 'flex'
     this.statsGl.container.style.pointerEvents = 'none'
@@ -190,11 +194,11 @@ class TopRightStats {
       // the JS heap panel floats loose on phones: there the heap number is in the advanced stats' "smooth" line instead
       const touch = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches
       this.stats2.dom.style.display = level >= 2 && !touch ? 'block' : 'none'
-      this.statsGl.container.style.display = level >= 2 ? 'block' : 'none'
+      if (this.statsGl) this.statsGl.container.style.display = level >= 2 ? 'block' : 'none'
     } else {
       this.timeline.setVisible(false)
       this.stats2.dom.style.display = 'none'
-      this.statsGl.container.style.display = 'none'
+      if (this.statsGl) this.statsGl.container.style.display = 'none'
     }
   }
 
@@ -203,13 +207,14 @@ class TopRightStats {
     // the other two panels only show in the advanced level: skip their per-frame work otherwise
     if (this.level < 2) return
     this.stats2.begin()
-    this.statsGl.begin()
+    this.statsGl?.begin()
   }
 
   markEnd() {
     this.timeline.end()
     if (this.level < 2) return
     this.stats2.end()
+    if (!this.statsGl) return
     this.statsGl.end()
     // stats-gl adds two performance marks and a measure every frame and never clears them:
     // the browser keeps all of them (~650k entries per hour of play, tens of MB, it was a big part of long-session memory growth)
@@ -222,7 +227,7 @@ class TopRightStats {
     window.removeEventListener('resize', this.onResize)
     this.timeline.dom.remove()
     this.stats2.dom.remove()
-    this.statsGl.container.remove()
+    this.statsGl?.container.remove()
   }
 }
 
