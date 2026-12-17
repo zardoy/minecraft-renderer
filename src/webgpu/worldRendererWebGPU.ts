@@ -28,6 +28,7 @@ import type { MesherGeometryOutput } from '../mesher-shared/shared'
 import { calculateSkyLightSimple } from '../lib/skyLight'
 import { DEFAULT_LIGHTMAP_PARAMS } from '../lib/blockEntityLighting'
 import { sectionTrace, noteInstalledSignature } from '../lib/sectionTrace'
+import { selectReadySectionFlushes } from '../lighting/versioning/pendingSectionFlush'
 import { EntityLightController } from '../lighting/entity/entityLightController'
 import { SceneOrigin } from '../three/sceneOrigin'
 import { CameraShake } from '../three/cameraShake'
@@ -48,7 +49,11 @@ type GeometryMessage = {
   geometryId?: number
   unchanged?: boolean
   sameAs?: number
+  /** The worker marks re-meshes caused by a block change (dig / place). */
+  urgent?: boolean
 }
+
+type PendingSectionUpdate = GeometryMessage & { geometry: MesherGeometryOutput }
 
 /** Section indices (world block coords / 16) from the "x,y,z" section key. */
 function sectionIndices(key: string): [number, number, number] {
@@ -276,11 +281,23 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.holdingBlockLeft.render(this.camera, renderer, this.ambientLight, this.directionalLight)
   }
 
+  /**
+   * Re-meshes of sections already on screen wait here and go in as face-adjacent groups, with the
+   * WebGL renderer's policy (`pendingSectionFlush.ts`): a dug block's section installed before its
+   * neighbour's shows the sky through the hole for a few frames. New terrain is installed at once.
+   */
+  private readonly pendingSectionUpdates = new Map<string, PendingSectionUpdate>()
+  private readonly pendingSectionBufferStartTimes = new Map<string, number>()
+  private static readonly MAX_SECTION_UPDATE_BUFFER_MS = 500
+
   handleWorkerMessage(data: GeometryMessage): void {
     if (data.type !== 'geometry') return
     const { key } = data
     const [x, , z] = key.split(',')
-    if (!this.loadedChunks[`${x},${z}`] || !this.active) return
+    if (!this.loadedChunks[`${x},${z}`] || !this.active) {
+      this.dropPendingSection(key)
+      return
+    }
 
     const decision = this.lightCoordinator.evaluateOwnerGeometry(data as any)
     if (!decision.accepted || data.geometry?.hadErrors) {
@@ -293,16 +310,92 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
 
     if (data.unchanged) {
       // Same mesh as the one installed; ask for the full one only when what is shown is not it.
-      if (this.installedGeometryIds.get(key) !== data.sameAs) this.requestFullGeometry(key)
+      if (this.installedGeometryIds.get(key) !== data.sameAs || this.pendingSectionUpdates.has(key)) this.requestFullGeometry(key)
       return
     }
 
     const geometry = data.geometry
     if (!geometry) return
-    if (sectionTrace.enabled) noteInstalledSignature(key, geometry as unknown as Parameters<typeof noteInstalledSignature>[1])
-    if (typeof data.geometryId === 'number') this.installedGeometryIds.set(key, data.geometryId)
-    else this.installedGeometryIds.delete(key)
+    if (this.hasSectionOnScreen(key) || this.pendingSectionUpdates.has(key)) {
+      this.pendingSectionUpdates.set(key, data as PendingSectionUpdate)
+      // first arrival sets the deadline: repeated re-meshes must not postpone it
+      if (!this.pendingSectionBufferStartTimes.has(key)) this.pendingSectionBufferStartTimes.set(key, performance.now())
+      return
+    }
+    this.noteInstalledGeometry(key, data.geometryId, geometry)
     this.installSection(key, geometry)
+  }
+
+  private noteInstalledGeometry(key: string, geometryId: number | undefined, geometry: MesherGeometryOutput): void {
+    if (sectionTrace.enabled) noteInstalledSignature(key, geometry as unknown as Parameters<typeof noteInstalledSignature>[1])
+    if (typeof geometryId === 'number') this.installedGeometryIds.set(key, geometryId)
+    else this.installedGeometryIds.delete(key)
+  }
+
+  private hasSectionOnScreen(key: string): boolean {
+    const { blocks, legacy, blend } = this.documentRenderer
+    return blocks.hasSection(key) || !!legacy?.hasSection(key) || !!blend?.hasSection(key)
+  }
+
+  private dropPendingSection(key: string): void {
+    this.pendingSectionUpdates.delete(key)
+    this.pendingSectionBufferStartTimes.delete(key)
+  }
+
+  private clearPendingSectionUpdates(): void {
+    // also reached from the base constructor (resetWorld), before these fields exist
+    this.pendingSectionUpdates?.clear()
+    this.pendingSectionBufferStartTimes?.clear()
+  }
+
+  /** Installs the buffered groups that are complete or past the deadline (once per frame, before the draw). */
+  private applyPendingSectionUpdates(): void {
+    if (this.pendingSectionUpdates.size === 0) return
+    const ready = selectReadySectionFlushes({
+      pendingKeys: this.pendingSectionUpdates.keys(),
+      startedAt: key => this.pendingSectionBufferStartTimes.get(key),
+      now: performance.now(),
+      maxBufferMs: WorldRendererWebGPU.MAX_SECTION_UPDATE_BUFFER_MS,
+      sectionHeight: this.getSectionHeight(),
+      isOutstanding: key => this.sectionsWaiting.has(key) && !this.pendingSectionUpdates.has(key),
+      ...(this.lightCoordinator.isSessionLive()
+        ? {
+            isTopologyOutstanding: (key: string) => this.lightCoordinator.pendingTopologyBySection.has(key) && !this.pendingSectionUpdates.has(key)
+          }
+        : {}),
+      hasSectionObject: key => this.hasSectionOnScreen(key),
+      isBlockChanged: key => this.blockChangedSections.has(key),
+      isBlockChangeUpdate: key => !!this.pendingSectionUpdates.get(key)?.urgent
+    })
+    if (ready.length === 0) return
+
+    const late = ready.find(item => item.missingBlockChangeNeighbors)
+    if (late) {
+      console.warn(
+        `[renderer] block change at ${late.key} installed after ${WorldRendererWebGPU.MAX_SECTION_UPDATE_BUFFER_MS} ms without its neighbour(s), a hole may show until they arrive:`,
+        Object.fromEntries(late.missingBlockChangeNeighbors!.map(key => [key, this.describeSectionPipeline(key)]))
+      )
+    }
+
+    for (const { key } of ready) {
+      const update = this.pendingSectionUpdates.get(key)!
+      this.dropPendingSection(key)
+      const [x, , z] = key.split(',')
+      if (!this.loadedChunks[`${x},${z}`] || !this.active) {
+        this.installedGeometryIds.delete(key)
+        continue
+      }
+      // light versions may have moved on while it waited: the same re-check as the WebGL renderer
+      const decision = this.lightCoordinator.evaluateOwnerGeometry(update as any)
+      if (!decision.accepted || update.geometry.hadErrors) {
+        this.lightCoordinator.noteRejectedOwnerGeometry(key, undefined, { expectLaterFinished: false })
+        continue
+      }
+      this.lightCoordinator.acknowledgeAcceptedTopology(update as any)
+      if (decision.keepCovering) this.lightCoordinator.maybeDispatchCoveringRemesh(key)
+      this.noteInstalledGeometry(key, update.geometryId, update.geometry)
+      this.installSection(key, update.geometry)
+    }
   }
 
   private installSection(key: string, geometry: MesherGeometryOutput): void {
@@ -332,10 +425,14 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     for (let y = this.worldMinYRender; y < this.worldMaxYRender; y += sectionHeight) {
       this.removeSectionGeometry(`${x},${y},${z}`)
     }
+    for (const key of [...this.pendingSectionUpdates.keys()]) {
+      if (key.startsWith(`${x},`) && key.endsWith(`,${z}`)) this.dropPendingSection(key)
+    }
   }
 
   resetWorld(): void {
     super.resetWorld()
+    this.clearPendingSectionUpdates()
     this.documentRenderer?.clearWorld()
   }
 
@@ -439,6 +536,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this._fogColor.copy(this.backgroundColor)
     this.documentRenderer.setFog(this._fogColor, viewBlocks * 0.75, viewBlocks)
 
+    this.applyPendingSectionUpdates()
     this.documentRenderer.renderFrame()
     this.renderHands()
 
@@ -462,11 +560,13 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
 
   worldStop(): void {
     this.entities.clear()
+    this.clearPendingSectionUpdates()
     this.documentRenderer.clearWorld()
   }
 
   destroy(): void {
     this.entities.clear()
+    this.clearPendingSectionUpdates()
     this.holdingBlock.dispose()
     this.holdingBlockLeft.dispose()
     super.destroy()
