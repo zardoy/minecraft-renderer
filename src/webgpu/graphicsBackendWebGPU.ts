@@ -19,6 +19,7 @@ import { setSectionTraceEnabled } from '../lib/sectionTrace'
 import { TopRightStats } from '../three/documentRenderer'
 import { DocumentRendererGPU } from './documentRendererGPU'
 import { detectWebGpuSupport } from './capabilities'
+import { cutoutTilesOfAtlas } from './cutoutTiles'
 import { WorldRendererWebGPU } from './worldRendererWebGPU'
 import { getShaderCubeResources } from '../wasm-mesher/bridge/shaderCubeBridge'
 
@@ -163,7 +164,13 @@ class WebGPUBackend implements GraphicsBackend {
     this.stats = new TopRightStats(canvas, this.initOptions.config.statsVisible, { gpuPanel: false })
 
     const viewDistance = Number((options.worldView as any)?.viewDistance) || 8
-    this.documentRenderer = await DocumentRendererGPU.create({ canvas, atlas, tintPalette, initialCapacityFaces: estimateFaces(viewDistance) })
+    this.documentRenderer = await DocumentRendererGPU.create({
+      canvas,
+      atlas,
+      tintPalette,
+      cutoutTiles: cutoutTilesOfAtlas(resources.blocksAtlasImage),
+      initialCapacityFaces: estimateFaces(viewDistance)
+    })
     this.resize()
     globalThis.addEventListener('resize', this.resize, { passive: true })
 

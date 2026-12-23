@@ -21,12 +21,15 @@ import { createLegacyBlockNodeMaterial, createLegacyBlockUniforms } from './shad
 import { detectWebGpuSupport, maxFacesForLimits, type WebGpuSupport } from './capabilities'
 import { WorldPass } from './worldPass'
 import { GpuTimer } from './gpuTimer'
+import { splitCutoutFaces } from './cutoutTiles'
 import { OcclusionGrid } from '../lib/occlusionGrid'
 
 export type DocumentRendererGPUOptions = {
   canvas: HTMLCanvasElement | OffscreenCanvas
   atlas: THREE.Texture
   tintPalette: THREE.Texture
+  /** 1 for every atlas tile with holes, see `cutoutTiles.ts`. */
+  cutoutTiles: Uint8Array
   /** Expected faces at the start (render distance estimate), to avoid early growth. */
   initialCapacityFaces?: number
   antialias?: boolean
@@ -50,6 +53,9 @@ export class DocumentRendererGPU {
   readonly scene = new THREE.Scene()
   readonly camera = new THREE.PerspectiveCamera(75, 1, 0.05, 4096)
   readonly blocks: GlobalBlockBufferGPU
+  /** Full-block faces whose texture has holes (leaves, grass overlay): drawn with a discarding shader. */
+  readonly cutoutBlocks: GlobalBlockBufferGPU
+  private readonly cutoutTiles: Uint8Array
   readonly legacy: GlobalLegacyBufferGPU
   readonly blend: GlobalLegacyBufferGPU
 
@@ -65,6 +71,7 @@ export class DocumentRendererGPU {
 
   private readonly frustumPlanes = new THREE.StorageBufferAttribute(new Float32Array(6 * 4), 4)
   private readonly cubePass: WorldPass<GlobalBlockBufferGPU>
+  private readonly cutoutCubePass: WorldPass<GlobalBlockBufferGPU>
   private readonly legacyPass: WorldPass<GlobalLegacyBufferGPU>
   private readonly blendPass: WorldPass<GlobalLegacyBufferGPU>
   private readonly passes: Array<WorldPass<any>>
@@ -74,7 +81,8 @@ export class DocumentRendererGPU {
 
   private disposed = false
   private frame = 0
-  private readonly visibleCounts = [0, 0, 0]
+  /** Per pass, in `passes` order. */
+  private readonly visibleCounts = [0, 0, 0, 0]
   private readingStats = false
   private lastStats: FrameStats = {
     cpuFrameMs: 0,
@@ -96,7 +104,9 @@ export class DocumentRendererGPU {
   ) {
     this.gpuTimer = new GpuTimer(renderer)
     const { limits } = support
+    this.cutoutTiles = opts.cutoutTiles
     this.blocks = new GlobalBlockBufferGPU({ initialCapacityFaces: opts.initialCapacityFaces, maxCapacityFaces: maxFacesForLimits(limits) })
+    this.cutoutBlocks = new GlobalBlockBufferGPU({ initialCapacityFaces: 128_000, maxCapacityFaces: maxFacesForLimits(limits) })
     const maxQuads = Math.floor(Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize) / 16 / 4)
     this.legacy = new GlobalLegacyBufferGPU({ maxCapacityQuads: maxQuads })
     this.blend = new GlobalLegacyBufferGPU({ initialCapacityQuads: 32_000, maxCapacityQuads: maxQuads })
@@ -111,22 +121,20 @@ export class DocumentRendererGPU {
     }
     const quadAttributes = (s: GlobalLegacyBufferGPU) => [s.vertices, s.quadMeta]
 
-    this.cubePass = new WorldPass(
-      'worldCubesGPU',
-      this.blocks,
-      shared,
-      (stream, visible) =>
-        createCubeBlockNodeMaterial({ faceWords: stream.faceWords, visibleFaces: visible, atlas: opts.atlas, tintPalette: opts.tintPalette }, this.cubeUniforms)
-          .material,
-      stream => [stream.faceWords]
-    )
+    const cubeMaterial = (cutout: boolean) => (stream: GlobalBlockBufferGPU, visible: THREE.StorageBufferAttribute) =>
+      createCubeBlockNodeMaterial({ faceWords: stream.faceWords, visibleFaces: visible, atlas: opts.atlas, tintPalette: opts.tintPalette }, this.cubeUniforms, {
+        cutout
+      }).material
+    this.cubePass = new WorldPass('worldCubesGPU', this.blocks, shared, cubeMaterial(false), stream => [stream.faceWords])
+    // after the opaque cubes: the grass block's side overlay lies on one of their faces
+    this.cutoutCubePass = new WorldPass('worldCutoutCubesGPU', this.cutoutBlocks, shared, cubeMaterial(true), stream => [stream.faceWords], 1)
     this.legacyPass = new WorldPass(
       'worldQuadsGPU',
       this.legacy,
       shared,
       (stream, visible) => createLegacyBlockNodeMaterial(stream, visible, opts.atlas, this.legacyUniforms),
       quadAttributes,
-      1
+      2
     )
     // blended last, over the depth both opaque passes wrote
     this.blendPass = new WorldPass(
@@ -137,7 +145,7 @@ export class DocumentRendererGPU {
       quadAttributes,
       10
     )
-    this.passes = [this.cubePass, this.legacyPass, this.blendPass]
+    this.passes = [this.cubePass, this.cutoutCubePass, this.legacyPass, this.blendPass]
   }
 
   static async create(opts: DocumentRendererGPUOptions): Promise<DocumentRendererGPU> {
@@ -194,8 +202,26 @@ export class DocumentRendererGPU {
     this.cubeUniforms.cardinalLight.value = cardinalLight === 'nether' ? 1 : 0
   }
 
-  setDebugMode(mode: number): void {
-    this.cubeUniforms.debugMode.value = mode
+  /** Installs a section's full-block faces: those with holes in their texture go to their own pass. */
+  installCubes(key: string, words: Uint32Array, count: number, sx: number, sy: number, sz: number): void {
+    const split = splitCutoutFaces(words, count, this.cutoutTiles)
+    if (!this.blocks.addSection(key, split.opaque, split.opaqueCount, sx, sy, sz)) this.blocks.removeSection(key)
+    if (!this.cutoutBlocks.addSection(key, split.cutout, split.cutoutCount, sx, sy, sz)) this.cutoutBlocks.removeSection(key)
+  }
+
+  removeCubes(key: string): void {
+    this.blocks.removeSection(key)
+    this.cutoutBlocks.removeSection(key)
+  }
+
+  removeSection(key: string): void {
+    this.removeCubes(key)
+    this.legacy.removeSection(key)
+    this.blend.removeSection(key)
+  }
+
+  hasSection(key: string): boolean {
+    return this.blocks.hasSection(key) || this.cutoutBlocks.hasSection(key) || this.legacy.hasSection(key) || this.blend.hasSection(key)
   }
 
   setCulling(frustum: boolean, faceDirections: boolean): void {
@@ -247,11 +273,11 @@ export class DocumentRendererGPU {
 
     this.lastStats = {
       cpuFrameMs: performance.now() - t0,
-      visibleFaces: this.visibleCounts[0]!,
-      visibleQuads: this.visibleCounts[1]!,
-      visibleBlendQuads: this.visibleCounts[2]!,
-      usedFaces: this.blocks.usedFaces,
-      capacityFaces: this.blocks.capacity,
+      visibleFaces: this.visibleCounts[0]! + this.visibleCounts[1]!,
+      visibleQuads: this.visibleCounts[2]!,
+      visibleBlendQuads: this.visibleCounts[3]!,
+      usedFaces: this.blocks.usedFaces + this.cutoutBlocks.usedFaces,
+      capacityFaces: this.blocks.capacity + this.cutoutBlocks.capacity,
       usedQuads: this.legacy.usedQuads,
       usedBlendQuads: this.blend.usedQuads,
       sectionCount: this.blocks.sectionCount,
@@ -280,7 +306,7 @@ export class DocumentRendererGPU {
 
   /** Estimated GPU bytes held by the world streams. */
   get gpuBytes(): number {
-    return this.blocks.cpuBytes + (this.legacy.capacity + this.blend.capacity) * BYTES_PER_QUAD
+    return this.blocks.cpuBytes + this.cutoutBlocks.cpuBytes + (this.legacy.capacity + this.blend.capacity) * BYTES_PER_QUAD
   }
 
   /** Drops all world geometry (world switch, reconnect). */

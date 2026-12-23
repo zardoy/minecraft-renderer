@@ -360,8 +360,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   }
 
   private hasSectionOnScreen(key: string): boolean {
-    const { blocks, legacy, blend } = this.documentRenderer
-    return blocks.hasSection(key) || !!legacy?.hasSection(key) || !!blend?.hasSection(key)
+    return this.documentRenderer.hasSection(key)
   }
 
   private dropPendingSection(key: string): void {
@@ -427,25 +426,16 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
 
   private installSection(key: string, geometry: MesherGeometryOutput): void {
     const [sx, sy, sz] = sectionIndices(key)
-    const { blocks, legacy, blend } = this.documentRenderer
+    const { legacy, blend } = this.documentRenderer
 
     this.documentRenderer.occlusion.setSection(sx, sy, sz, geometry.visibilitySet)
 
     const cubes = geometry.shaderCubes
-    if (cubes && cubes.count > 0) {
-      if (!blocks.addSection(key, cubes.words, cubes.count, sx, sy, sz)) blocks.removeSection(key)
-    } else {
-      blocks.removeSection(key)
-    }
+    if (cubes && cubes.count > 0) this.documentRenderer.installCubes(key, cubes.words, cubes.count, sx, sy, sz)
+    else this.documentRenderer.removeCubes(key)
 
     feedQuadBuffer(legacy, key, quadGeometry(geometry), sx, sy, sz)
     feedQuadBuffer(blend, key, quadGeometry(geometry.blend), sx, sy, sz)
-  }
-
-  private removeSectionGeometry(key: string): void {
-    this.documentRenderer.blocks.removeSection(key)
-    this.documentRenderer.legacy?.removeSection(key)
-    this.documentRenderer.blend?.removeSection(key)
   }
 
   removeColumn(x: number, z: number, opts?: { preserveClientLight?: boolean }): void {
@@ -453,7 +443,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.documentRenderer.occlusion.removeColumn(Math.floor(x / 16), Math.floor(z / 16))
     const sectionHeight = this.getSectionHeight()
     for (let y = this.worldMinYRender; y < this.worldMaxYRender; y += sectionHeight) {
-      this.removeSectionGeometry(`${x},${y},${z}`)
+      this.documentRenderer.removeSection(`${x},${y},${z}`)
     }
     for (const key of [...this.pendingSectionUpdates.keys()]) {
       if (key.startsWith(`${x},`) && key.endsWith(`,${z}`)) this.dropPendingSection(key)

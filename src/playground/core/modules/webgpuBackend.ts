@@ -16,6 +16,8 @@ import { detectWebGpuSupport } from '../../../webgpu/capabilities'
 export type WebGpuBackendOptions = {
   atlas?: THREE.Texture
   tintPalette?: THREE.Texture
+  /** 1 for every atlas tile with holes; needed with an atlas that has some (see `cutoutTiles.ts`). */
+  cutoutTiles?: Uint8Array
   canvas?: HTMLCanvasElement
   disableCulling?: boolean
   /** Opt in to non-full-block geometry (stairs, slabs, models). */
@@ -80,7 +82,9 @@ export function webgpuBackendModule(options: WebGpuBackendOptions = {}): Playgro
       renderer = await DocumentRendererGPU.create({
         canvas,
         atlas: options.atlas ?? placeholderAtlas(),
-        tintPalette: options.tintPalette ?? placeholderTintPalette()
+        tintPalette: options.tintPalette ?? placeholderTintPalette(),
+        // the placeholder atlas has no holes
+        cutoutTiles: options.cutoutTiles ?? new Uint8Array(4096)
       })
       if (options.disableCulling) renderer.setCulling(false, false)
 
