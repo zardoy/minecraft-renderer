@@ -174,8 +174,16 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
       this.replaceHands()
     })
 
+    this.applyShading()
+    this.onReactiveConfigUpdated('shadingTheme', () => this.applyShading())
+    this.onReactiveConfigUpdated('cardinalLight', () => this.applyShading())
     this.syncSkyLevelFromTime(this.timeOfTheDay)
     void this.init()
+  }
+
+  /** 16 bytes per face instead of 168: leaves and grass blocks are most of a forest's non-cube geometry. */
+  protected override isShaderCubeCutoutEnabled(): boolean {
+    return this.isShaderCubeBlocksEnabled()
   }
 
   get camera(): THREE.PerspectiveCamera {
@@ -577,6 +585,11 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
 
   changeCardinalLight(cardinalLight: string): void {
     this.worldRendererConfig.cardinalLight = cardinalLight
+    this.applyShading()
+  }
+
+  private applyShading(): void {
+    this.documentRenderer.setShading(this.worldRendererConfig.shadingTheme, this.worldRendererConfig.cardinalLight)
   }
 
   updateShowChunksBorder(_value: boolean): void {

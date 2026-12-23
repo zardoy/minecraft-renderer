@@ -190,8 +190,10 @@ export class DocumentRendererGPU {
     this.blendUniforms.skyLevel.value = value
   }
 
-  setCardinalLight(nether: boolean): void {
-    this.cubeUniforms.cardinalLight.value = nether ? 1 : 0
+  /** Side and corner shading of full blocks; for everything else the mesher bakes it into the vertices. */
+  setShading(theme: 'vanilla' | 'high-contrast', cardinalLight: string): void {
+    this.cubeUniforms.shadingTheme.value = theme === 'high-contrast' ? 1 : 0
+    this.cubeUniforms.cardinalLight.value = cardinalLight === 'nether' ? 1 : 0
   }
 
   setDebugMode(mode: number): void {

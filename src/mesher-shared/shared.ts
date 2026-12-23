@@ -20,7 +20,9 @@ export const defaultMesherConfig = {
   disableBlockEntityTextures: false,
   disableConversionCache: false,
   /** Pack eligible full-cube faces as GPU-instanced shader words during WASM post-processing. */
-  shaderCubeBlocks: false
+  shaderCubeBlocks: false,
+  /** Pack the full-block faces of leaves and grass blocks that way too (needs a cube material that discards transparent texels in order). */
+  shaderCubeCutout: false
 }
 
 export type CustomBlockModels = {

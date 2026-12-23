@@ -245,6 +245,11 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     return this.worldRendererConfig.shaderCubeBlocks === true
   }
 
+  /** Leaves and grass blocks on the shader cube path; WebGPU only so far. */
+  protected isShaderCubeCutoutEnabled(): boolean {
+    return false
+  }
+
   shaderCubeBlocksEnabled(): boolean {
     return this.isShaderCubeBlocksEnabled()
   }
@@ -1108,7 +1113,8 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
       worldMinY: this.worldMinYRender,
       worldMaxY: this.worldMaxYRender,
       disableConversionCache: this.worldRendererConfig.disableMesherConversionCache,
-      shaderCubeBlocks: this.isShaderCubeBlocksEnabled()
+      shaderCubeBlocks: this.isShaderCubeBlocksEnabled(),
+      shaderCubeCutout: this.isShaderCubeCutoutEnabled()
     }
   }
 

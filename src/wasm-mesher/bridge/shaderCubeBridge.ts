@@ -5,6 +5,7 @@
  */
 
 import blocksAtlasesJson from 'mc-assets/dist/blocksAtlases.json'
+import tintsJson from '../../mesher-shared/blockTints.json'
 import { SHADER_CUBES_FORMAT_VERSION, SHADER_CUBES_WORDS_PER_FACE } from '../../mesher-shared/shaderCubeFormat'
 import { WORD0, WORD1, WORD2, WORD3 } from '../../three/shaders/cubeBlockShader'
 import { TextureIndexMapping, type TextureEntry } from '../../three/shaders/textureIndexMapping'
@@ -156,17 +157,21 @@ export function resolveFaceUv(tex: FaceTextureRef, texMapping: TextureIndexMappi
   return { tileIndex: derived, flipU, flipV }
 }
 
-/** Main thread + worker: use `loadedData` set by the app / mesher (see mesherWasm). */
+/**
+ * The tint table of the vertex path (render-from-wasm), a copy of minecraft-data's 1.16.2 one that app bundles may
+ * import, so a face looks the same on either path. The table in
+ * `loadedData` only says that game data is there: newer versions ship it without defaults and constants (spruce,
+ * birch), and every biome that needs one came out black.
+ */
 function getTintsJson(): Record<string, any> | null {
-  const tints = (globalThis as any).loadedData?.tints
-  if (!tints) {
+  if (!(globalThis as any).loadedData?.tints) {
     if (!tintsMissingWarned) {
       tintsMissingWarned = true
       console.warn('[shaderCubeBridge] loadedData.tints missing; shader cubes use legacy path')
     }
     return null
   }
-  return tints
+  return tintsJson
 }
 
 export function getShaderCubeResources(): {
@@ -360,6 +365,74 @@ export type BuildShaderCubeInstancesOpts = {
   forceCullMask?: number
 }
 
+type FaceOutput = Pick<BuildShaderCubeInstancesOpts, 'sectionOrigin' | 'biome' | 'tintPalette' | 'doAO'> & {
+  blockName: string
+  blockProps: Record<string, any>
+}
+
+/** Packs one face with the AO and light the WASM mesher computed for it. */
+function pushFaceWords(
+  words: number[],
+  block: ShaderCubeBlockInput,
+  faceIdx: number,
+  faceDataIndex: number,
+  uv: ResolvedFaceUv,
+  tintindex: number | undefined,
+  out: FaceOutput
+): void {
+  const { sectionOrigin, tintPalette, doAO = true } = out
+  const [bx, by, bz] = block.position
+
+  let ao: number[]
+  let lightCombined: number[]
+  let aoDiagonalFlip: boolean
+
+  if (doAO) {
+    ao = remapCornersForShaderFace(faceIdx, block.ao_data[faceDataIndex] ?? [3, 3, 3, 3], 3)
+    lightCombined = remapCornersForShaderFace(faceIdx, lightCombinedForFace(block, faceDataIndex), 255)
+    aoDiagonalFlip = ao[0] + ao[3] >= ao[1] + ao[2]
+  } else {
+    ao = [3, 3, 3, 3]
+    lightCombined = [255, 255, 255, 255]
+    aoDiagonalFlip = false
+  }
+
+  const tintIndex = tintPalette.getTintIndex(tintindex, out.blockName, out.blockProps, out.biome ?? 'plains')
+
+  words.push(
+    packWord0(bx & 15, (by - sectionOrigin.y) & 15, bz & 15, faceIdx, tintIndex, ao, uv.flipV),
+    packWord1(lightCombined),
+    packWord2(uv.tileIndex, aoDiagonalFlip, sectionOrigin.x, sectionOrigin.y, sectionOrigin.z, uv.flipU),
+    packWord3(sectionOrigin.x, sectionOrigin.z)
+  )
+}
+
+/** Whether the element fills its block: faces lie on the block's sides and cover them. */
+export function isFullBlockElement(element: { from: number[]; to: number[]; rotation?: unknown }): boolean {
+  return !element.rotation && element.from.every(v => v === 0) && element.to.every(v => v === 16)
+}
+
+/**
+ * One face of a full-block element in a block that is not an opaque cube: leaves, and the grass block's
+ * base and its tinted side overlay (a second face in the same place, drawn after the first).
+ * Returns false if the face needs the vertex path.
+ */
+export function tryPushCutoutCubeFace(
+  words: number[],
+  block: ShaderCubeBlockInput,
+  faceIdx: number,
+  faceDataIndex: number,
+  face: { texture?: TextureEntry; rotation?: number; tintindex?: number },
+  textureIndexMapping: TextureIndexMapping,
+  out: FaceOutput
+): boolean {
+  if (face.rotation || !face.texture || !textureIndexMapping.isValid()) return false
+  const uv = resolveFaceUv(face.texture as FaceTextureRef, textureIndexMapping)
+  if (uv === null) return false
+  pushFaceWords(words, block, faceIdx, faceDataIndex, uv, face.tintindex, out)
+  return true
+}
+
 /**
  * Pack all visible faces of one block into `words` (4 uints per face).
  * Returns false if the block must use the legacy vertex path.
@@ -380,10 +453,7 @@ export function tryBuildShaderCubeInstances(
   const element = model.elements![0]
   const faces = element.faces!
   const wasmFaceToDataIndex = buildWasmFaceToDataIndex(block.visible_faces)
-  const [bx, by, bz] = block.position
-  const lx = bx & 15
-  const ly = (by - sectionOrigin.y) & 15
-  const lz = bz & 15
+  const out: FaceOutput = { sectionOrigin, biome, tintPalette, doAO, blockName: cached.blockName, blockProps: cached.blockProps }
 
   const wordsStart = words.length
 
@@ -402,33 +472,7 @@ export function tryBuildShaderCubeInstances(
       words.length = wordsStart
       return false
     }
-    const { tileIndex: texIndex, flipU, flipV } = resolved
-
-    const rawAo = block.ao_data[faceDataIndex] ?? [3, 3, 3, 3]
-    const rawLight = lightCombinedForFace(block, faceDataIndex)
-
-    let ao: number[]
-    let lightCombined: number[]
-    let aoDiagonalFlip: boolean
-
-    if (doAO) {
-      ao = remapCornersForShaderFace(faceIdx, rawAo, 3)
-      lightCombined = remapCornersForShaderFace(faceIdx, rawLight, 255)
-      aoDiagonalFlip = ao[0] + ao[3] >= ao[1] + ao[2]
-    } else {
-      ao = [3, 3, 3, 3]
-      lightCombined = [255, 255, 255, 255]
-      aoDiagonalFlip = false
-    }
-
-    const tintIndex = tintPalette.getTintIndex(eFace.tintindex, cached.blockName, cached.blockProps, biome ?? 'plains')
-
-    words.push(
-      packWord0(lx, ly, lz, faceIdx, tintIndex, ao, flipV),
-      packWord1(lightCombined),
-      packWord2(texIndex, aoDiagonalFlip, sectionOrigin.x, sectionOrigin.y, sectionOrigin.z, flipU),
-      packWord3(sectionOrigin.x, sectionOrigin.z)
-    )
+    pushFaceWords(words, block, faceIdx, faceDataIndex, resolved, eFace.tintindex, out)
   }
 
   return true

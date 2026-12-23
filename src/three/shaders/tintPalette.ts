@@ -52,16 +52,16 @@ export class TintPalette {
 
     if (faceTintIndex === 0) {
       if (blockName === 'redstone_wire') {
-        return this.categoryBiomeToIndex.get(`redstone:${blockProps.power}`) ?? this.categoryBiomeToIndex.get('redstone:0') ?? 0
+        return this.categoryBiomeToIndex.get(`redstone:${blockProps.power}`) ?? this.categoryBiomeToIndex.get('redstone:default') ?? 0
       }
       if (blockName === 'birch_leaves' || blockName === 'spruce_leaves' || blockName === 'lily_pad') {
         return this.categoryBiomeToIndex.get(`constant:${blockName}`) ?? this.categoryBiomeToIndex.get('constant:default') ?? 0
       }
       if (blockName.includes('leaves') || blockName === 'vine') {
-        return this.categoryBiomeToIndex.get(`foliage:${biome}`) ?? this.categoryBiomeToIndex.get('foliage:plains') ?? 0
+        return this.categoryBiomeToIndex.get(`foliage:${biome}`) ?? this.categoryBiomeToIndex.get('foliage:default') ?? 0
       }
       // Default: grass tint
-      return this.categoryBiomeToIndex.get(`grass:${biome}`) ?? this.categoryBiomeToIndex.get('grass:plains') ?? 0
+      return this.categoryBiomeToIndex.get(`grass:${biome}`) ?? this.categoryBiomeToIndex.get('grass:default') ?? 0
     }
 
     return 0 // unknown tint index -> white
@@ -139,7 +139,8 @@ export class TintPalette {
           palette.add(c[0], c[1], c[2], 'grass', biome)
         }
       }
-      palette.add(grassDefault[0], grassDefault[1], grassDefault[2], 'grass', 'plains')
+      // biomes the table does not know get its default, like on the vertex path
+      palette.add(grassDefault[0], grassDefault[1], grassDefault[2], 'grass', 'default')
     }
 
     // --- foliage tint (per biome) ---
@@ -151,7 +152,7 @@ export class TintPalette {
           palette.add(c[0], c[1], c[2], 'foliage', biome)
         }
       }
-      palette.add(foliageDefault[0], foliageDefault[1], foliageDefault[2], 'foliage', 'plains')
+      palette.add(foliageDefault[0], foliageDefault[1], foliageDefault[2], 'foliage', 'default')
     }
 
     // --- redstone tint (per power level 0-15) ---
@@ -163,7 +164,7 @@ export class TintPalette {
           palette.add(c[0], c[1], c[2], 'redstone', key)
         }
       }
-      palette.add(rsDefault[0], rsDefault[1], rsDefault[2], 'redstone', '0')
+      palette.add(rsDefault[0], rsDefault[1], rsDefault[2], 'redstone', 'default')
     }
 
     // --- constant tints (birch leaves, spruce leaves, lily pad) ---

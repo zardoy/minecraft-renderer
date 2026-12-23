@@ -1820,7 +1820,8 @@ async function processColumnTickInner() {
           version,
           world,
           sectionHeight,
-          shaderCubes: config?.shaderCubeBlocks === true
+          shaderCubes: config?.shaderCubeBlocks === true,
+          shaderCubeCutout: config?.shaderCubeCutout === true
         })
 
         // Push heightmap from the WASM column output. With column meshing as
