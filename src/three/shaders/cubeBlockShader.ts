@@ -373,8 +373,17 @@ void main() {
 /** Vertex shader source (includes generated face UV table). Exported for parity tests. */
 export const cubeBlockVertexShader = vertexShader
 
+/**
+ * The vertex shader puts `a_w0` in attribute slot 0. Since r188 three pins `position` there for every geometry that has
+ * one, the program then fails to link and no full block is drawn, so slot 0 is claimed by name.
+ */
+function claimSlot0(material: THREE.ShaderMaterial): THREE.ShaderMaterial {
+  material.index0AttributeName = 'a_w0'
+  return material
+}
+
 export function createCubeBlockMaterial(): THREE.ShaderMaterial {
-  return new THREE.ShaderMaterial({
+  const material = new THREE.ShaderMaterial({
     vertexShader,
     fragmentShader,
     // Merge UniformsLib.fog (fogColor/fogNear/fogFar/fogDensity) so Three.js's
@@ -408,6 +417,7 @@ export function createCubeBlockMaterial(): THREE.ShaderMaterial {
     // Required for Three.js to inject \`#define USE_FOG\` (and refresh fog uniforms).
     fog: true
   })
+  return claimSlot0(material)
 }
 
 /**
@@ -415,7 +425,7 @@ export function createCubeBlockMaterial(): THREE.ShaderMaterial {
  * material (whatever the camera is, the caster positions cancel it out), `lightViewProj` is the shadow camera.
  */
 export function createCubeShadowCasterMaterial(source: THREE.ShaderMaterial, lightViewProj: { value: THREE.Matrix4 }): THREE.ShaderMaterial {
-  return new THREE.ShaderMaterial({
+  const material = new THREE.ShaderMaterial({
     vertexShader,
     fragmentShader: CUBE_SHADOW_CASTER_FRAGMENT,
     uniforms: {
@@ -431,6 +441,7 @@ export function createCubeShadowCasterMaterial(source: THREE.ShaderMaterial, lig
     glslVersion: THREE.GLSL3,
     fog: false
   })
+  return claimSlot0(material)
 }
 
 // Three geometry constants: 6 vertices per face (2 triangles, un-indexed)

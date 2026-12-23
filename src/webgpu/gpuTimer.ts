@@ -7,6 +7,7 @@
  * feature `supported` is false and nothing is measured.
  */
 
+import { GPUTimer } from 'three/webgpu'
 import type * as THREE from 'three/webgpu'
 
 export type GpuTimings = {
@@ -20,85 +21,92 @@ export type GpuTimings = {
   frames: number
 }
 
-/** The parts of three's timestamp query pool this uses (it has no public per-pass API). */
-type QueryPool = { resolveQueriesAsync(): Promise<number>; timestamps: Map<string, number> }
-type TimestampBackend = { trackTimestamp: boolean; timestampQueryPool: { render: QueryPool | null; compute: QueryPool | null } }
+/** What a frame consists of, in this order. */
+export type GpuPhase = 'cull' | 'world' | 'overlay'
+const PHASES: readonly GpuPhase[] = ['cull', 'world', 'overlay']
+
+/** three's `GPUTimer`: times the passes issued between the two calls; null = no result (device lost). */
+type PhaseTimer = { begin(): void; end(): Promise<{ delta: number } | null> }
 
 const KEEP_ON_MS = 2000
-/** three's pool holds 1024 passes; a frame has fewer than 10. */
-const RESOLVE_EVERY_FRAMES = 20
-
-const frameOf = (uid: string): string => uid.slice(uid.lastIndexOf(':') + 1)
-
-/** Averages per-pass durations (three's uids `<type>:<call>:<context>:f<frame>`, in call order) into per-frame costs. */
-export function summarizeTimestamps(compute: Iterable<[string, number]>, render: Iterable<[string, number]>): GpuTimings | undefined {
-  let cull = 0
-  let world = 0
-  let overlay = 0
-  const frames = new Set<string>()
-  for (const [, ms] of compute) cull += ms
-  for (const [uid, ms] of render) {
-    const frame = frameOf(uid)
-    // the world is always the first render of a frame
-    if (frames.has(frame)) overlay += ms
-    else {
-      frames.add(frame)
-      world += ms
-    }
-  }
-  const n = frames.size
-  if (n === 0) return undefined
-  return { cullMs: cull / n, worldMs: world / n, overlayMs: overlay / n, frames: n }
-}
+const AVERAGE_FRAMES = 20
+/** Results come a few frames late; past this many the GPU is behind and frames go unmeasured. */
+const MAX_PENDING_FRAMES = 6
 
 export class GpuTimer {
   readonly supported: boolean
-  private readonly backend: TimestampBackend
+  private readonly timers: Record<GpuPhase, PhaseTimer>
   private activeUntil = 0
-  private frame = 0
-  private resolving = false
-  private last: GpuTimings | undefined
+  private phase: GpuPhase | undefined
+  /** Of the frame being recorded; undefined = this frame is not measured. */
+  private results: Array<Promise<{ delta: number } | null>> | undefined
+  private pendingFrames = 0
+  /** The latest measured frames, ms per phase. */
+  private samples: number[][] = []
 
-  constructor(renderer: THREE.WebGPURenderer) {
-    this.backend = renderer.backend as unknown as TimestampBackend
+  constructor(renderer: THREE.WebGPURenderer, createTimer: () => PhaseTimer = () => new GPUTimer(renderer)) {
     this.supported = renderer.hasFeature('timestamp-query')
-    this.backend.trackTimestamp = false
+    this.timers = { cull: createTimer(), world: createTimer(), overlay: createTimer() }
   }
 
   /** Keeps the queries running for the next moments and returns the latest averages (none right after they start). */
   request(now = performance.now()): GpuTimings | undefined {
     this.activeUntil = now + KEEP_ON_MS
-    return this.last
+    const frames = this.samples.length
+    if (frames === 0) return undefined
+    const [cullMs, worldMs, overlayMs] = PHASES.map((_, i) => this.samples.reduce((sum, s) => sum + s[i]!, 0) / frames) as [number, number, number]
+    return { cullMs, worldMs, overlayMs, frames }
   }
 
   /** Before the frame's first pass. */
   beginFrame(now = performance.now()): void {
     if (!this.supported) return
-    const active = now < this.activeUntil
-    if (!active && this.backend.trackTimestamp) this.last = undefined
-    this.backend.trackTimestamp = active
+    if (this.results) this.endFrame()
+    if (now >= this.activeUntil) {
+      this.samples = []
+      return
+    }
+    if (this.pendingFrames >= MAX_PENDING_FRAMES) return
+    this.results = []
+    this.enter('cull')
+  }
+
+  /** The passes from here on belong to `phase`. Every measured frame goes through all of them, in order. */
+  enter(phase: GpuPhase): void {
+    if (!this.results) return
+    this.leave()
+    this.phase = phase
+    this.timers[phase].begin()
   }
 
   /** After the frame's last pass. */
   endFrame(): void {
-    if (!this.supported || !this.backend.trackTimestamp || this.resolving) return
-    if (++this.frame % RESOLVE_EVERY_FRAMES === 0) void this.resolve()
+    const { results } = this
+    if (!results) return
+    this.leave()
+    this.results = undefined
+    if (results.length === PHASES.length) void this.collect(results)
   }
 
-  private async resolve(): Promise<void> {
-    const { render, compute } = this.backend.timestampQueryPool
-    if (!render) return
-    this.resolving = true
+  private leave(): void {
+    if (!this.phase) return
+    const result = this.timers[this.phase].end()
+    result.catch(() => {}) // device lost or renderer disposed mid-read
+    this.results!.push(result)
+    this.phase = undefined
+  }
+
+  private async collect(results: Array<Promise<{ delta: number } | null>>): Promise<void> {
+    this.pendingFrames++
     try {
-      await Promise.all([render.resolveQueriesAsync(), compute?.resolveQueriesAsync()])
-      this.last = summarizeTimestamps(compute?.timestamps ?? [], render.timestamps) ?? this.last
-      // three keeps every pass it ever timed
-      render.timestamps.clear()
-      compute?.timestamps.clear()
+      const timings = await Promise.all(results)
+      if (timings.some(t => !t)) return
+      this.samples.push(timings.map(t => t!.delta))
+      if (this.samples.length > AVERAGE_FRAMES) this.samples.shift()
     } catch {
-      // device lost or renderer disposed mid-read
+      // see leave()
     } finally {
-      this.resolving = false
+      this.pendingFrames--
     }
   }
 }

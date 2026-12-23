@@ -11,7 +11,7 @@
  * places we're ahead of the typings are explicit.
  */
 
-import { storage, ivec2 } from 'three/tsl'
+import { storage, ivec2, workgroupArray } from 'three/tsl'
 import type * as THREE from 'three/webgpu'
 
 /** TSL scalar/vector type names accepted by the runtime `storage()`. */
@@ -26,6 +26,9 @@ type AnyStorageAttribute = THREE.StorageBufferAttribute | THREE.StorageInstanced
 export function storageTyped(attribute: AnyStorageAttribute, type: StorageScalarType, count: number): any {
   return (storage as any)(attribute, type, count)
 }
+
+/** `workgroupArray()` with its `element()` accessor, which the typings leave out. */
+export const workgroupArrayTyped = (type: StorageScalarType, count: number): any => workgroupArray(type, count)
 
 /** Marks an expression as an untyped TSL node (typings gap, not a correctness escape). */
 export const node = (value: any): any => value

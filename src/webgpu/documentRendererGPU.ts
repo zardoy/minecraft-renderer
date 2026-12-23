@@ -266,7 +266,9 @@ export class DocumentRendererGPU {
     for (const pass of this.passes) pass.cullAndFinalize()
     // the hand pass after the world turns autoClear off; the world always starts from a cleared frame
     this.renderer.autoClear = true
+    this.gpuTimer.enter('world')
     this.renderer.render(this.scene, this.camera)
+    this.gpuTimer.enter('overlay')
 
     this.frame++
     if (this.frame % 30 === 0) void this.readStats()

@@ -17,26 +17,10 @@
  */
 
 import * as THREE from 'three/webgpu'
-import {
-  Fn,
-  If,
-  Loop,
-  uint,
-  int,
-  float,
-  vec3,
-  uniform,
-  atomicAdd,
-  atomicLoad,
-  atomicStore,
-  workgroupArray,
-  workgroupBarrier,
-  workgroupId,
-  localId
-} from 'three/tsl'
+import { Fn, If, Loop, uint, int, float, vec3, uniform, atomicAdd, atomicLoad, atomicStore, workgroupBarrier, workgroupId, localId } from 'three/tsl'
 
 import { SECTION_META_STRIDE, RUN_COUNTS_OFFSET, FACE_DIRECTIONS } from './globalBlockBufferGPU'
-import { storageTyped, node } from './shaders/tslCompat'
+import { storageTyped, workgroupArrayTyped, node } from './shaders/tslCompat'
 import { OCCLUSION_GRID_SIZE, OCCLUSION_MASK_WORDS, OCCLUSION_MAX_HEIGHT } from '../lib/occlusionGrid'
 
 export const CULL_WORKGROUP_SIZE = 64
@@ -150,9 +134,9 @@ export function createSectionCull(res: CullResources, u: CullUniforms) {
   const occlusionBuf = storageTyped(res.occlusion, 'uint', res.occlusion.count).toReadOnly()
 
   // per direction run: where it goes in the visible list, how many, where it starts in the stream
-  const runBase = workgroupArray('uint', FACE_DIRECTIONS)
-  const runCount = workgroupArray('uint', FACE_DIRECTIONS)
-  const runSource = workgroupArray('uint', FACE_DIRECTIONS)
+  const runBase = workgroupArrayTyped('uint', FACE_DIRECTIONS)
+  const runCount = workgroupArrayTyped('uint', FACE_DIRECTIONS)
+  const runSource = workgroupArrayTyped('uint', FACE_DIRECTIONS)
 
   return Fn(() => {
     const section = workgroupId.x.toVar()
@@ -261,14 +245,14 @@ export function createSectionCull(res: CullResources, u: CullUniforms) {
         })
       })
     }
-  })().compute(1, [CULL_WORKGROUP_SIZE, 1, 1])
+  })().computeKernel([CULL_WORKGROUP_SIZE, 1, 1])
 }
 
 /** Finalize node; dispatch with `renderer.compute(node, FINALIZE_THREADS)` after the cull. */
 export function createCullFinalize(res: Pick<CullResources, 'visible' | 'args'>) {
   const visibleBuf = storageTyped(res.visible, 'uint', res.visible.count)
   const argsBuf = storageTyped(res.args, 'uint', ARGS_LENGTH).toAtomic()
-  const shared = workgroupArray('uint', 2)
+  const shared = workgroupArrayTyped('uint', 2)
 
   return Fn(() => {
     const lane = localId.x.toVar()
@@ -290,7 +274,7 @@ export function createCullFinalize(res: Pick<CullResources, 'visible' | 'args'>)
     Loop({ start: count.add(lane), end, type: 'uint', condition: '<', update: FINALIZE_WORKGROUP_SIZE }, ({ i }: { i: any }) => {
       visibleBuf.element(i).assign(uint(VISIBLE_SENTINEL))
     })
-  })().compute(1, [FINALIZE_WORKGROUP_SIZE, 1, 1])
+  })().computeKernel([FINALIZE_WORKGROUP_SIZE, 1, 1])
 }
 
 export const FINALIZE_THREADS = FINALIZE_WORKGROUP_SIZE
