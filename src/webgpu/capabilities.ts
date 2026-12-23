@@ -32,6 +32,22 @@ export function maxFacesForLimits(limits: WebGpuLimitsReport): number {
   return Math.floor(limits.maxStorageBufferBindingSize / BYTES_PER_FACE)
 }
 
+/** CPU rasterizers behind WebGPU: correct but far slower than WebGL on the same machine's GPU. */
+const SOFTWARE_ADAPTER = /swiftshader|llvmpipe|lavapipe|softpipe|microsoft basic render/i
+
+/**
+ * Whether an adapter is a software (fallback) one. Current Chrome reports it as `adapter.info.isFallbackAdapter`; the
+ * older `adapter.isFallbackAdapter` is gone there, and some software adapters only show up in the vendor / architecture
+ * strings.
+ */
+export function isSoftwareAdapter(
+  info: { isFallbackAdapter?: boolean; vendor?: string; architecture?: string; device?: string; description?: string } | undefined,
+  legacyIsFallbackAdapter?: boolean
+): boolean {
+  if (info?.isFallbackAdapter === true || legacyIsFallbackAdapter === true) return true
+  return SOFTWARE_ADAPTER.test([info?.vendor, info?.architecture, info?.device, info?.description].filter(Boolean).join(' '))
+}
+
 let cached: Promise<WebGpuSupport> | undefined
 
 export function detectWebGpuSupport(force = false): Promise<WebGpuSupport> {
@@ -83,6 +99,6 @@ async function probe(): Promise<WebGpuSupport> {
       maxComputeInvocationsPerWorkgroup: l.maxComputeInvocationsPerWorkgroup,
       maxStorageBuffersPerShaderStage: l.maxStorageBuffersPerShaderStage
     },
-    isFallbackAdapter: Boolean((adapter as any).isFallbackAdapter)
+    isFallbackAdapter: isSoftwareAdapter(rawInfo, (adapter as any).isFallbackAdapter)
   }
 }
