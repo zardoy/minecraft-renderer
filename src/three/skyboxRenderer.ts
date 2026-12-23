@@ -4,6 +4,12 @@ import { DEFAULT_WATER_FOG_COLOR, getWaterFogEnd, waterFogColorToRgb } from './w
 
 export const DEFAULT_TEMPERATURE = 0.75
 
+/**
+ * The planes ignore depth, so they paint over every solid object drawn before them. three orders those by material id,
+ * i.e. by who was created first: without an order of their own they covered the block outline.
+ */
+const SKY_PLANE_RENDER_ORDER = -100
+
 export class SkyboxRenderer {
   private texture: THREE.Texture | null = null
   private mesh: THREE.Mesh<THREE.SphereGeometry, THREE.MeshBasicMaterial> | null = null
@@ -180,6 +186,7 @@ export class SkyboxRenderer {
       })
 
       this.skyMesh = new THREE.Mesh(geometry, material)
+      this.skyMesh.renderOrder = SKY_PLANE_RENDER_ORDER
       this.scene.add(this.skyMesh)
     }
 
@@ -195,6 +202,7 @@ export class SkyboxRenderer {
       })
 
       this.voidMesh = new THREE.Mesh(geometry, material)
+      this.voidMesh.renderOrder = SKY_PLANE_RENDER_ORDER
       this.scene.add(this.voidMesh)
     }
 
