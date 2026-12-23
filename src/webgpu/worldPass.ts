@@ -39,6 +39,8 @@ export type WorldPassShared = {
   /** Shared [0,1,2, 2,1,3] index buffer of one draw chunk. */
   chunkIndex: THREE.BufferAttribute
   frustumPlanes: THREE.StorageBufferAttribute
+  /** `OcclusionGrid.hidden`, shared by all passes. */
+  occlusion: THREE.StorageBufferAttribute
   cullUniforms: CullUniforms
 }
 
@@ -86,7 +88,13 @@ export class WorldPass<S extends WorldStream> {
     const previousBound = this.bound
 
     this.mesh.material = this.createMaterial(this.stream, visible)
-    const resources = { sectionMeta: this.stream.sectionMeta, visible, args: this.args, frustumPlanes: this.shared.frustumPlanes }
+    const resources = {
+      sectionMeta: this.stream.sectionMeta,
+      visible,
+      args: this.args,
+      frustumPlanes: this.shared.frustumPlanes,
+      occlusion: this.shared.occlusion
+    }
     this.cull = createSectionCull(resources, this.shared.cullUniforms)
     this.finalize = createCullFinalize(resources)
     this.visible = visible

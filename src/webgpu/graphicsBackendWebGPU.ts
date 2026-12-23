@@ -189,12 +189,23 @@ class WebGPUBackend implements GraphicsBackend {
     const dr = this.documentRenderer
     if (!dr) return {}
     const s = dr.stats
+    // the overlay polls this while it is open: the queries stop on their own once it closes
+    const gpu = dr.gpuTimer.request()
+    const gpuTime = dr.gpuTimer.supported
+      ? gpu
+        ? `${(gpu.cullMs + gpu.worldMs + gpu.overlayMs).toFixed(2)} ms (cull ${gpu.cullMs.toFixed(2)}, world ${gpu.worldMs.toFixed(2)}, hand ${gpu.overlayMs.toFixed(2)})`
+        : 'measuring...'
+      : 'n/a (no timestamp-query)'
     return {
       left: {
         Renderer: `WebGPU ${dr.support.adapterInfo.vendor} ${dr.support.adapterInfo.architecture}`,
         'GPU faces': `${(s.visibleFaces / 1e6).toFixed(2)}M visible / ${(s.usedFaces / 1e6).toFixed(2)}M (cap ${(s.capacityFaces / 1e6).toFixed(1)}M)`,
         'GPU quads': `${(s.visibleQuads / 1e3).toFixed(0)}k / ${(s.usedQuads / 1e3).toFixed(0)}k, blend ${(s.visibleBlendQuads / 1e3).toFixed(0)}k / ${(s.usedBlendQuads / 1e3).toFixed(0)}k`,
         'GPU frame CPU': `${s.cpuFrameMs.toFixed(2)} ms${s.uploadsPending ? ' (uploading)' : ''}`,
+        'GPU time': gpuTime,
+        'Smart Cull': this.worldRenderer?.isSmartCullEnabled()
+          ? `${dr.occlusion.visitedSections} sections in sight, rebuild ${dr.occlusion.lastRebuildMs.toFixed(2)} ms`
+          : 'off',
         'Geo Memory': `${(dr.gpuBytes / 1024 / 1024).toFixed(0)} MB`
       }
     }

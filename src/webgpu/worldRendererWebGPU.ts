@@ -204,9 +204,28 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     return !!this.finishedChunks[`${Math.floor(world.x / 16) * 16},${Math.floor(world.z / 16) * 16}`]
   }
 
-  /** No occlusion culling on this backend: every entity in range is a candidate. */
-  isPositionOcclusionVisible(_worldX: number, _worldY: number, _worldZ: number): boolean {
-    return true
+  /** Section occlusion ("Smart Cull"); off in spectator, like the WebGL renderer. */
+  isSmartCullEnabled(): boolean {
+    return this.worldRendererConfig.smartCull === true && this.playerStateReactive.gameMode !== 'spectator' && this.getSectionHeight() === 16
+  }
+
+  /** Entity visibility gate, same rule as the WebGL renderer: its section is meshed and the camera can see into it. */
+  isPositionOcclusionVisible(worldX: number, worldY: number, worldZ: number): boolean {
+    if (worldY < this.worldSizeParams.minY || worldY >= this.worldMaxYRender) return true
+    const [sx, sy, sz] = [Math.floor(worldX / 16), Math.floor(worldY / 16), Math.floor(worldZ / 16)]
+    const { occlusion } = this.documentRenderer
+    if (occlusion.hasColumn(sx, sz) && !this.finishedSections[`${sx * 16},${sy * 16},${sz * 16}`]) return false
+    return !this.isSmartCullEnabled() || !occlusion.usable || occlusion.isVisible(sx, sy, sz)
+  }
+
+  override addColumn(x: number, z: number, chunk: any, isLightUpdate: boolean): void {
+    if (!this.active) return
+    super.addColumn(x, z, chunk, isLightUpdate)
+    const { occlusion } = this.documentRenderer
+    // the whole world height, clipped bottom included: a changed clip setting must not drop the loaded columns
+    const { minY, worldHeight } = this.worldSizeParams
+    occlusion.configure(Math.floor(minY / 16), Math.ceil(worldHeight / 16))
+    occlusion.addColumn(Math.floor(x / 16), Math.floor(z / 16))
   }
 
   /** Atlases for entity item / block models; the world shaders keep sampling the backend's own atlas copy. */
@@ -402,6 +421,8 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     const [sx, sy, sz] = sectionIndices(key)
     const { blocks, legacy, blend } = this.documentRenderer
 
+    this.documentRenderer.occlusion.setSection(sx, sy, sz, geometry.visibilitySet)
+
     const cubes = geometry.shaderCubes
     if (cubes && cubes.count > 0) {
       if (!blocks.addSection(key, cubes.words, cubes.count, sx, sy, sz)) blocks.removeSection(key)
@@ -421,6 +442,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
 
   removeColumn(x: number, z: number, opts?: { preserveClientLight?: boolean }): void {
     super.removeColumn(x, z, opts)
+    this.documentRenderer.occlusion.removeColumn(Math.floor(x / 16), Math.floor(z / 16))
     const sectionHeight = this.getSectionHeight()
     for (let y = this.worldMinYRender; y < this.worldMaxYRender; y += sectionHeight) {
       this.removeSectionGeometry(`${x},${y},${z}`)
@@ -537,8 +559,11 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.documentRenderer.setFog(this._fogColor, viewBlocks * 0.75, viewBlocks)
 
     this.applyPendingSectionUpdates()
+    const eye = this.cameraWorldPos
+    this.documentRenderer.updateOcclusion(this.isSmartCullEnabled(), Math.floor(eye.x / 16), Math.floor(eye.y / 16), Math.floor(eye.z / 16))
     this.documentRenderer.renderFrame()
     this.renderHands()
+    this.documentRenderer.endFrame()
 
     const totalTime = performance.now() - start
     this.renderTimeAvgCount++

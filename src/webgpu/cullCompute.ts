@@ -3,8 +3,8 @@
  *
  * Per frame and per geometry stream (cubes, quads, blended quads):
  *
- *   1. **cull**: one workgroup per section slot. Lane 0 frustum-tests the section's 16^3 box in
- *      camera-relative space, keeps the direction runs that can face the camera, and reserves room
+ *   1. **cull**: one workgroup per section slot. Lane 0 drops sections Smart Cull found out of sight,
+ *      frustum-tests the section's 16^3 box in camera-relative space, keeps the direction runs that can face the camera, and reserves room
  *      in the visible list with one `atomicAdd`. The workgroup then writes the kept item indices.
  *   2. **finalize**: one workgroup. Turns the visible count into the draw's instance count, fills
  *      the rest of the last draw chunk with a sentinel the vertex shader drops, and resets the
@@ -37,6 +37,7 @@ import {
 
 import { SECTION_META_STRIDE, RUN_COUNTS_OFFSET, FACE_DIRECTIONS } from './globalBlockBufferGPU'
 import { storageTyped, node } from './shaders/tslCompat'
+import { OCCLUSION_GRID_SIZE, OCCLUSION_MASK_WORDS, OCCLUSION_MAX_HEIGHT } from '../lib/occlusionGrid'
 
 export const CULL_WORKGROUP_SIZE = 64
 const FINALIZE_WORKGROUP_SIZE = 256
@@ -122,7 +123,11 @@ export function createCullUniforms() {
     /** 0 = keep every section (debug / parity checks). */
     frustumCullEnabled: uniform(1),
     /** 0 = keep every direction run. */
-    faceDirectionCullEnabled: uniform(1)
+    faceDirectionCullEnabled: uniform(1),
+    /** 1 = drop the sections with a hidden bit (Smart Cull). */
+    occlusionCullEnabled: uniform(0),
+    /** Section y of bit 0 in the hidden masks. */
+    occlusionMinY: uniform(0)
   }
 }
 
@@ -132,6 +137,8 @@ export type CullResources = {
   args: THREE.IndirectStorageBufferAttribute
   /** 6 planes as vec4(nx, ny, nz, d), camera-relative. */
   frustumPlanes: THREE.StorageBufferAttribute
+  /** `OcclusionGrid.hidden`. */
+  occlusion: THREE.StorageBufferAttribute
 }
 
 /** Cull node; dispatch with `renderer.compute(node, sectionSlots * CULL_WORKGROUP_SIZE)`. */
@@ -140,6 +147,7 @@ export function createSectionCull(res: CullResources, u: CullUniforms) {
   const visibleBuf = storageTyped(res.visible, 'uint', res.visible.count)
   const argsBuf = storageTyped(res.args, 'uint', ARGS_LENGTH).toAtomic()
   const planesBuf = storageTyped(res.frustumPlanes, 'vec4', 6).toReadOnly()
+  const occlusionBuf = storageTyped(res.occlusion, 'uint', res.occlusion.count).toReadOnly()
 
   // per direction run: where it goes in the visible list, how many, where it starts in the stream
   const runBase = workgroupArray('uint', FACE_DIRECTIONS)
@@ -180,6 +188,25 @@ export function createSectionCull(res: CullResources, u: CullUniforms) {
         const boxMax = boxMin.add(vec3(16)).toVar()
 
         const inside = uint(1).toVar()
+        If(u.occlusionCullEnabled.greaterThan(float(0.5)), () => {
+          const wrap = int(OCCLUSION_GRID_SIZE - 1)
+          const column = metaBuf
+            .element(m.add(int(2)))
+            .bitAnd(wrap)
+            .mul(int(OCCLUSION_GRID_SIZE))
+            .add(metaBuf.element(m).bitAnd(wrap))
+          const y = metaBuf
+            .element(m.add(int(1)))
+            .sub(int(u.occlusionMinY))
+            .toVar()
+          If(y.greaterThanEqual(int(0)).and(y.lessThan(int(OCCLUSION_MAX_HEIGHT))), () => {
+            const word = occlusionBuf.element(column.mul(int(OCCLUSION_MASK_WORDS)).add(y.shiftRight(int(5))))
+            const hidden = word.shiftRight(uint(y.bitAnd(int(31)))).bitAnd(uint(1))
+            If(hidden.equal(uint(1)), () => {
+              inside.assign(uint(0))
+            })
+          })
+        })
         If(u.frustumCullEnabled.greaterThan(float(0.5)), () => {
           for (let p = 0; p < 6; p++) {
             const plane = planesBuf.element(uint(p)).toVar()

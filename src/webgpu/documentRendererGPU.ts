@@ -20,6 +20,8 @@ import { createCubeBlockNodeMaterial, createCubeBlockUniforms } from './shaders/
 import { createLegacyBlockNodeMaterial, createLegacyBlockUniforms } from './shaders/legacyBlockNode'
 import { detectWebGpuSupport, maxFacesForLimits, type WebGpuSupport } from './capabilities'
 import { WorldPass } from './worldPass'
+import { GpuTimer } from './gpuTimer'
+import { OcclusionGrid } from '../lib/occlusionGrid'
 
 export type DocumentRendererGPUOptions = {
   canvas: HTMLCanvasElement | OffscreenCanvas
@@ -58,11 +60,19 @@ export class DocumentRendererGPU {
   readonly legacyUniforms = createLegacyBlockUniforms()
   readonly blendUniforms = createLegacyBlockUniforms()
 
+  /** Which sections the camera can see into (Smart Cull); fed by the world renderer, read by the cull passes. */
+  readonly occlusion = new OcclusionGrid()
+  private readonly occlusionMasks = new THREE.StorageBufferAttribute(this.occlusion.hidden, 1)
+  private uploadedOcclusion = 0
+
   private readonly frustumPlanes = new THREE.StorageBufferAttribute(new Float32Array(6 * 4), 4)
   private readonly cubePass: WorldPass<GlobalBlockBufferGPU>
   private readonly legacyPass: WorldPass<GlobalLegacyBufferGPU>
   private readonly blendPass: WorldPass<GlobalLegacyBufferGPU>
   private readonly passes: Array<WorldPass<any>>
+
+  /** GPU time per pass, measured only while something reads it (F3). */
+  readonly gpuTimer: GpuTimer
 
   private disposed = false
   private frame = 0
@@ -86,6 +96,7 @@ export class DocumentRendererGPU {
     readonly support: Extract<WebGpuSupport, { supported: true }>,
     opts: DocumentRendererGPUOptions
   ) {
+    this.gpuTimer = new GpuTimer(renderer)
     const { limits } = support
     this.blocks = new GlobalBlockBufferGPU({ initialCapacityFaces: opts.initialCapacityFaces, maxCapacityFaces: maxFacesForLimits(limits) })
     const maxQuads = Math.floor(Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize) / 16 / 4)
@@ -97,6 +108,7 @@ export class DocumentRendererGPU {
       scene: this.scene,
       chunkIndex: createChunkIndex(),
       frustumPlanes: this.frustumPlanes,
+      occlusion: this.occlusionMasks,
       cullUniforms: this.cullUniforms
     }
     const quadAttributes = (s: GlobalLegacyBufferGPU) => [s.posSky, s.colBlock, s.uvs, s.quadMeta]
@@ -191,6 +203,18 @@ export class DocumentRendererGPU {
     this.cullUniforms.faceDirectionCullEnabled.value = faceDirections ? 1 : 0
   }
 
+  /** Once per frame: brings the hidden sections up to date for a camera in this section and turns the test on or off. */
+  updateOcclusion(enabled: boolean, cameraSectionX: number, cameraSectionY: number, cameraSectionZ: number): void {
+    const active = enabled && this.occlusion.usable
+    this.cullUniforms.occlusionCullEnabled.value = active ? 1 : 0
+    if (!active) return
+    this.occlusion.update(cameraSectionX, cameraSectionY, cameraSectionZ, performance.now())
+    this.cullUniforms.occlusionMinY.value = this.occlusion.minY
+    if (this.uploadedOcclusion === this.occlusion.version) return
+    this.uploadedOcclusion = this.occlusion.version
+    this.occlusionMasks.needsUpdate = true
+  }
+
   setFog(color: THREE.Color | null, near = 1, far = 1000): void {
     for (const u of [this.cubeUniforms, this.legacyUniforms, this.blendUniforms]) {
       u.fogEnabled.value = color ? 1 : 0
@@ -212,6 +236,7 @@ export class DocumentRendererGPU {
     // the camera sits in a container (yaw / pitch / roll) inside the scene: parents first
     this.camera.updateWorldMatrix(true, false)
     updateFrustumPlanes(this.frustumPlanes, this.camera, (this.camera as any).reversedDepth === true)
+    this.gpuTimer.beginFrame()
     for (const pass of this.passes) pass.cullAndFinalize()
     // the hand pass after the world turns autoClear off; the world always starts from a cleared frame
     this.renderer.autoClear = true
@@ -235,6 +260,11 @@ export class DocumentRendererGPU {
     return this.lastStats
   }
 
+  /** After everything drawn this frame, the hand included. */
+  endFrame(): void {
+    this.gpuTimer.endFrame()
+  }
+
   private async readStats(): Promise<void> {
     if (this.readingStats) return
     this.readingStats = true
@@ -256,6 +286,7 @@ export class DocumentRendererGPU {
   /** Drops all world geometry (world switch, reconnect). */
   clearWorld(): void {
     for (const pass of this.passes) pass.stream.clear()
+    this.occlusion.clear()
   }
 
   get stats(): FrameStats {
