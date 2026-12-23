@@ -160,10 +160,9 @@ export function createLegacyBlockNodeMaterial(
     return out
   })()
 
-  // models have faces seen from both sides (plants, panes)
-  material.side = THREE.DoubleSide
-  // three draws transparent double-sided meshes twice (back faces, then front) unless told not to; ShaderMaterial (WebGL) defaults to once
-  material.forceSinglePass = true
+  // the mesher emits both sides of whatever is seen from both (water, plants, panes): two-sided would draw those twice,
+  // which made water 91% opaque instead of 70%
+  material.side = THREE.FrontSide
   material.depthTest = true
   if (opts.transparent) {
     material.transparent = true
