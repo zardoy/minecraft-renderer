@@ -3,9 +3,9 @@
  *
  * Registers through the same `GraphicsBackendLoader` seam as the three.js backends, so the app can
  * select it at runtime. Renders the world geometry (full blocks, other block shapes, water and
- * glass) with GPU culling and indirect draws (see `documentRendererGPU.ts`), plus entities and
- * positional sound through the three.js modules. Not ported yet: sky, hand, particles, block break,
- * cursor box, section fade, smart cull.
+ * glass) with GPU culling and indirect draws (see `documentRendererGPU.ts`), plus entities, the hand,
+ * the block outline and positional sound through the three.js modules. What is missing is listed in
+ * the README ("WebGPU renderer").
  */
 
 import { Vec3 } from 'vec3'

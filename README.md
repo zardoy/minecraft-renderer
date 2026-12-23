@@ -2,12 +2,12 @@
 
 ![Minecraft Renderer](./logo.webp)
 
-One of the best Minecraft world rendererers implemented from scratch. Uses Three.js WebGL 2 backend. Designed for performance testing, experimentation, and integration into Minecraft clients or other use cases for game world display.
+One of the best Minecraft world rendererers implemented from scratch. Renders with WebGPU where the browser has it and with WebGL 2 everywhere else, both through Three.js. Designed for performance testing, experimentation, and integration into Minecraft clients or other use cases for game world display.
 
 Features:
 
 - 💡 Full-featured: hand, third-person view, entities, debug features and even more!
-- ⚡️ Leverages all available WebGL 2 and WASM world meshing for the maximum performance
+- ⚡️ GPU-driven WebGPU renderer, WebGL 2 renderer and WASM world meshing for the maximum performance ([how fast is WebGPU](#webgpu-renderer))
 - 📦 Implemented from scratch; small bundle size and runtime footprint
 - ⚙️ Easily customizable: modular architecture with Three.js API
 
@@ -24,7 +24,31 @@ Features:
 - Optional off-thread graphics backend (render in a worker!)
 - Smooth lighting (lighting data has to be provided)
 
+## WebGPU renderer
+
+On WebGPU the graphics card decides what to draw. The whole world sits in GPU buffers, a compute shader finds the visible sections every frame, and each kind of geometry is one indirect draw call. The main thread does almost nothing per frame, however much is in view.
+
+Measured on an Apple M5 Mac in Chrome, render distance 16 (1089 chunks), same world, same build:
+
+|                                                | WebGPU  | WebGL 2   |
+| ---------------------------------------------- | ------- | --------- |
+| Main thread time per frame, turning around     | ~0.5 ms | 6.5-10 ms |
+| FPS while turning around (120 Hz screen)       | 120     | 88-113    |
+| Frames longer than 33 ms while the world loads | 1       | 498       |
+| Longest frame while the world loads            | 34 ms   | 451 ms    |
+| Time until all chunks are on screen            | 78 s    | 114 s     |
+
+Loading numbers are from one run each. The WebGPU renderer does not draw everything the WebGL one does yet (see below), which makes the comparison slightly kinder to it.
+
+**Which renderer is used:** `createGraphicsBackendAuto` picks WebGPU when the browser and the graphics card support it, and WebGL otherwise. Browsers on VR headsets get WebGL, because VR is only implemented there. `resolveAutoBackend()` tells you the choice and the reason. To force one, use `createGraphicsBackendWebGPU` or one of the WebGL backends.
+
+**Browsers:** Chrome and Edge 113+, Safari 26+ (macOS and iOS). Tested on Chrome (macOS) and Safari (iOS 26).
+
+**Not on WebGPU yet:** sky, sun, moon, stars and clouds (plain background colour), rain, block break particles and fireworks, third-person camera, waypoints, menu background, chunk border debug view, VR, and rendering in a worker (it runs on the main thread). See-through faces are not sorted by distance.
+
 ### Browser support
+
+The table is for the WebGL renderer, which every browser can fall back to.
 
 **Requires WebGL 2.0.** WebGL 1 is not supported as a full-feature path (shader cubes and several block shaders need WebGL2).
 
@@ -53,7 +77,7 @@ Optional extensions (`WEBGL_multi_draw`, instanced base vertex) improve draw-cal
                                ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │                     GraphicsBackend (Three.js)                   │
-│  - WebGL rendering via Three.js                                  │
+│  - WebGPU or WebGL rendering via Three.js                        │
 │  - Scene, camera, and lighting management                        │
 │  - Mesher worker coordination                                    │
 └─────────────────────────────────────────────────────────────────┘
@@ -305,6 +329,13 @@ src/
 │   ├── documentRenderer.ts   # Render loop management
 │   ├── worldGeometryHandler.ts   # Chunk geometry
 │   └── starField.ts      # Night sky effect
+├── webgpu/               # WebGPU backend
+│   ├── graphicsBackendWebGPU.ts  # Backend entry
+│   ├── graphicsBackendAuto.ts    # WebGPU when supported, else WebGL
+│   ├── worldRendererWebGPU.ts    # World, camera, hand, entities
+│   ├── documentRendererGPU.ts    # GPU buffers, passes, frame submission
+│   ├── cullCompute.ts            # Visibility on the GPU
+│   └── shaders/                  # Block materials (TSL)
 └── playground/           # Development environment
     ├── playground.ts     # Main playground entry
     └── playground.html   # HTML template
