@@ -263,7 +263,7 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
   stopMesherMessagesProcessing = false
 
   abortController = new AbortController()
-  private valtioUnsubs: Array<() => void> = []
+  protected valtioUnsubs: Array<() => void> = []
   lastRendered = 0
   renderingActive = true
   geometryReceiveCountPerSec = 0

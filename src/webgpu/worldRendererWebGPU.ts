@@ -32,6 +32,8 @@ import { selectReadySectionFlushes } from '../lighting/versioning/pendingSection
 import { EntityLightController } from '../lighting/entity/entityLightController'
 import { SceneOrigin } from '../three/sceneOrigin'
 import { CameraShake } from '../three/cameraShake'
+import { CursorBlock } from '../three/world/cursorBlock'
+import { cursorLinesWebGPU } from './cursorLinesGPU'
 import { Entities } from '../three/entities'
 import { ThreeJsSound } from '../three/threeJsSound'
 import { createHoldingBlock } from '../three/holdingBlockFactory'
@@ -127,6 +129,8 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   /** First-person hand / held item, main and off hand (drawn after the world, over a cleared depth buffer). */
   holdingBlock: IHoldingBlock
   holdingBlockLeft: IHoldingBlock
+  /** Outline of the block looked at and the cracks on the one being dug. */
+  readonly cursorBlock: CursorBlock
   readonly ambientLight = new THREE.AmbientLight(0xcc_cc_cc, LEGACY_TO_PHYSICAL_LIGHT)
   readonly directionalLight = new THREE.DirectionalLight(0xff_ff_ff, 0.5 * LEGACY_TO_PHYSICAL_LIGHT)
   private skyLevel = 1
@@ -155,6 +159,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.scene.add(this.directionalLight)
 
     this.cameraShake = new CameraShake(this, this.onRender)
+    this.cursorBlock = new CursorBlock(this, cursorLinesWebGPU)
     this.entityLightController = new EntityLightController({
       getLight: (x, y, z) => this.rendererLightCache.getLight(x, y, z),
       getSkyLevel: () => this.skyLevel,
@@ -184,6 +189,10 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   /** 16 bytes per face instead of 168: leaves and grass blocks are most of a forest's non-cube geometry. */
   protected override isShaderCubeCutoutEnabled(): boolean {
     return this.isShaderCubeBlocksEnabled()
+  }
+
+  get renderer(): THREE.WebGPURenderer {
+    return this.documentRenderer.renderer
   }
 
   get camera(): THREE.PerspectiveCamera {
@@ -298,6 +307,18 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   private readyHand(hand: IHoldingBlock): void {
     hand.ready = true
     hand.updateItem()
+  }
+
+  override watchReactivePlayerState(): void {
+    super.watchReactivePlayerState()
+    this.valtioUnsubs.push(
+      this.onReactivePlayerStateUpdated('lookingAtBlock', value => {
+        this.cursorBlock.setHighlightCursorBlock(value ? new Vec3(value.x, value.y, value.z) : null, value?.shapes)
+      }),
+      this.onReactivePlayerStateUpdated('diggingBlock', value => {
+        this.cursorBlock.updateBreakAnimation(value, value?.stage ?? null, value?.mergedShape)
+      })
+    )
   }
 
   private renderHands(): void {
@@ -543,6 +564,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.advanceCamera(start)
     this.entities.render()
     for (const onRender of this.onRender) onRender(deltaTime)
+    this.cursorBlock.render()
 
     const config = this.displayOptions.inWorldRenderingConfig
     const camera = this.documentRenderer.camera
@@ -594,6 +616,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
 
   destroy(): void {
     this.entities.clear()
+    this.cursorBlock.dispose()
     this.clearPendingSectionUpdates()
     this.holdingBlock.dispose()
     this.holdingBlockLeft.dispose()
