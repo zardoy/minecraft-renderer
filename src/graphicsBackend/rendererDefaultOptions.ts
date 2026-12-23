@@ -520,7 +520,7 @@ export const RENDERER_OPTIONS_META: Partial<Record<RendererDefaultOptionKey, Ren
   },
   vrSupport: {
     text: 'VR support',
-    tooltip: 'Shows VR entry; does not force VR on.'
+    tooltip: 'Shows VR entry; does not force VR on. Needs a WebGL renderer (Auto picks one in headset browsers).'
   },
   vrPageGameRendering: {
     text: 'VR page game rendering'
