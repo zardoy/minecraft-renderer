@@ -14,7 +14,7 @@
 import * as THREE from 'three/webgpu'
 
 import { GlobalBlockBufferGPU } from './globalBlockBufferGPU'
-import { GlobalLegacyBufferGPU } from './globalLegacyBufferGPU'
+import { GlobalLegacyBufferGPU, BYTES_PER_QUAD } from './globalLegacyBufferGPU'
 import { createChunkIndex, createCullUniforms, updateFrustumPlanes } from './cullCompute'
 import { createCubeBlockNodeMaterial, createCubeBlockUniforms } from './shaders/cubeBlockNode'
 import { createLegacyBlockNodeMaterial, createLegacyBlockUniforms } from './shaders/legacyBlockNode'
@@ -45,8 +45,6 @@ export type FrameStats = {
   sectionCount: number
   uploadsPending: boolean
 }
-
-const BYTES_PER_QUAD_GPU = 4 * 40
 
 export class DocumentRendererGPU {
   readonly scene = new THREE.Scene()
@@ -111,7 +109,7 @@ export class DocumentRendererGPU {
       occlusion: this.occlusionMasks,
       cullUniforms: this.cullUniforms
     }
-    const quadAttributes = (s: GlobalLegacyBufferGPU) => [s.posSky, s.colBlock, s.uvs, s.quadMeta]
+    const quadAttributes = (s: GlobalLegacyBufferGPU) => [s.vertices, s.quadMeta]
 
     this.cubePass = new WorldPass(
       'worldCubesGPU',
@@ -282,7 +280,7 @@ export class DocumentRendererGPU {
 
   /** Estimated GPU bytes held by the world streams. */
   get gpuBytes(): number {
-    return this.blocks.cpuBytes + (this.legacy.capacity + this.blend.capacity) * BYTES_PER_QUAD_GPU
+    return this.blocks.cpuBytes + (this.legacy.capacity + this.blend.capacity) * BYTES_PER_QUAD
   }
 
   /** Drops all world geometry (world switch, reconnect). */

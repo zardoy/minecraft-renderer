@@ -39,6 +39,7 @@ import {
 
 import { storageTyped } from './tslCompat'
 import { SECTION_INDEX_SHIFT, type GlobalLegacyBufferGPU } from '../globalLegacyBufferGPU'
+import { unpackVertexTsl } from '../quadVertexFormat'
 import { SECTION_META_STRIDE } from '../globalBlockBufferGPU'
 import { DRAW_CHUNK_QUADS, VISIBLE_SENTINEL } from '../cullCompute'
 import { DEFAULT_LIGHTMAP_PARAMS } from '../../lib/blockEntityLighting'
@@ -77,10 +78,8 @@ export function createLegacyBlockNodeMaterial(
   const material = new THREE.NodeMaterial()
   material.name = opts.transparent ? 'blendBlockNodeMaterial' : 'legacyBlockNodeMaterial'
 
-  const posSkyBuf = storageTyped(stream.posSky, 'vec4', stream.posSky.count).toReadOnly()
-  const colBlockBuf = storageTyped(stream.colBlock, 'vec4', stream.colBlock.count).toReadOnly()
-  const uvsBuf = storageTyped(stream.uvs, 'vec2', stream.uvs.count).toReadOnly()
-  const quadMetaBuf = storageTyped(stream.quadMeta, 'uint', stream.quadMeta.count * 2).toReadOnly()
+  const verticesBuf = storageTyped(stream.vertices, 'uvec4', stream.vertices.count).toReadOnly()
+  const quadMetaBuf = storageTyped(stream.quadMeta, 'uint', stream.quadMeta.count).toReadOnly()
   const sectionMetaBuf = storageTyped(stream.sectionMeta, 'int', stream.sectionMeta.count * SECTION_META_STRIDE).toReadOnly()
   const visibleBuf = storageTyped(visibleQuads, 'uint', visibleQuads.count).toReadOnly()
 
@@ -99,21 +98,18 @@ export function createLegacyBlockNodeMaterial(
     const live = listed.notEqual(uint(VISIBLE_SENTINEL)).toVar()
     const quad = select(live, listed, uint(0)).toVar()
 
-    const vertBase = quadMetaBuf.element(quad.mul(uint(2))).toVar()
-    const packed = quadMetaBuf.element(quad.mul(uint(2)).add(uint(1))).toVar()
+    const packed = quadMetaBuf.element(quad).toVar()
     const slot = uint(vertexIndex).bitAnd(uint(3))
     const corner = packed.shiftRight(slot.mul(uint(2))).bitAnd(uint(3))
-    const vertexId = vertBase.add(corner).toVar()
+    const vertex = unpackVertexTsl(verticesBuf.element(quad.mul(uint(4)).add(corner)).toVar())
 
     const sectionIndex = packed.shiftRight(uint(SECTION_INDEX_SHIFT)).bitAnd(uint(0xf_ff_ff))
     const s = int(sectionIndex).mul(int(SECTION_META_STRIDE)).toVar()
 
-    const posSky = posSkyBuf.element(vertexId).toVar()
-    const colBlock = colBlockBuf.element(vertexId).toVar()
-    vUv.assign(uvsBuf.element(vertexId))
-    vColor.assign(colBlock.xyz)
-    vSky.assign(posSky.w)
-    vBlock.assign(colBlock.w)
+    vUv.assign(vertex.uv)
+    vColor.assign(vertex.color)
+    vSky.assign(vertex.sky)
+    vBlock.assign(vertex.block)
 
     // positions are relative to the section centre; the section record holds section indices
     const sectionBase = vec3(
@@ -131,7 +127,7 @@ export function createLegacyBlockNodeMaterial(
           .mul(int(16))
       )
     )
-    const relativePos = sectionBase.add(u.originDelta).add(posSky.xyz).add(vec3(8)).sub(u.cameraOriginFrac)
+    const relativePos = sectionBase.add(u.originDelta).add(vertex.position).add(vec3(8)).sub(u.cameraOriginFrac)
 
     const mvPosition = modelViewMatrix.mul(vec4(relativePos, 1))
     vFogDepth.assign(mvPosition.z.negate())

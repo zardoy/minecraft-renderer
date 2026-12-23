@@ -8,25 +8,23 @@
  * same shape as the cube path and is drawn the same way (see `worldPass.ts`): quads pulled from
  * storage through the cull pass's visible list, one indexed indirect draw per buffer.
  *
- * Vertex data is packed into two vec4 streams plus a vec2:
- *   posSky   = (x, y, z, skyLight)     position relative to the section centre (-8..8)
- *   colBlock = (r, g, b, blockLight)
- *   uvs      = (u, v)
- * vec4 rather than vec3: three.js pads 3-component storage attributes into a new array on first
- * upload and drops our reference to the original, so later edits would never reach the GPU.
+ * A quad is 4 vertices of 16 bytes (see `quadVertexFormat.ts`), stored at 4 x its index, plus one word:
+ * 68 bytes.
  */
 
 import * as THREE from 'three/webgpu'
 import { SECTION_META_STRIDE } from './globalBlockBufferGPU'
 import { DirtyRanges } from './dirtyRanges'
+import { VERTEX_WORDS, packVertices } from './quadVertexFormat'
 
 export const VERTS_PER_QUAD = 4
 export const DRAW_VERTS_PER_QUAD = 6
 
-/** Bytes per vertex across all attribute buffers (posSky 16 + colBlock 16 + uv 8). */
-export const BYTES_PER_VERTEX = 40
+const WORDS_PER_QUAD = VERTS_PER_QUAD * VERTEX_WORDS
+/** 4 vertices and the quad's own word. */
+export const BYTES_PER_QUAD = WORDS_PER_QUAD * 4 + 4
 
-/** Bit position of the section-metadata index inside `quadMeta.y`. */
+/** Bit position of the section-metadata index inside a quad's word. */
 export const SECTION_INDEX_SHIFT = 12
 
 const INITIAL_CAPACITY_QUADS = 128_000
@@ -73,19 +71,12 @@ export type GlobalLegacyBufferGPUOptions = {
 }
 
 export class GlobalLegacyBufferGPU {
-  posSky!: THREE.StorageBufferAttribute
-  colBlock!: THREE.StorageBufferAttribute
-  uvs!: THREE.StorageBufferAttribute
-  /**
-   * Per quad: (vertexBase, packed). `packed` holds the corner permutation in bits 0..7 (see
-   * `quadCornerPermutation`) and the owning section's metadata index in bits 12..31.
-   */
+  /** uvec4 per vertex, see `quadVertexFormat.ts`. */
+  vertices!: THREE.StorageBufferAttribute
+  /** Per quad: the corner permutation in bits 0..7 (see `quadCornerPermutation`), the owning section's metadata index in bits 12..31. */
   quadMeta!: THREE.StorageBufferAttribute
   /** Same layout as the cube path's sectionMeta, so cullCompute can consume it. */
   readonly sectionMeta: THREE.StorageBufferAttribute
-  /** Compacted visible quad indices written by the cull pass. */
-  visibleQuads!: THREE.StorageBufferAttribute
-
   /** Bumped whenever the storage attributes are replaced (growth): bindings must be rebuilt. */
   generation = 0
 
@@ -93,9 +84,7 @@ export class GlobalLegacyBufferGPU {
   private readonly maxCapacityQuads: number
   private readonly maxSections: number
 
-  private posSkyCpu!: Float32Array
-  private colBlockCpu!: Float32Array
-  private uvsCpu!: Float32Array
+  private verticesCpu!: Uint32Array
   private quadMetaCpu!: Uint32Array
   private readonly meta: Int32Array
 
@@ -133,26 +122,16 @@ export class GlobalLegacyBufferGPU {
   }
 
   private allocateStorage(quads: number, copyFrom?: GlobalLegacyBufferGPU): void {
-    const verts = quads * VERTS_PER_QUAD
-    const posSky = new Float32Array(verts * 4)
-    const colBlock = new Float32Array(verts * 4)
-    const uvs = new Float32Array(verts * 2)
-    const quadMeta = new Uint32Array(quads * 2)
+    const vertices = new Uint32Array(quads * WORDS_PER_QUAD)
+    const quadMeta = new Uint32Array(quads)
     if (copyFrom) {
-      posSky.set(this.posSkyCpu)
-      colBlock.set(this.colBlockCpu)
-      uvs.set(this.uvsCpu)
+      vertices.set(this.verticesCpu)
       quadMeta.set(this.quadMetaCpu)
     }
-    this.posSkyCpu = posSky
-    this.colBlockCpu = colBlock
-    this.uvsCpu = uvs
+    this.verticesCpu = vertices
     this.quadMetaCpu = quadMeta
-    this.posSky = new THREE.StorageBufferAttribute(posSky, 4)
-    this.colBlock = new THREE.StorageBufferAttribute(colBlock, 4)
-    this.uvs = new THREE.StorageBufferAttribute(uvs, 2)
-    this.quadMeta = new THREE.StorageBufferAttribute(quadMeta, 2)
-    this.visibleQuads = new THREE.StorageBufferAttribute(new Uint32Array(quads), 1)
+    this.vertices = new THREE.StorageBufferAttribute(vertices, VERTEX_WORDS)
+    this.quadMeta = new THREE.StorageBufferAttribute(quadMeta, 1)
     this.generation++
   }
 
@@ -198,30 +177,9 @@ export class GlobalLegacyBufferGPU {
   }
 
   private writeGeometry(slot: Slot, geo: LegacySectionGeometry, quadCount: number): void {
-    const vertBase = slot.quadStart * VERTS_PER_QUAD
-    const vertCount = quadCount * VERTS_PER_QUAD
-    const posSky = this.posSkyCpu
-    const colBlock = this.colBlockCpu
-    const { positions, colors, skyLights, blockLights } = geo
-    for (let v = 0; v < vertCount; v++) {
-      const d = (vertBase + v) * 4
-      const s = v * 3
-      posSky[d] = positions[s]!
-      posSky[d + 1] = positions[s + 1]!
-      posSky[d + 2] = positions[s + 2]!
-      posSky[d + 3] = skyLights[v] ?? 1
-      colBlock[d] = colors[s] ?? 1
-      colBlock[d + 1] = colors[s + 1] ?? 1
-      colBlock[d + 2] = colors[s + 2] ?? 1
-      colBlock[d + 3] = blockLights[v] ?? 0
-    }
-    this.uvsCpu.set(geo.uvs.subarray(0, vertCount * 2), vertBase * 2)
-
+    packVertices(geo, quadCount * VERTS_PER_QUAD, this.verticesCpu, slot.quadStart * VERTS_PER_QUAD)
     for (let q = 0; q < quadCount; q++) {
-      const localVertBase = q * VERTS_PER_QUAD
-      const o = (slot.quadStart + q) * 2
-      this.quadMetaCpu[o] = vertBase + localVertBase
-      this.quadMetaCpu[o + 1] = GlobalLegacyBufferGPU.packQuad(geo.indices, q * DRAW_VERTS_PER_QUAD, localVertBase, slot.metaIndex)
+      this.quadMetaCpu[slot.quadStart + q] = GlobalLegacyBufferGPU.packQuad(geo.indices, q * DRAW_VERTS_PER_QUAD, q * VERTS_PER_QUAD, slot.metaIndex)
     }
     this.dirtyQuads.add(slot.quadStart, slot.quadStart + quadCount)
   }
@@ -312,10 +270,8 @@ export class GlobalLegacyBufferGPU {
   flushUploads(): boolean {
     this.dirtyMeta.flush([[this.sectionMeta, SECTION_META_STRIDE]])
     return this.dirtyQuads.flush([
-      [this.posSky, VERTS_PER_QUAD * 4],
-      [this.colBlock, VERTS_PER_QUAD * 4],
-      [this.uvs, VERTS_PER_QUAD * 2],
-      [this.quadMeta, 2]
+      [this.vertices, WORDS_PER_QUAD],
+      [this.quadMeta, 1]
     ])
   }
 
@@ -330,7 +286,7 @@ export class GlobalLegacyBufferGPU {
 
   /** CPU-side bytes, surfaced to the memory harness. */
   get cpuBytes(): number {
-    return this.posSkyCpu.byteLength + this.colBlockCpu.byteLength + this.uvsCpu.byteLength + this.quadMetaCpu.byteLength + this.meta.byteLength
+    return this.verticesCpu.byteLength + this.quadMetaCpu.byteLength + this.meta.byteLength
   }
 
   /** Drops every section (world switch, reconnect). Storage is kept for reuse. */
