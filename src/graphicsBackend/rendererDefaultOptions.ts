@@ -317,7 +317,8 @@ export const RENDERER_OPTIONS_META: Partial<Record<RendererDefaultOptionKey, Ren
   },
   rendererWorldPerformance: {
     text: 'World performance',
-    tooltip: 'Background workers for chunk geometry. Recreates mesher workers and reloads chunks.',
+    tooltip:
+      'World meshers: background workers that build chunk geometry (Low Energy 1, Normal 2, Maximum up to 8). More meshers load chunks faster, but cause more FPS drops when big chunks arrive. Recreates the workers and reloads chunks.',
     requiresChunksReload: true,
     possibleValues: [
       ['low-energy', 'Low Energy'],

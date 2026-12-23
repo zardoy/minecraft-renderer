@@ -67,8 +67,9 @@ const createGraphicsBackendAuto: GraphicsBackendLoader = async (initOptions: Gra
 }
 
 createGraphicsBackendAuto.id = 'auto'
-createGraphicsBackendAuto.displayName = 'Auto (WebGPU, WebGL fallback)'
-createGraphicsBackendAuto.description = 'Prefers the GPU-driven WebGPU backend and falls back to three.js/WebGL when unavailable.'
+createGraphicsBackendAuto.displayName = 'Auto (WebGPU, else WebGL Blocking)'
+createGraphicsBackendAuto.description =
+  'WebGPU Blocking where the browser has a hardware WebGPU adapter, WebGL Blocking otherwise (no WebGPU, a software adapter, or WebGPU failed to start).'
 
 export default createGraphicsBackendAuto
 export { createGraphicsBackendAuto }

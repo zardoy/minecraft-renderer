@@ -198,10 +198,10 @@ export const createGraphicsBackendOffThread: GraphicsBackendLoader = async initO
   return backend
 }
 createGraphicsBackendOffThread.id = 'threejs-off-thread'
-createGraphicsBackendOffThread.displayName = 'three.js Multi-thread EXPERIMENTAL'
+createGraphicsBackendOffThread.displayName = 'WebGL Offscreen (experimental)'
 createGraphicsBackendOffThread.description = [
   '(UNSTABLE, DO NOT USE ON ANDROID).',
-  'Edge-cutting technology that uses a dedicated thread for graphics.',
+  'three.js on WebGL2 in a worker with an OffscreenCanvas: the world renders off the main thread.',
   'Slightly higher power and RAM usage.',
   'More stable FPS (mid-range devices), but possible inputlag if TPS is low.',
   'On low-end devices it might result in device throttling and stuttering.'

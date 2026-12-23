@@ -103,7 +103,7 @@ function createBackendMethods(world: WorldRendererWebGPU) {
 
 class WebGPUBackend implements GraphicsBackend {
   id = 'webgpu'
-  displayName = 'WebGPU (GPU-driven)'
+  displayName = 'WebGPU Blocking'
 
   private documentRenderer: DocumentRendererGPU | undefined
   private worldRenderer: WorldRendererWebGPU | undefined
@@ -228,8 +228,9 @@ const createGraphicsBackendWebGPU: GraphicsBackendLoader = async (initOptions: G
 }
 
 createGraphicsBackendWebGPU.id = 'webgpu'
-createGraphicsBackendWebGPU.displayName = 'WebGPU (GPU-driven)'
-createGraphicsBackendWebGPU.description = 'World geometry culled on the GPU and drawn with indirect draws. Requires WebGPU.'
+createGraphicsBackendWebGPU.displayName = 'WebGPU Blocking'
+createGraphicsBackendWebGPU.description =
+  'WebGPU, rendering on the main thread (Blocking): the world is culled on the GPU and drawn with a few indirect draws, so far less CPU per frame. Requires WebGPU (Chrome / Edge 113+, Safari 26).'
 
 export default createGraphicsBackendWebGPU
 export { createGraphicsBackendWebGPU, WebGPUBackend }
