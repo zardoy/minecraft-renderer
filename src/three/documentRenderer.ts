@@ -77,7 +77,7 @@ export const WORKER_FRAME_TIMES = 'workerFrameTimes'
  * The off-thread renderer has no DOM for the FPS bar: the worker records each frame's interval and CPU time and posts them to the page
  * about every 100 ms, where the same bar draws them (graphicsBackendOffThread).
  */
-class WorkerFrameReporter {
+export class WorkerFrameReporter {
   private frames: number[] = []
   private lastStart = 0
   private frameStart = 0

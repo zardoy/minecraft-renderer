@@ -100,9 +100,13 @@ const buildOptions = createWorkerBuildOptions({
   }
 })
 
-if (watch) {
-  const ctx = await context(buildOptions)
-  await ctx.watch()
-} else {
-  await build(buildOptions)
+// the render workers: WebGL (threeWorker.js) and WebGPU (webgpuWorker.js)
+for (const entryPoint of ['./src/three/threeWorker.ts', './src/webgpu/webgpuWorker.ts']) {
+  const workerOptions = { ...buildOptions, entryPoints: [path.join(rootDir, entryPoint)] }
+  if (watch) {
+    const ctx = await context(workerOptions)
+    await ctx.watch()
+  } else {
+    await build(workerOptions)
+  }
 }

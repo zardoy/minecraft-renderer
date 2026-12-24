@@ -42,9 +42,11 @@ Loading numbers are from one run each. The WebGPU renderer does not draw everyth
 
 **Which renderer is used:** `createGraphicsBackendAuto` picks WebGPU when the browser and the graphics card support it, and WebGL otherwise. Browsers on VR headsets get WebGL, because VR is only implemented there. `resolveAutoBackend()` tells you the choice and the reason. To force one, use `createGraphicsBackendWebGPU` or one of the WebGL backends.
 
+**In a worker (experimental):** `createGraphicsBackendWebGPUOffThread` runs the same WebGPU renderer in a worker with an OffscreenCanvas, off the main thread. Auto never picks it. The app has to serve `dist/webgpuWorker.js` next to the mesher workers (`bundlePrepareMesherWorkers` copies it). World sounds do not play with it yet, and it does not run in single file builds.
+
 **Browsers:** Chrome and Edge 113+, Safari 26+ (macOS and iOS). Tested on Chrome (macOS) and Safari (iOS 26).
 
-**Not on WebGPU yet:** sky, sun, moon, stars and clouds (plain background colour), rain, block break particles and fireworks, third-person camera, waypoints, menu background, chunk border debug view, VR, and rendering in a worker (it runs on the main thread). See-through faces are not sorted by distance.
+**Not on WebGPU yet:** sky, sun, moon, stars and clouds (plain background colour), rain, block break particles and fireworks, third-person camera, waypoints, menu background, chunk border debug view and VR. See-through faces are not sorted by distance.
 
 ### Browser support
 
@@ -332,6 +334,8 @@ src/
 ├── webgpu/               # WebGPU backend
 │   ├── graphicsBackendWebGPU.ts  # Backend entry
 │   ├── graphicsBackendAuto.ts    # WebGPU when supported, else WebGL
+│   ├── graphicsBackendWebGPUOffThread.ts  # The same renderer in a worker (page side)
+│   ├── webgpuWorker.ts           # Worker side, bundled to dist/webgpuWorker.js
 │   ├── worldRendererWebGPU.ts    # World, camera, hand, entities
 │   ├── documentRendererGPU.ts    # GPU buffers, passes, frame submission
 │   ├── cullCompute.ts            # Visibility on the GPU
