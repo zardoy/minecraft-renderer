@@ -65,8 +65,12 @@ const workerWorldViewBridges = new WeakMap<Worker, WorkerWorldViewBridge>()
 export class WorldViewWorker extends (EventEmitter as new () => TypedEmitter<WorldViewEvents>) {
   static readonly restorerName = 'WorldViewWorker'
 
-  static restoreTransferred(_data: any, worker?: Worker): WorldViewWorker {
+  /** Render distance at the time the world started; later changes come as `renderDistance` events. */
+  viewDistance?: number
+
+  static restoreTransferred(data: any, worker?: Worker): WorldViewWorker {
     const worldView = new WorldViewWorker()
+    worldView.viewDistance = data?.viewDistance
     if (!worker) {
       return worldView
     }
@@ -185,7 +189,7 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
   /**
    * Prepare this WorldView for transfer to a worker thread.
    */
-  prepareForTransfer(worker?: Worker): { __restorer: string } {
+  prepareForTransfer(worker?: Worker): { __restorer: string; viewDistance: number } {
     if (worker) {
       const oldEmit = this.emit.bind(this) as any
       this.emit = ((eventName: keyof WorldViewEvents, ...args: any[]) => {
@@ -199,7 +203,8 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
       }) as any
     }
     return {
-      __restorer: WorldViewWorker.restorerName
+      __restorer: WorldViewWorker.restorerName,
+      viewDistance: this.viewDistance
     }
   }
 

@@ -16,12 +16,12 @@ import type { GraphicsBackend, GraphicsBackendLoader, GraphicsInitOptions, Displ
 import type { UpdateCameraOptions } from '../graphicsBackend/types'
 import type { FeedChunkPacketPayload } from '../worldView/types'
 import { setSectionTraceEnabled } from '../lib/sectionTrace'
-import { TopRightStats } from '../three/documentRenderer'
 import { getEffectMethods } from '../three/effectMethods'
 import { DocumentRendererGPU } from './documentRendererGPU'
 import { detectWebGpuSupport } from './capabilities'
 import { cutoutTilesOfAtlas } from './cutoutTiles'
 import { WorldRendererWebGPU } from './worldRendererWebGPU'
+import { createPageHost, type FrameStatsPanel, type WebGPUBackendHost } from './backendHost'
 import { getShaderCubeResources } from '../wasm-mesher/bridge/shaderCubeBridge'
 
 /** Nearest-filtered, non-flipped atlas texture, like the WebGL path's. */
@@ -112,15 +112,20 @@ class WebGPUBackend implements GraphicsBackend {
   private documentRenderer: DocumentRendererGPU | undefined
   private worldRenderer: WorldRendererWebGPU | undefined
   private methods: ReturnType<typeof createBackendMethods> | undefined
-  private canvas: HTMLCanvasElement | undefined
-  private stats: TopRightStats | undefined
+  private stats: FrameStatsPanel | undefined
+  private sizeChanged = false
   private rendering = true
   private frameRequest: number | undefined
 
-  constructor(private readonly initOptions: GraphicsInitOptions) {}
+  constructor(
+    private readonly initOptions: GraphicsInitOptions,
+    private readonly host: WebGPUBackendHost = createPageHost()
+  ) {}
 
-  private readonly resize = (): void => {
-    this.documentRenderer?.setSize(globalThis.innerWidth, globalThis.innerHeight, Math.min(globalThis.devicePixelRatio || 1, 2))
+  private applySize(): void {
+    const { width, height, pixelRatio } = this.host.getSize()
+    this.sizeChanged = false
+    this.documentRenderer?.setSize(width, height, Math.min(pixelRatio || 1, 2))
   }
 
   private readonly tick = (): void => {
@@ -129,6 +134,8 @@ class WebGPUBackend implements GraphicsBackend {
     if (statsVisible !== undefined) this.stats?.setVisibility(statsVisible)
     if (!this.rendering || !this.worldRenderer?.active) return
     this.stats?.markStart()
+    // a new size clears the canvas: right before the draw, so that the empty canvas is never shown
+    if (this.sizeChanged) this.applySize()
     // entity movement and damage tints run on the global tween group (the WebGL backend updates it the same way)
     tween.update()
     this.worldRenderer.render()
@@ -160,11 +167,8 @@ class WebGPUBackend implements GraphicsBackend {
     if (palette && !palette.isReady()) palette.createTexture()
     const tintPalette = (palette?.getTexture() as unknown as THREE.Texture | null) ?? whiteTintPalette()
 
-    const canvas = document.createElement('canvas')
-    canvas.id = 'viewer-canvas'
-    document.body.append(canvas)
-    this.canvas = canvas
-    this.stats = new TopRightStats(canvas, this.initOptions.config.statsVisible, { gpuPanel: false })
+    const canvas = this.host.openCanvas()
+    this.stats = this.host.createStats(this.initOptions.config.statsVisible)
 
     const viewDistance = Number((options.worldView as any)?.viewDistance) || 8
     this.documentRenderer = await DocumentRendererGPU.create({
@@ -174,8 +178,10 @@ class WebGPUBackend implements GraphicsBackend {
       cutoutTiles: cutoutTilesOfAtlas(resources.blocksAtlasImage),
       initialCapacityFaces: estimateFaces(viewDistance)
     })
-    this.resize()
-    globalThis.addEventListener('resize', this.resize, { passive: true })
+    this.applySize()
+    this.host.onResize = () => {
+      this.sizeChanged = true
+    }
 
     // WorldRendererCommon connects itself to the world view and owns the mesher workers
     this.worldRenderer = new WorldRendererWebGPU(this.documentRenderer, this.initOptions, options)
@@ -224,7 +230,6 @@ class WebGPUBackend implements GraphicsBackend {
   disconnect(): void {
     if (this.frameRequest !== undefined) cancelAnimationFrame(this.frameRequest)
     this.frameRequest = undefined
-    globalThis.removeEventListener('resize', this.resize)
     this.worldRenderer?.destroy()
     this.worldRenderer = undefined
     this.methods = undefined
@@ -232,8 +237,7 @@ class WebGPUBackend implements GraphicsBackend {
     this.documentRenderer = undefined
     this.stats?.dispose()
     this.stats = undefined
-    this.canvas?.remove()
-    this.canvas = undefined
+    this.host.closeCanvas()
     if ((globalThis as any).world instanceof WorldRendererWebGPU) (globalThis as any).world = undefined
   }
 }

@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { DebugGui } from '../lib/DebugGui'
+import { loadThreeJsTextureFromUrlSync } from './threeJsUtils'
 import { DEFAULT_WATER_FOG_COLOR, getWaterFogEnd, waterFogColorToRgb } from './waterFog'
 
 export const DEFAULT_TEMPERATURE = 0.75
@@ -72,24 +73,17 @@ export class SkyboxRenderer {
   }
 
   async setSkyboxImage(imageUrl: string) {
-    // Dispose old textures if they exist
-    if (this.texture) {
-      this.texture.dispose()
-    }
-
-    // Load the equirectangular texture
-    const textureLoader = new THREE.TextureLoader()
-    this.texture = await new Promise(resolve => {
-      textureLoader.load(imageUrl, texture => {
-        texture.mapping = THREE.EquirectangularReflectionMapping
-        texture.colorSpace = THREE.SRGBColorSpace
-        // Keep pixelated look
-        texture.minFilter = THREE.NearestFilter
-        texture.magFilter = THREE.NearestFilter
-        texture.needsUpdate = true
-        resolve(texture)
-      })
-    })
+    // not TextureLoader: it needs `document`, which the render workers do not have
+    const { texture, promise } = loadThreeJsTextureFromUrlSync(imageUrl)
+    await promise
+    texture.mapping = THREE.EquirectangularReflectionMapping
+    texture.colorSpace = THREE.SRGBColorSpace
+    // Keep pixelated look
+    texture.minFilter = THREE.NearestFilter
+    texture.magFilter = THREE.NearestFilter
+    texture.needsUpdate = true
+    this.texture?.dispose()
+    this.texture = texture
 
     // Create or update the skybox
     if (this.mesh) {

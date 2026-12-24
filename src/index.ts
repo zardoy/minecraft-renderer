@@ -70,6 +70,7 @@ export { createGraphicsBackendOffThread } from './three/graphicsBackendOffThread
 export { createGraphicsBackendAuto, resolveAutoBackend, getAutoBackendChoice } from './webgpu/graphicsBackendAuto'
 export type { AutoBackendChoice } from './webgpu/graphicsBackendAuto'
 export { createGraphicsBackendWebGPU, WebGPUBackend } from './webgpu/graphicsBackendWebGPU'
+export { createGraphicsBackendWebGPUOffThread } from './webgpu/graphicsBackendWebGPUOffThread'
 export { detectWebGpuSupport, maxFacesForLimits } from './webgpu/capabilities'
 export type { WebGpuSupport, WebGpuLimitsReport } from './webgpu/capabilities'
 export { DocumentRendererGPU } from './webgpu/documentRendererGPU'

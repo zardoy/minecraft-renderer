@@ -2,7 +2,7 @@ import { AppViewer } from '../graphicsBackend'
 import { ThreeJsBackendMethods } from './graphicsBackendBase'
 
 /** The WebGPU backend has the same methods; the ones it does not support yet do nothing. */
-const hasRendererMethods = (backend: { id: string } | undefined) => backend?.id === 'threejs' || backend?.id === 'webgpu'
+const hasRendererMethods = (backend: { id: string } | undefined): boolean => ['threejs', 'webgpu', 'webgpu-off-thread'].includes(backend?.id ?? '')
 
 /** @deprecated Use getDecoratedThreeJsRendererMethods instead */
 export function getThreeJsRendererMethods(): ThreeJsBackendMethods | undefined {

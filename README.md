@@ -42,9 +42,11 @@ Loading numbers are from one run each. The WebGPU renderer does not draw everyth
 
 **Which renderer is used:** `createGraphicsBackendAuto` picks WebGPU when the browser and the graphics card support it, and WebGL otherwise. Browsers on VR headsets get WebGL, because VR is only implemented there. `resolveAutoBackend()` tells you the choice and the reason. To force one, use `createGraphicsBackendWebGPU` or one of the WebGL backends.
 
+**In a worker (experimental):** `createGraphicsBackendWebGPUOffThread` runs the same WebGPU renderer in a worker with an OffscreenCanvas, off the main thread. Auto never picks it. The app has to serve `dist/webgpuWorker.js` next to the mesher workers (`bundlePrepareMesherWorkers` copies it). World sounds do not play with it yet, and it does not run in single file builds.
+
 **Browsers:** Chrome and Edge 113+, Safari 26+ (macOS and iOS). Tested on Chrome (macOS) and Safari (iOS 26).
 
-**Not on WebGPU yet:** fireworks, waypoints, videos and images in the world, animated block textures, waving grass, sun shadows and other post effects, menu background, VR, and rendering in a worker (it runs on the main thread). See-through faces are sorted per 16x16x16 section, not inside one.
+**Not on WebGPU yet:** fireworks, waypoints, videos and images in the world, animated block textures, waving grass, sun shadows and other post effects, menu background and VR. See-through faces are sorted per 16x16x16 section, not inside one.
 
 ### Browser support
 
@@ -332,6 +334,8 @@ src/
 ├── webgpu/               # WebGPU backend
 │   ├── graphicsBackendWebGPU.ts  # Backend entry
 │   ├── graphicsBackendAuto.ts    # WebGPU when supported, else WebGL
+│   ├── graphicsBackendWebGPUOffThread.ts  # The same renderer in a worker (page side)
+│   ├── webgpuWorker.ts           # Worker side, bundled to dist/webgpuWorker.js
 │   ├── worldRendererWebGPU.ts    # World, camera, hand, entities
 │   ├── documentRendererGPU.ts    # GPU buffers, passes, frame submission
 │   ├── cullCompute.ts            # Visibility on the GPU

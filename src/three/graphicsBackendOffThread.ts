@@ -1,12 +1,12 @@
 import * as THREE from 'three'
-import { GraphicsBackend, GraphicsBackendLoader } from '../graphicsBackend'
+import type { GraphicsBackend, GraphicsBackendLoader, GraphicsInitOptions } from '../graphicsBackend'
 import { useWorkerProxy, deepPrepareForTransfer, findProblemTransfer } from '../lib/workerProxy'
 import { meshersSendMcDataAwait } from '../lib/worldrendererCommon'
 import { dynamicMcDataFiles } from '../lib/buildSharedConfig.mjs'
-import { addNewStat, MC_RENDERER_DEBUG_OVERLAY_CLASS } from '../lib/ui/newStats'
+import { addNewStat, MC_RENDERER_DEBUG_OVERLAY_CLASS, removeStat } from '../lib/ui/newStats'
 import type { MenuBackgroundOptions } from './menuBackground/types'
 import { MENU_BACKGROUND_MC_VERSION } from './menuBackground/shared'
-import { createGraphicsBackendBase, type ThreeJsBackendMethods } from './graphicsBackendBase'
+import type { createGraphicsBackendBase, ThreeJsBackendMethods } from './graphicsBackendBase'
 import { addCanvasForWorker, timelineSize, WORKER_FRAME_TIMES } from './documentRenderer'
 import { FrameTimeline } from '../lib/ui/frameTimeline'
 import type { WorldView } from '../worldView'
@@ -34,21 +34,35 @@ function initThreeWorker(onGotMessage: (data: any) => void) {
   return worker
 }
 
-export const createGraphicsBackendOffThread: GraphicsBackendLoader = async initOptions => {
+type WorkerType = ReturnType<ReturnType<typeof createGraphicsBackendBase>['workerProxy']>
+
+/** What differs between the renderers that run in a worker; the page side of all of them is `createOffThreadBackend`. */
+export type OffThreadBackendSpec = {
+  id: string
+  displayName: string
+  startWorker(onMessage: (data: any) => void): Worker
+  /** The renderer has no menu scene: `startMenuBackground` does nothing. */
+  noMenuBackground?: boolean
+}
+
+/**
+ * Page side of a renderer in a worker: owns the canvas element, forwards the backend calls and the world's events to the worker, and draws
+ * the stats the worker reports. `initResult` is what the worker's `init` answers (only a renderer whose `init` is async answers at all).
+ */
+export const createOffThreadBackend = (initOptions: GraphicsInitOptions, spec: OffThreadBackendSpec) => {
   const workerSideChannel = {
     onMessage: (_data: unknown) => {}
   }
   let frameTimeline: FrameTimeline | undefined
   let stopFrameTimeline = () => {}
-  const worker = initThreeWorker(data => {
+  let clearChunksStat = () => {}
+  const worker = spec.startWorker(data => {
     if (data?.type === WORKER_FRAME_TIMES) {
       frameTimeline?.addFrames(data.frames)
       return
     }
     workerSideChannel.onMessage(data)
   })
-  type WorkerType = ReturnType<ReturnType<typeof createGraphicsBackendBase>['workerProxy']>
-
   const proxy = useWorkerProxy<WorkerType>(worker)
   const canvas = addCanvasForWorker()
   canvas.onSizeChanged((w, h) => {
@@ -56,8 +70,9 @@ export const createGraphicsBackendOffThread: GraphicsBackendLoader = async initO
   })
 
   const preparedInitOptions = deepPrepareForTransfer(initOptions, worker)
+  let initResult: PromiseLike<unknown>
   try {
-    proxy.init(preparedInitOptions, canvas.canvas)
+    initResult = proxy.init(preparedInitOptions, canvas.canvas) as unknown as PromiseLike<unknown>
   } catch (err) {
     findProblemTransfer(preparedInitOptions)
     throw err
@@ -73,9 +88,10 @@ export const createGraphicsBackendOffThread: GraphicsBackendLoader = async initO
   })
 
   const backend: GraphicsBackend = {
-    id: 'threejs',
-    displayName: `three.js ${THREE.REVISION}`,
+    id: spec.id,
+    displayName: spec.displayName,
     async startMenuBackground(menuBackgroundStartOptions?: MenuBackgroundOptions) {
+      if (spec.noMenuBackground) return
       const mcData = menuBackgroundStartOptions?.resourcesManager?.currentResources?.mcData
       if (mcData) {
         const workerThreeSendData = {
@@ -125,13 +141,15 @@ export const createGraphicsBackendOffThread: GraphicsBackendLoader = async initO
       }
       options.nonReactiveState['__syncFromWorkerInterval'] = 200
       const prepared = deepPrepareForTransfer(options, worker)
+      let failure: { error?: string } | undefined
       try {
-        await proxy.startWorld(structuredClone(prepared))
+        failure = (await proxy.startWorld(structuredClone(prepared))) as typeof failure
         console.log('startWorld done')
       } catch (err) {
         findProblemTransfer(prepared)
         throw err
       }
+      if (failure?.error) throw new Error(failure.error)
       proxy.updateSizeExternal(canvas.size.width, canvas.size.height, window.devicePixelRatio || 1)
 
       // the same FPS bar as the main-thread renderer, fed with the frames the render worker measures; a thin outline marks it as off-thread
@@ -170,7 +188,8 @@ export const createGraphicsBackendOffThread: GraphicsBackendLoader = async initO
       const chunksStat = addNewStat('downloaded-chunks', 100, 140, 20, {
         className: MC_RENDERER_DEBUG_OVERLAY_CLASS
       })
-      setInterval(() => {
+      clearChunksStat()
+      const chunksStatTimer = setInterval(() => {
         const advanced = (initOptions.config.statsVisible ?? 0) > 1
         chunksStat.setVisibility(advanced)
         if (advanced) {
@@ -178,9 +197,14 @@ export const createGraphicsBackendOffThread: GraphicsBackendLoader = async initO
           chunksStat.updateText(pacingInfo ? `${chunksFullInfo}\n${pacingInfo}` : chunksFullInfo)
         }
       }, 200)
+      clearChunksStat = () => {
+        clearInterval(chunksStatTimer)
+        removeStat('downloaded-chunks')
+      }
     },
     disconnect() {
       stopFrameTimeline()
+      clearChunksStat()
       canvas.destroy()
       proxy.disconnect()
       worker.terminate()
@@ -195,8 +219,11 @@ export const createGraphicsBackendOffThread: GraphicsBackendLoader = async initO
     backendMethods: backendMethodsProxy
   }
 
-  return backend
+  return { backend, worker, proxy, initResult }
 }
+
+export const createGraphicsBackendOffThread: GraphicsBackendLoader = async initOptions =>
+  createOffThreadBackend(initOptions, { id: 'threejs', displayName: `three.js ${THREE.REVISION}`, startWorker: initThreeWorker }).backend
 createGraphicsBackendOffThread.id = 'threejs-off-thread'
 createGraphicsBackendOffThread.displayName = 'WebGL Offscreen (experimental)'
 createGraphicsBackendOffThread.description = [
