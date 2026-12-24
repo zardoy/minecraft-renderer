@@ -81,19 +81,19 @@ export function createChunkIndex(): THREE.BufferAttribute {
 }
 
 /**
- * Whether any face of a direction in a section can face the camera. The camera sits at the
- * origin, so each test is one sign comparison: an UP face at relative height h faces the camera
- * iff h < 0, so the UP run survives iff the section's lowest point is below the camera.
- * Conservative at section granularity (a section around the camera keeps all six).
+ * Whether any face of a direction in a section can face the camera: an UP face at height h does iff
+ * the camera is above h, so the UP run survives iff the section's lowest point is below the camera.
+ * `camera` is its place in the space of the box, whose origin is the player's eye: up to 4 blocks
+ * away in third person. Conservative at section granularity (a section around the camera keeps all six).
  * Order matches faceId: UP, DOWN, EAST, WEST, SOUTH, NORTH.
  */
-const DIRECTION_VISIBLE: ReadonlyArray<(boxMin: any, boxMax: any) => any> = [
-  boxMin => boxMin.y.lessThan(float(0)),
-  (_boxMin, boxMax) => boxMax.y.greaterThan(float(0)),
-  boxMin => boxMin.x.lessThan(float(0)),
-  (_boxMin, boxMax) => boxMax.x.greaterThan(float(0)),
-  boxMin => boxMin.z.lessThan(float(0)),
-  (_boxMin, boxMax) => boxMax.z.greaterThan(float(0))
+export const DIRECTION_VISIBLE: ReadonlyArray<(boxMin: any, boxMax: any, camera: any) => any> = [
+  (boxMin, _boxMax, camera) => boxMin.y.lessThan(camera.y),
+  (_boxMin, boxMax, camera) => boxMax.y.greaterThan(camera.y),
+  (boxMin, _boxMax, camera) => boxMin.x.lessThan(camera.x),
+  (_boxMin, boxMax, camera) => boxMax.x.greaterThan(camera.x),
+  (boxMin, _boxMax, camera) => boxMin.z.lessThan(camera.z),
+  (_boxMin, boxMax, camera) => boxMax.z.greaterThan(camera.z)
 ]
 
 export type CullUniforms = ReturnType<typeof createCullUniforms>
@@ -104,6 +104,8 @@ export function createCullUniforms() {
     sectionOriginRel: uniform(new THREE.Vector3(0, 0, 0)),
     originDelta: uniform(new THREE.Vector3(0, 0, 0)),
     cameraOriginFrac: uniform(new THREE.Vector3(0, 0, 0)),
+    /** Camera relative to the scene origin (the eye): third person distance, view bobbing. */
+    cameraOffset: uniform(new THREE.Vector3(0, 0, 0)),
     /** 0 = keep every section (debug / parity checks). */
     frustumCullEnabled: uniform(1),
     /** 0 = keep every direction run. */
@@ -211,7 +213,7 @@ export function createSectionCull(res: CullResources, u: CullUniforms) {
           const offset = uint(0).toVar()
           for (let d = 0; d < FACE_DIRECTIONS; d++) {
             const n = uint(metaBuf.element(m.add(int(RUN_COUNTS_OFFSET + d)))).toVar()
-            If(DIRECTION_VISIBLE[d]!(boxMin, boxMax).or(u.faceDirectionCullEnabled.lessThan(float(0.5))), () => {
+            If(DIRECTION_VISIBLE[d]!(boxMin, boxMax, u.cameraOffset).or(u.faceDirectionCullEnabled.lessThan(float(0.5))), () => {
               runCount.element(uint(d)).assign(n)
               runSource.element(uint(d)).assign(itemStart.add(offset))
               runBase.element(uint(d)).assign(total)

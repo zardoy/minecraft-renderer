@@ -6,6 +6,7 @@ import {
   createCullUniforms,
   createSectionCull,
   createVisibleList,
+  DIRECTION_VISIBLE,
   DRAW_CHUNK_INDICES,
   DRAW_CHUNK_QUADS
 } from '../cullCompute'
@@ -45,5 +46,28 @@ describe('compute nodes', () => {
       expect(node.count).toBeNull()
       expect(node.dispatchSize).toBeNull()
     }
+  })
+})
+
+describe('DIRECTION_VISIBLE', () => {
+  // the shader conditions, run on plain numbers
+  const num = (value: number) => ({ value, lessThan: (o: any) => value < o.value, greaterThan: (o: any) => value > o.value })
+  const vec = (x: number, y: number, z: number) => ({ x: num(x), y: num(y), z: num(z) })
+  /** Kept directions (UP, DOWN, EAST, WEST, SOUTH, NORTH) of the 16^3 section with this lowest corner. */
+  const kept = (min: [number, number, number], camera: [number, number, number]) =>
+    DIRECTION_VISIBLE.map(test => test(vec(...min), vec(min[0] + 16, min[1] + 16, min[2] + 16), vec(...camera)))
+
+  it('keeps all six around the camera and drops the ones that face away elsewhere', () => {
+    expect(kept([-8, -8, -8], [0, 0, 0])).toEqual([true, true, true, true, true, true])
+    // section up, east and south of the camera
+    expect(kept([8, 8, 8], [0, 0, 0])).toEqual([false, true, false, true, false, true])
+    expect(kept([-24, -24, -24], [0, 0, 0])).toEqual([true, false, true, false, true, false])
+  })
+
+  it('goes by the camera, not by the eye at the origin: the section border can be between them (third person)', () => {
+    expect(kept([0.5, 0.5, 0.5], [2.3, 2.3, 2.3])).toEqual([true, true, true, true, true, true])
+    expect(kept([-16.5, -16.5, -16.5], [-2.3, -2.3, -2.3])).toEqual([true, true, true, true, true, true])
+    // and the other way round: the camera left the section the eye is in
+    expect(kept([-15.5, -15.5, -15.5], [2.3, 2.3, 2.3])).toEqual([true, false, true, false, true, false])
   })
 })

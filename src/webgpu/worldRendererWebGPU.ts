@@ -32,6 +32,7 @@ import { selectReadySectionFlushes } from '../lighting/versioning/pendingSection
 import { EntityLightController } from '../lighting/entity/entityLightController'
 import { SceneOrigin } from '../three/sceneOrigin'
 import { CameraShake } from '../three/cameraShake'
+import { placeThirdPersonCamera, resetThirdPersonCamera, thirdPersonDistance } from '../three/thirdPersonCamera'
 import { CursorBlock } from '../three/world/cursorBlock'
 import { cursorLinesWebGPU } from './cursorLinesGPU'
 import { Entities } from '../three/entities'
@@ -136,6 +137,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   private skyLevel = 1
   private lastRenderTime = 0
   private readonly _cameraPos = new THREE.Vector3()
+  private readonly _cameraOffset = new THREE.Vector3()
 
   constructor(
     public documentRenderer: DocumentRendererGPU,
@@ -317,6 +319,10 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
       }),
       this.onReactivePlayerStateUpdated('diggingBlock', value => {
         this.cursorBlock.updateBreakAnimation(value, value?.stage ?? null, value?.mergedShape)
+      }),
+      this.onReactivePlayerStateUpdated('perspective', () => {
+        const { yaw, pitch } = this.cameraShake.getBaseRotation()
+        this.updateCamera(null, yaw, pitch)
       })
     )
   }
@@ -506,9 +512,13 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     }
     // yaw / pitch (+ damage roll, bobbing) go through CameraShake onto the camera container
     this.cameraShake.setBaseRotation(pitch, yaw)
-    // first person only for now: clear any offset left on the camera inside the container (x/y belong to bobbing)
-    this.camera.position.z = 0
-    this.camera.rotation.set(0, 0, 0)
+    const { perspective } = this.playerStateReactive
+    if (this.playerStateUtils.isThirdPerson()) {
+      const distance = thirdPersonDistance(this.cameraWorldPos, perspective, yaw, pitch, (x, y, z) => this.cameraCollisionBlockCache.isSolidBlock(x, y, z))
+      placeThirdPersonCamera(this.camera, perspective, distance)
+    } else {
+      resetThirdPersonCamera(this.camera)
+    }
   }
 
   private cameraTarget: { x: number; y: number; z: number } | null = null
@@ -579,8 +589,10 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.documentRenderer.setFog(this._fogColor, viewBlocks * 0.75, viewBlocks)
 
     this.applyPendingSectionUpdates()
-    const eye = this.cameraWorldPos
-    this.documentRenderer.updateOcclusion(this.isSmartCullEnabled(), Math.floor(eye.x / 16), Math.floor(eye.y / 16), Math.floor(eye.z / 16))
+    const from = this.getCameraPosition()
+    // from where the third-person camera is, not the player: it can see sections around a corner that the player cannot
+    if (this.playerStateUtils.isThirdPerson()) from.add(camera.getWorldPosition(this._cameraOffset))
+    this.documentRenderer.updateOcclusion(this.isSmartCullEnabled(), Math.floor(from.x / 16), Math.floor(from.y / 16), Math.floor(from.z / 16))
     this.documentRenderer.renderFrame()
     this.renderHands()
     this.documentRenderer.endFrame()
