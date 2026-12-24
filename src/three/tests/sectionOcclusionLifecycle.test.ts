@@ -29,7 +29,7 @@ vi.mock('../skyboxRenderer', () => ({
 }))
 
 vi.mock('../modules/index', () => ({
-  BUILTIN_MODULES: {}
+  BUILTIN_MODULES: []
 }))
 
 vi.mock('../holdingBlockFactory', () => ({
@@ -266,7 +266,6 @@ function createWorldRendererThree(worldSizeParams = { minY: 0, worldHeight: 256 
   vi.spyOn(WorldRendererThree.prototype, 'resetScene').mockImplementation(() => {})
   vi.spyOn(WorldRendererThree.prototype, 'addDebugOverlay').mockImplementation(() => {})
   vi.spyOn(WorldRendererThree.prototype, 'worldSwitchActions').mockImplementation(() => {})
-  vi.spyOn(WorldRendererThree.prototype as unknown as { initializeModules: () => void }, 'initializeModules').mockImplementation(() => {})
 
   const renderer = new WorldRendererThree(glRenderer, initOptions, displayOptions as DisplayWorldOptions)
   renderer.active = true

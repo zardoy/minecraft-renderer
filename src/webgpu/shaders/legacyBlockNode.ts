@@ -76,6 +76,8 @@ export function createLegacyBlockNodeMaterial(
   opts: LegacyBlockMaterialOptions = {}
 ) {
   const material = new THREE.NodeMaterial()
+  // the shader below does it; three would add the scene's fog a second time
+  material.fog = false
   material.name = opts.transparent ? 'blendBlockNodeMaterial' : 'legacyBlockNodeMaterial'
 
   const verticesBuf = storageTyped(stream.vertices, 'uvec4', stream.vertices.count).toReadOnly()

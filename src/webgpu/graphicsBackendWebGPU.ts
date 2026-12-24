@@ -17,6 +17,7 @@ import type { UpdateCameraOptions } from '../graphicsBackend/types'
 import type { FeedChunkPacketPayload } from '../worldView/types'
 import { setSectionTraceEnabled } from '../lib/sectionTrace'
 import { TopRightStats } from '../three/documentRenderer'
+import { getEffectMethods } from '../three/effectMethods'
 import { DocumentRendererGPU } from './documentRendererGPU'
 import { detectWebGpuSupport } from './capabilities'
 import { cutoutTilesOfAtlas } from './cutoutTiles'
@@ -70,6 +71,8 @@ function createBackendMethods(world: WorldRendererWebGPU) {
     playEntityModelAnimation: world.entities.playEntityModelAnimation.bind(world.entities),
     shakeFromDamage: world.cameraShake.shakeFromDamage.bind(world.cameraShake),
     changeHandSwingingState: world.changeHandSwingingState.bind(world),
+    setSkyboxImage: world.skyboxRenderer.setSkyboxImage.bind(world.skyboxRenderer),
+    ...getEffectMethods(world),
     reloadWorld() {},
     setSectionTrace(enabled: boolean) {
       setSectionTraceEnabled(enabled)

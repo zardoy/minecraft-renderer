@@ -50,7 +50,7 @@ import { selectReadySectionFlushes } from '../lighting/versioning/pendingSection
 import { isClientLightTraceEnabled, recordClientLightTrace } from '../lighting/debug/clientLightTrace'
 import { EntityLightController } from '../lighting/entity/entityLightController'
 import { raycastVoxelSolid } from './thirdPersonVoxelRaycast'
-import type { RendererModuleManifest, RegisteredModule, RendererModuleController } from './rendererModuleSystem'
+import { RendererModules, type RendererModuleManifest } from './rendererModuleSystem'
 import { BUILTIN_MODULES } from './modules/index'
 import { formatPerformanceFactorsDebug, PerformanceMonitor } from '../performanceMonitor'
 import { ShaderWarmup } from './shaderWarmup'
@@ -170,7 +170,7 @@ export class WorldRendererThree extends WorldRendererCommon {
     return this.chunkMeshManager.getEstimatedMemoryUsage().total
   }
   // Module system
-  private modules = {} as Record<string, RegisteredModule>
+  private readonly modules: RendererModules<WorldRendererThree>
   sectionsOffsetsAnimations = {} as {
     [chunkKey: string]: {
       time: number
@@ -267,9 +267,7 @@ export class WorldRendererThree extends WorldRendererCommon {
     this.holdingBlockLeft = createHoldingBlock(this, true)
 
     // Register built-in modules
-    for (const manifest of Object.values(BUILTIN_MODULES)) {
-      this.registerModule(manifest as RendererModuleManifest)
-    }
+    this.modules = new RendererModules<WorldRendererThree>(this, this.onRender, BUILTIN_MODULES)
 
     // Initialize skybox renderer
     this.skyboxRenderer = new SkyboxRenderer(this.realScene, false, null)
@@ -306,124 +304,16 @@ export class WorldRendererThree extends WorldRendererCommon {
     })
     this.worldSwitchActions()
 
-    // Initialize modules
-    this.initializeModules()
+    this.modules.updateFromConfig()
   }
 
-  /**
-   * Register a renderer module
-   */
   registerModule(manifest: RendererModuleManifest): void {
-    if (manifest.id in this.modules) {
-      console.warn(`Module ${manifest.id} is already registered`)
-      return
-    }
-
-    const controller = new manifest.controller(this)
-
-    const registered: RegisteredModule = {
-      manifest,
-      controller,
-      enabled: false,
-      toggle: () => this.toggleModule(manifest.id)
-    }
-
-    this.modules[manifest.id] = registered
-
-    if (manifest.enabledDefault) {
-      this.toggleModule(manifest.id, true)
-    }
+    this.modules.register(manifest)
   }
 
-  /**
-   * Enable a module
-   */
-  enableModule(moduleId: string): void {
-    const module = this.modules[moduleId]
-    if (!module) {
-      console.warn(`Module ${moduleId} not found`)
-      return
-    }
-
-    if (module.enabled) return
-
-    module.enabled = true
-    module.controller.enable()
-
-    // Register render callback if provided
-    if (module.controller.render) {
-      this.onRender.push(module.controller.render)
-    }
-  }
-
-  /**
-   * Disable a module
-   */
-  disableModule(moduleId: string): void {
-    const module = this.modules[moduleId]
-    if (!module) {
-      console.warn(`Module ${moduleId} not found`)
-      return
-    }
-
-    if (module.manifest.cannotBeDisabled) {
-      console.warn(`Module ${moduleId} cannot be disabled`)
-      return
-    }
-
-    if (!module.enabled) return
-
-    module.enabled = false
-    module.controller.disable()
-
-    // Unregister render callback if provided
-    if (module.controller.render) {
-      const index = this.onRender.indexOf(module.controller.render)
-      if (index > -1) {
-        this.onRender.splice(index, 1)
-      }
-    }
-  }
-
-  /**
-   * Toggle a module on/off, or force a specific state
-   */
+  /** Toggle a module on/off, or force a specific state. */
   toggleModule(moduleId: string, forceState?: boolean): boolean {
-    const module = this.modules[moduleId]
-    if (!module) {
-      console.warn(`Module ${moduleId} not found`)
-      return false
-    }
-
-    const targetState = forceState !== undefined ? forceState : !module.enabled
-
-    if (targetState === module.enabled) return module.enabled
-
-    if (!targetState && module.manifest.cannotBeDisabled) {
-      console.warn(`Module ${moduleId} cannot be disabled`)
-      return true
-    }
-
-    module.enabled = targetState
-
-    if (targetState) {
-      module.controller.enable()
-      // Register render callback if provided
-      if (module.controller.render && !this.onRender.includes(module.controller.render)) {
-        this.onRender.push(module.controller.render)
-      }
-    } else {
-      module.controller.disable()
-      // Unregister render callback if provided
-      if (module.controller.render) {
-        const index = this.onRender.indexOf(module.controller.render)
-        if (index > -1) {
-          this.onRender.splice(index, 1)
-        }
-      }
-    }
-
-    return targetState
+    return this.modules.toggle(moduleId, forceState)
   }
 
   setRain(enabled: boolean): void {
@@ -431,33 +321,13 @@ export class WorldRendererThree extends WorldRendererCommon {
     this.toggleModule('rain', enabled)
   }
 
-  /**
-   * Dispose all modules
-   */
-  private disposeModules(): void {
-    for (const module of Object.values(this.modules)) {
-      module.controller.dispose()
-    }
-    this.modules = {}
-  }
-
-  /**
-   * Initialize all registered modules
-   */
-  private initializeModules(): void {
-    // Use updateModulesFromConfig to handle initial state correctly (respects force states and auto-enable)
-    this.updateModulesFromConfig()
-  }
-
-  /**
-   * Get a module controller by ID
-   */
+  /** Get a module controller by ID */
   getModule<T = any>(moduleId: string): T | undefined {
-    return this.modules[moduleId]?.controller as T | undefined
+    return this.modules.get<T>(moduleId)
   }
 
   protected override anyModuleRequiresHeightmap(): boolean {
-    return Object.values(this.modules).some(m => m.enabled && m.manifest.requiresHeightmap)
+    return this.modules.requiresHeightmap
   }
 
   /** Returns the active camera container (may differ in VR mode). Used for position resets and rotation. */
@@ -679,58 +549,11 @@ export class WorldRendererThree extends WorldRendererCommon {
 
     // Watch for config changes that affect modules
     this.onReactiveConfigUpdated('*' as any, () => {
-      this.updateModulesFromConfig()
+      this.modules.updateFromConfig()
     })
 
     // Initial update
-    this.updateModulesFromConfig()
-  }
-
-  /**
-   * Update module states based on config (force states and auto-enable checks)
-   */
-  private updateModulesFromConfig(): void {
-    const { moduleStates } = this.worldRendererConfig
-
-    for (const [moduleId, module] of Object.entries(this.modules)) {
-      const forceState = moduleStates[moduleId]
-
-      // Check force states first
-      if (forceState === 'enabled') {
-        if (!module.enabled) {
-          this.toggleModule(moduleId, true)
-        }
-        continue
-      }
-
-      if (forceState === 'disabled') {
-        if (module.enabled && !module.manifest.cannotBeDisabled) {
-          this.toggleModule(moduleId, false)
-        }
-        continue
-      }
-
-      // Auto mode: use autoEnableCheck if available, otherwise use enabledDefault
-      if (forceState === 'auto' || forceState === undefined) {
-        if (module.controller.autoEnableCheck) {
-          const shouldEnable = module.controller.autoEnableCheck()
-
-          if (shouldEnable && !module.enabled) {
-            this.toggleModule(moduleId, true)
-          } else if (!shouldEnable && module.enabled && !module.manifest.cannotBeDisabled) {
-            this.toggleModule(moduleId, false)
-          }
-        } else {
-          // No autoEnableCheck: use enabledDefault
-          const shouldEnable = module.manifest.enabledDefault ?? false
-          if (shouldEnable && !module.enabled) {
-            this.toggleModule(moduleId, true)
-          } else if (!shouldEnable && module.enabled && !module.manifest.cannotBeDisabled) {
-            this.toggleModule(moduleId, false)
-          }
-        }
-      }
-    }
+    this.modules.updateFromConfig()
   }
 
   changeHandSwingingState(isAnimationPlaying: boolean, isLeft = false) {
@@ -817,18 +640,13 @@ export class WorldRendererThree extends WorldRendererCommon {
   }
 
   timeUpdated(newTime: number): void {
-    for (const module of Object.values(this.modules)) {
-      ;(module.controller as { updateTimeOfDay?: (time: number) => void }).updateTimeOfDay?.(newTime)
-    }
-
+    this.modules.updateTimeOfDay(newTime)
     this.skyboxRenderer.updateTime(newTime)
     this.syncSkyLevelFromTime(newTime)
   }
 
   moonPhaseUpdated(phase: number): void {
-    for (const module of Object.values(this.modules)) {
-      ;(module.controller as { updateMoonPhase?: (phase: number) => void }).updateMoonPhase?.(phase)
-    }
+    this.modules.updateMoonPhase(phase)
   }
 
   private syncSkyLevelFromTime(timeOfDay: number): void {
@@ -1794,7 +1612,7 @@ export class WorldRendererThree extends WorldRendererCommon {
     this.pendingSectionBufferStartTimes.clear()
     this.chunkMeshManager.dispose()
     this.blockAnimations?.dispose()
-    this.disposeModules()
+    this.modules.dispose()
     this.blockEffects.dispose()
     this.postProcessing.dispose()
     this.shaderWarmup.dispose()

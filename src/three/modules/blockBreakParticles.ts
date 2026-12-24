@@ -1,6 +1,5 @@
 import * as THREE from 'three'
-import type { WorldRendererThree } from '../worldRendererThree'
-import type { RendererModuleController, RendererModuleManifest } from '../rendererModuleSystem'
+import type { ModuleHost, RendererModuleController, RendererModuleManifest } from '../rendererModuleSystem'
 
 // --- Tint data (lazy-loaded from globalThis.loadedData.tints at runtime) ---
 const tints: Record<string, Record<string, [number, number, number]>> = {}
@@ -106,7 +105,7 @@ export class BlockBreakParticlesModule implements RendererModuleController {
   private tickAccumulator = 0
   private nextParticleIndex = 0
 
-  constructor(private readonly worldRenderer: WorldRendererThree) {}
+  constructor(private readonly worldRenderer: ModuleHost) {}
 
   enable(): void {
     if (this.enabled) return
@@ -556,7 +555,7 @@ export class BlockBreakParticlesModule implements RendererModuleController {
   }
 }
 
-export const blockBreakParticlesManifest: RendererModuleManifest = {
+export const blockBreakParticlesManifest: RendererModuleManifest<ModuleHost> = {
   id: 'blockBreakParticles',
   controller: BlockBreakParticlesModule,
   enabledDefault: true,

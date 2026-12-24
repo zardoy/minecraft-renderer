@@ -35,6 +35,10 @@ import { CameraShake } from '../three/cameraShake'
 import { CursorBlock } from '../three/world/cursorBlock'
 import { cursorLinesWebGPU } from './cursorLinesGPU'
 import { Entities } from '../three/entities'
+import { DEFAULT_TEMPERATURE, SkyboxRenderer } from '../three/skyboxRenderer'
+import { RendererModules, type ModuleHost } from '../three/rendererModuleSystem'
+import { SHARED_MODULES } from '../three/modules/index'
+import { skyMaterialsWebGPU } from './shaders/skyMaterialsGPU'
 import { ThreeJsSound } from '../three/threeJsSound'
 import { createHoldingBlock } from '../three/holdingBlockFactory'
 import type { IHoldingBlock } from '../three/holdingBlockTypes'
@@ -108,8 +112,6 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   private readonly _sectionOriginRel = new THREE.Vector3()
   private readonly _originDelta = new THREE.Vector3()
   private readonly _cameraOriginFrac = new THREE.Vector3()
-  private readonly _fogColor = new THREE.Color()
-  private readonly backgroundColor = new THREE.Color(0.47, 0.65, 1)
 
   // --- what the three.js entity, sound and camera modules read (see EntitiesHost) ---
   /** The WebGPU scene: world passes, entities, the camera rig. Scene coordinates are relative to `sceneOrigin` (the camera). */
@@ -131,6 +133,11 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   holdingBlockLeft: IHoldingBlock
   /** Outline of the block looked at and the cracks on the one being dug. */
   readonly cursorBlock: CursorBlock
+  /** Sky colours, background and fog (the fog also goes to the world passes). */
+  readonly skyboxRenderer: SkyboxRenderer
+  readonly skyMaterials = skyMaterialsWebGPU
+  /** Sun, moon, stars, clouds, rain, view bobbing, block break particles. */
+  private readonly modules: RendererModules<ModuleHost>
   readonly ambientLight = new THREE.AmbientLight(0xcc_cc_cc, LEGACY_TO_PHYSICAL_LIGHT)
   readonly directionalLight = new THREE.DirectionalLight(0xff_ff_ff, 0.5 * LEGACY_TO_PHYSICAL_LIGHT)
   private skyLevel = 1
@@ -150,7 +157,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
       : 'WebGPU'
 
     this.scene = this.documentRenderer.scene
-    this.scene.background = this.backgroundColor
+    this.scene.background = new THREE.Color(this.initOptions.config.sceneBackground)
     this.sceneOrigin = new SceneOrigin(this.scene)
     this.cameraContainer.add(this.documentRenderer.camera)
     this.scene.add(this.cameraContainer)
@@ -158,6 +165,9 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.directionalLight.position.set(1, 1, 0.5).normalize()
     this.scene.add(this.directionalLight)
 
+    // before CameraShake: view bobbing has to be computed before it is applied
+    this.modules = new RendererModules<ModuleHost>(this, this.onRender, SHARED_MODULES)
+    this.skyboxRenderer = new SkyboxRenderer(this.scene, false, null)
     this.cameraShake = new CameraShake(this, this.onRender)
     this.cursorBlock = new CursorBlock(this, cursorLinesWebGPU)
     this.entityLightController = new EntityLightController({
@@ -183,7 +193,40 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.onReactiveConfigUpdated('shadingTheme', () => this.applyShading())
     this.onReactiveConfigUpdated('cardinalLight', () => this.applyShading())
     this.syncSkyLevelFromTime(this.timeOfTheDay)
+    this.modules.updateFromConfig()
     void this.init()
+  }
+
+  override watchReactiveConfig(): void {
+    super.watchReactiveConfig()
+    this.onReactiveConfigUpdated('defaultSkybox', value => this.skyboxRenderer.updateDefaultSkybox(value))
+    this.onReactiveConfigUpdated('*' as any, () => this.modules.updateFromConfig())
+  }
+
+  /** Block break and item particles; undefined modules are simply not there. */
+  getModule<T = any>(moduleId: string): T | undefined {
+    return this.modules.get<T>(moduleId)
+  }
+
+  setRain(enabled: boolean): void {
+    this.worldRendererConfig.isRaining = enabled
+    this.modules.toggle('rain', enabled)
+  }
+
+  protected override anyModuleRequiresHeightmap(): boolean {
+    return this.modules.requiresHeightmap
+  }
+
+  moonPhaseUpdated(phase: number): void {
+    this.modules.updateMoonPhase(phase)
+  }
+
+  biomeUpdated(biome: { temperature?: number } | undefined): void {
+    if (biome?.temperature !== undefined) this.skyboxRenderer.updateTemperature(biome.temperature)
+  }
+
+  biomeReset(): void {
+    this.skyboxRenderer.updateTemperature(DEFAULT_TEMPERATURE)
   }
 
   /** 16 bytes per face instead of 168: leaves and grass blocks are most of a forest's non-cube geometry. */
@@ -311,7 +354,16 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
 
   override watchReactivePlayerState(): void {
     super.watchReactivePlayerState()
+    const updateWater = () => this.skyboxRenderer.updateWaterState(this.playerStateReactive.inWater, this.playerStateReactive.waterBreathing)
     this.valtioUnsubs.push(
+      this.onReactivePlayerStateUpdated('inWater', updateWater),
+      this.onReactivePlayerStateUpdated('waterBreathing', updateWater),
+      this.onReactivePlayerStateUpdated('ambientLight', value => {
+        if (value) this.ambientLight.intensity = value * LEGACY_TO_PHYSICAL_LIGHT
+      }),
+      this.onReactivePlayerStateUpdated('directionalLight', value => {
+        if (value) this.directionalLight.intensity = value * LEGACY_TO_PHYSICAL_LIGHT
+      }),
       this.onReactivePlayerStateUpdated('lookingAtBlock', value => {
         this.cursorBlock.setHighlightCursorBlock(value ? new Vec3(value.x, value.y, value.z) : null, value?.shapes)
       }),
@@ -543,6 +595,8 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   }
 
   timeUpdated(newTime: number): void {
+    this.modules.updateTimeOfDay(newTime)
+    this.skyboxRenderer.updateTime(newTime)
     this.syncSkyLevelFromTime(newTime)
   }
 
@@ -550,9 +604,6 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     const skyLevel = calculateSkyLightSimple(timeOfDay) / 15
     this.skyLevel = skyLevel
     this.documentRenderer.setSkyLevel(skyLevel)
-    // Sky / fog colour follows the same daylight factor until the skybox is ported.
-    const day = Math.max(0, Math.min(1, (skyLevel - 0.25) / 0.75))
-    this.backgroundColor.setRGB(0.02 + 0.45 * day, 0.03 + 0.62 * day, 0.08 + 0.92 * day)
   }
 
   /** Called by the backend once per animation frame, before the GPU frame is submitted. */
@@ -574,9 +625,9 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
       camera.updateProjectionMatrix()
     }
 
-    const viewBlocks = this.viewDistance * 16
-    this._fogColor.copy(this.backgroundColor)
-    this.documentRenderer.setFog(this._fogColor, viewBlocks * 0.75, viewBlocks)
+    this.skyboxRenderer.update(this.getCameraPosition(), this.viewDistance, deltaTime)
+    const fog = this.scene.fog as THREE.Fog | null
+    this.documentRenderer.setFog(fog?.color ?? null, fog?.near, fog?.far)
 
     this.applyPendingSectionUpdates()
     const eye = this.cameraWorldPos
@@ -592,7 +643,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   }
 
   changeBackgroundColor(color: [number, number, number]): void {
-    this.backgroundColor.setRGB(color[0], color[1], color[2])
+    this.scene.background = new THREE.Color(color[0], color[1], color[2])
   }
 
   changeCardinalLight(cardinalLight: string): void {
@@ -616,6 +667,8 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
 
   destroy(): void {
     this.entities.clear()
+    this.modules.dispose()
+    this.skyboxRenderer.dispose()
     this.cursorBlock.dispose()
     this.clearPendingSectionUpdates()
     this.holdingBlock.dispose()

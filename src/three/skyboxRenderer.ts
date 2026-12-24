@@ -182,7 +182,8 @@ export class SkyboxRenderer {
       const material = new THREE.MeshBasicMaterial({
         color: 0xff_ff_ff,
         side: THREE.DoubleSide,
-        depthTest: false
+        depthTest: false,
+        depthWrite: false // WebGL implies it, WebGPU would hide everything behind the plane
       })
 
       this.skyMesh = new THREE.Mesh(geometry, material)
@@ -198,7 +199,8 @@ export class SkyboxRenderer {
       const material = new THREE.MeshBasicMaterial({
         color: 0xff_ff_ff,
         side: THREE.DoubleSide,
-        depthTest: false
+        depthTest: false,
+        depthWrite: false // WebGL implies it, WebGPU would hide everything behind the plane
       })
 
       this.voidMesh = new THREE.Mesh(geometry, material)

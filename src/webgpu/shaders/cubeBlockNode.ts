@@ -139,6 +139,8 @@ export function createCubeBlockNodeMaterial(
   opts: CubeBlockMaterialOptions = {}
 ) {
   const material = new THREE.NodeMaterial()
+  // the shader below does it; three would add the scene's fog a second time
+  material.fog = false
   material.name = opts.cutout ? 'cutoutCubeBlockNodeMaterial' : 'cubeBlockNodeMaterial'
   const tilesPerRow = Math.max(1, Math.round((res.atlas.image as { width: number }).width / 16))
 
