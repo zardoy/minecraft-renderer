@@ -34,6 +34,7 @@ import { SceneOrigin } from '../three/sceneOrigin'
 import { CameraShake } from '../three/cameraShake'
 import { placeThirdPersonCamera, resetThirdPersonCamera, thirdPersonDistance } from '../three/thirdPersonCamera'
 import { CursorBlock } from '../three/world/cursorBlock'
+import { SectionBorders } from '../three/world/sectionBorder'
 import { cursorLinesWebGPU } from './cursorLinesGPU'
 import { Entities } from '../three/entities'
 import { ThreeJsSound } from '../three/threeJsSound'
@@ -132,6 +133,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   holdingBlockLeft: IHoldingBlock
   /** Outline of the block looked at and the cracks on the one being dug. */
   readonly cursorBlock: CursorBlock
+  private readonly sectionBorders: SectionBorders
   readonly ambientLight = new THREE.AmbientLight(0xcc_cc_cc, LEGACY_TO_PHYSICAL_LIGHT)
   readonly directionalLight = new THREE.DirectionalLight(0xff_ff_ff, 0.5 * LEGACY_TO_PHYSICAL_LIGHT)
   private skyLevel = 1
@@ -162,6 +164,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
 
     this.cameraShake = new CameraShake(this, this.onRender)
     this.cursorBlock = new CursorBlock(this, cursorLinesWebGPU)
+    this.sectionBorders = new SectionBorders(this.scene, this.sceneOrigin)
     this.entityLightController = new EntityLightController({
       getLight: (x, y, z) => this.rendererLightCache.getLight(x, y, z),
       getSkyLevel: () => this.skyLevel,
@@ -327,6 +330,11 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     )
   }
 
+  override watchReactiveConfig(): void {
+    super.watchReactiveConfig()
+    this.valtioUnsubs.push(this.onReactiveConfigUpdated('showChunkBorders', value => this.updateShowChunksBorder(value)))
+  }
+
   private renderHands(): void {
     const config = this.displayOptions.inWorldRenderingConfig
     if (!config.showHand || this.playerStateReactive.gameMode === 'spectator' || this.playerStateReactive.perspective !== 'first_person') return
@@ -463,6 +471,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
 
     feedQuadBuffer(legacy, key, quadGeometry(geometry), sx, sy, sz)
     feedQuadBuffer(blend, key, quadGeometry(geometry.blend), sx, sy, sz)
+    if (this.worldRendererConfig.showChunkBorders) this.sectionBorders.set(key, this.hasSectionOnScreen(key))
   }
 
   removeColumn(x: number, z: number, opts?: { preserveClientLight?: boolean }): void {
@@ -471,6 +480,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     const sectionHeight = this.getSectionHeight()
     for (let y = this.worldMinYRender; y < this.worldMaxYRender; y += sectionHeight) {
       this.documentRenderer.removeSection(`${x},${y},${z}`)
+      this.sectionBorders.set(`${x},${y},${z}`, false)
     }
     for (const key of [...this.pendingSectionUpdates.keys()]) {
       if (key.startsWith(`${x},`) && key.endsWith(`,${z}`)) this.dropPendingSection(key)
@@ -480,6 +490,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   resetWorld(): void {
     super.resetWorld()
     this.clearPendingSectionUpdates()
+    this.sectionBorders?.clear()
     this.documentRenderer?.clearWorld()
   }
 
@@ -616,12 +627,15 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.documentRenderer.setShading(this.worldRendererConfig.shadingTheme, this.worldRendererConfig.cardinalLight)
   }
 
-  updateShowChunksBorder(_value: boolean): void {
-    // Chunk-border debug geometry is not ported to the WebGPU backend yet.
+  updateShowChunksBorder(value: boolean): void {
+    this.sectionBorders.clear()
+    if (!value) return
+    for (const key of Object.keys(this.finishedSections)) this.sectionBorders.set(key, this.hasSectionOnScreen(key))
   }
 
   worldStop(): void {
     this.entities.clear()
+    this.sectionBorders.clear()
     this.clearPendingSectionUpdates()
     this.documentRenderer.clearWorld()
   }
@@ -629,6 +643,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   destroy(): void {
     this.entities.clear()
     this.cursorBlock.dispose()
+    this.sectionBorders.clear()
     this.clearPendingSectionUpdates()
     this.holdingBlock.dispose()
     this.holdingBlockLeft.dispose()

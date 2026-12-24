@@ -35,6 +35,7 @@ import { getSignTexture, releaseSignTexture, disposeAllSignTextures } from './si
 import { BlockEntityLightRegistry } from '../lib/blockEntityLightRegistry'
 import { isClientLightTraceEnabled, recordClientLightTraceGpuSample } from '../lighting/debug/clientLightTrace'
 import { SectionOcclusionCull, hsvToRgb } from './occlusion/sectionOcclusionCull'
+import { createSectionBorder, disposeSectionBorder } from './world/sectionBorder'
 import { SectionFadePass } from './sectionFadePass'
 import { VISIBILITY_SET_ALL_TRUE } from '../mesher-shared/visibilitySet'
 
@@ -127,13 +128,6 @@ export class ChunkMeshManager {
   private minPoolSize!: number
   private readonly signHeadsRenderer: SignHeadsRenderer
   private readonly blockEntityLightRegistry = new BlockEntityLightRegistry()
-  /**
-   * Shared transparent material used as the basis for the wireframe chunk
-   * border `BoxHelper` created lazily in {@link updateBoxHelper}. Kept on the
-   * manager so the BoxHelper machinery doesn't allocate a new material per
-   * section.
-   */
-  private readonly chunkBoxMaterial = new THREE.MeshBasicMaterial({ color: 0x00_00_00, transparent: true, opacity: 0 })
   /** Shared across all sections — atlas/tint uniforms updated via {@link syncCubeShaderUniforms}. */
   private cubeShaderMaterial: THREE.ShaderMaterial | null = null
   /** Per-section blend meshes — atlas + camera origin updated each frame. */
@@ -1077,10 +1071,6 @@ export class ChunkMeshManager {
     sectionObject.worldZ = geometryData.sz
     sectionObject.visibilitySet = geometryData.visibilitySet
     this.registerSectionOcclusion(sectionKey, geometryData)
-    // Tag the group so `WorldRendererThree.getThirdPersonCamera` raycast can
-    // still find chunk meshes — the old `WorldBlockGeometry` set this name
-    // unconditionally; the pooling port lost that and only the border-helper
-    // path used to restore it.
     sectionObject.name = 'chunk'
 
     try {
@@ -1361,15 +1351,7 @@ export class ChunkMeshManager {
       // under camera-relative rendering), so it must be cleaned up explicitly
       // — `removeAndUntrackAll` above only walks `sectionObject` descendants.
       if (sectionObject.boxHelper) {
-        this.worldRenderer.sceneOrigin.removeAndUntrack(sectionObject.boxHelper)
-        this.scene.remove(sectionObject.boxHelper)
-        sectionObject.boxHelper.geometry.dispose()
-        const helperMat = sectionObject.boxHelper.material as THREE.Material | THREE.Material[]
-        if (Array.isArray(helperMat)) {
-          for (const m of helperMat) m.dispose()
-        } else {
-          helperMat.dispose()
-        }
+        disposeSectionBorder(this.worldRenderer.sceneOrigin, sectionObject.boxHelper)
         sectionObject.boxHelper = undefined
       }
       delete this.sectionObjects[sectionKey]
@@ -1427,29 +1409,19 @@ export class ChunkMeshManager {
   /**
    * Update box helper for a section
    */
-  updateBoxHelper(sectionKey: string, showChunkBorders: boolean, chunkBoxMaterial: THREE.Material = this.chunkBoxMaterial) {
+  updateBoxHelper(sectionKey: string, showChunkBorders: boolean) {
     const sectionObject = this.sectionObjects[sectionKey]
     if (!sectionObject) return
 
     if (showChunkBorders) {
       if (!sectionObject.boxHelper) {
-        // Build a 16x16x16 reference mesh in world coordinates so BoxHelper's
-        // `setFromObject` produces the correct geometry. The reference mesh is
-        // not added to the scene; only the resulting BoxHelper is.
-        const staticChunkMesh = new THREE.Mesh(new THREE.BoxGeometry(16, 16, 16), chunkBoxMaterial)
-        const boxHelper = new THREE.BoxHelper(staticChunkMesh, 0xff_ff_00)
-        boxHelper.name = 'helper'
-        // Add directly to the scene and track it through sceneOrigin so that
-        // camera-relative rendering (floating origin) keeps the helper pinned
-        // to its world coordinates instead of following the camera.
-        const sx = sectionObject.worldX ?? 0
-        const sy = sectionObject.worldY ?? 0
-        const sz = sectionObject.worldZ ?? 0
-        this.worldRenderer.sceneOrigin.track(boxHelper, { updateMatrix: true })
-        boxHelper.position.set(sx, sy, sz)
-        boxHelper.updateMatrix()
-        this.scene.add(boxHelper)
-        sectionObject.boxHelper = boxHelper
+        sectionObject.boxHelper = createSectionBorder(
+          this.scene,
+          this.worldRenderer.sceneOrigin,
+          sectionObject.worldX ?? 0,
+          sectionObject.worldY ?? 0,
+          sectionObject.worldZ ?? 0
+        )
       }
       sectionObject.boxHelper.visible = true
     } else if (sectionObject.boxHelper) {
@@ -1669,7 +1641,6 @@ export class ChunkMeshManager {
 
     this.meshPool.length = 0
     this.activeSections.clear()
-    this.chunkBoxMaterial.dispose()
     this.shaderSectionRaycastBoxes.clear()
     this.lastBufferStateKey = ''
     this.sectionFadePass?.dispose()
