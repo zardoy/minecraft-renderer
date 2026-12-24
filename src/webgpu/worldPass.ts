@@ -15,6 +15,8 @@ import {
   createVisibleList,
   createSectionCull,
   createCullFinalize,
+  createBucketStarts,
+  createDistanceBuckets,
   CULL_WORKGROUP_SIZE,
   FINALIZE_THREADS,
   type CullUniforms
@@ -52,7 +54,10 @@ export class WorldPass<S extends WorldStream> {
   readonly args = createDrawArgs()
   visible: THREE.StorageBufferAttribute | undefined
 
-  private cull: THREE.ComputeNode | undefined
+  /** One dispatch over all sections; two for a sorted pass, with `bucketStarts` between them. */
+  private culls: THREE.ComputeNode[] = []
+  private readonly buckets: THREE.StorageBufferAttribute | undefined
+  private readonly bucketStarts: THREE.ComputeNode | undefined
   private finalize: THREE.ComputeNode | undefined
   private builtGeneration = -1
   private bound: BoundAttributes = new Set()
@@ -64,8 +69,14 @@ export class WorldPass<S extends WorldStream> {
     private readonly createMaterial: (stream: S, visible: THREE.StorageBufferAttribute) => THREE.NodeMaterial,
     /** The stream's own storage attributes, for release after growth. */
     private readonly streamAttributes: (stream: S) => THREE.BufferAttribute[],
-    renderOrder = 0
+    renderOrder = 0,
+    /** Draw the sections far to near (see-through faces). */
+    sorted = false
   ) {
+    if (sorted) {
+      this.buckets = createDistanceBuckets()
+      this.bucketStarts = createBucketStarts(this.buckets)
+    }
     const geometry = new THREE.BufferGeometry()
     // never read by the shaders; three still expects a position attribute on a mesh geometry
     geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(4 * 3), 3))
@@ -83,7 +94,7 @@ export class WorldPass<S extends WorldStream> {
   private rebuild(): void {
     const visible = createVisibleList(this.stream.capacity)
     const previousMaterial = this.mesh.material as THREE.Material | THREE.Material[] | undefined
-    const previousCull = this.cull
+    const previousCulls = this.culls
     const previousFinalize = this.finalize
     const previousBound = this.bound
 
@@ -95,14 +106,17 @@ export class WorldPass<S extends WorldStream> {
       frustumPlanes: this.shared.frustumPlanes,
       occlusion: this.shared.occlusion
     }
-    this.cull = createSectionCull(resources, this.shared.cullUniforms)
+    const { buckets } = this
+    this.culls = buckets
+      ? (['count', 'write'] as const).map(phase => createSectionCull(resources, this.shared.cullUniforms, { buckets, phase }))
+      : [createSectionCull(resources, this.shared.cullUniforms)]
     this.finalize = createCullFinalize(resources)
     this.visible = visible
     this.builtGeneration = this.stream.generation
     this.bound = new Set([visible, ...this.streamAttributes(this.stream)])
 
     if (previousMaterial && !Array.isArray(previousMaterial)) previousMaterial.dispose()
-    previousCull?.dispose()
+    for (const cull of previousCulls) cull.dispose()
     previousFinalize?.dispose()
     // GPU buffers of replaced attributes; WebGPU defers the free until in-flight work is done
     const attributes = (this.shared.renderer as any)._attributes
@@ -121,7 +135,11 @@ export class WorldPass<S extends WorldStream> {
   /** Cull every section slot into the visible list, then derive the draw args. */
   cullAndFinalize(): void {
     const { renderer } = this.shared
-    renderer.compute(this.cull!, Math.max(1, this.stream.sectionDispatchCount) * CULL_WORKGROUP_SIZE)
+    const threads = Math.max(1, this.stream.sectionDispatchCount) * CULL_WORKGROUP_SIZE
+    for (const [i, cull] of this.culls.entries()) {
+      if (i > 0) renderer.compute(this.bucketStarts!, 1)
+      renderer.compute(cull, threads)
+    }
     renderer.compute(this.finalize!, FINALIZE_THREADS)
   }
 
@@ -135,10 +153,12 @@ export class WorldPass<S extends WorldStream> {
     this.shared.scene.remove(this.mesh)
     this.mesh.geometry.dispose()
     ;(this.mesh.material as THREE.Material).dispose()
-    this.cull?.dispose()
+    for (const cull of this.culls) cull.dispose()
+    this.bucketStarts?.dispose()
     this.finalize?.dispose()
     const attributes = (this.shared.renderer as any)._attributes
     for (const attribute of this.bound) attributes?.delete(attribute)
     attributes?.delete(this.args)
+    if (this.buckets) attributes?.delete(this.buckets)
   }
 }

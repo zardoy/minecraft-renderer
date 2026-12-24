@@ -143,7 +143,8 @@ export class DocumentRendererGPU {
       shared,
       (stream, visible) => createLegacyBlockNodeMaterial(stream, visible, opts.atlas, this.blendUniforms, { transparent: true }),
       quadAttributes,
-      10
+      10,
+      true
     )
     this.passes = [this.cubePass, this.cutoutCubePass, this.legacyPass, this.blendPass]
   }

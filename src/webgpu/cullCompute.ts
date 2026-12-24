@@ -17,7 +17,7 @@
  */
 
 import * as THREE from 'three/webgpu'
-import { Fn, If, Loop, uint, int, float, vec3, uniform, atomicAdd, atomicLoad, atomicStore, workgroupBarrier, workgroupId, localId } from 'three/tsl'
+import { Fn, If, Loop, uint, int, float, vec3, abs, min, uniform, atomicAdd, atomicLoad, atomicStore, workgroupBarrier, workgroupId, localId } from 'three/tsl'
 
 import { SECTION_META_STRIDE, RUN_COUNTS_OFFSET, FACE_DIRECTIONS } from './globalBlockBufferGPU'
 import { storageTyped, workgroupArrayTyped, node } from './shaders/tslCompat'
@@ -125,13 +125,49 @@ export type CullResources = {
   occlusion: THREE.StorageBufferAttribute
 }
 
+/**
+ * See-through faces have to be drawn far to near, and `atomicAdd` hands out places in whatever order the GPU gets to the sections.
+ * So their cull runs twice: `count` adds each section's items to the bucket of its distance, `createBucketStarts` turns the counts
+ * into places (far first), `write` fills them.
+ *
+ * The distance is counted in sections, along the grid (|dx| + |dy| + |dz| from the camera's section). Every section border a line of
+ * sight crosses adds one to it, so of two sections where one covers the other, the covered one always has the larger distance: the
+ * order is exact, and sections in the same bucket may go in any order.
+ */
+export type SortedCull = { buckets: THREE.StorageBufferAttribute; phase: 'count' | 'write' }
+
+/** Farther sections share the last bucket (render distance 40 with a full world height still fits). */
+export const DISTANCE_BUCKETS = 128
+
+/** Counts of all buckets, then their places in the visible list. */
+export const createDistanceBuckets = (): THREE.StorageBufferAttribute => new THREE.StorageBufferAttribute(new Uint32Array(DISTANCE_BUCKETS * 2), 1)
+
+/** Places of the buckets, farthest first; also clears the counts for the next frame. Dispatch with one thread. */
+export function createBucketStarts(buckets: THREE.StorageBufferAttribute) {
+  const buf = storageTyped(buckets, 'uint', DISTANCE_BUCKETS * 2).toAtomic()
+  return Fn(() => {
+    const next = uint(0).toVar()
+    Loop({ start: uint(0), end: uint(DISTANCE_BUCKETS), type: 'uint', condition: '<' }, ({ i }: { i: any }) => {
+      const bucket = uint(DISTANCE_BUCKETS - 1)
+        .sub(i)
+        .toVar()
+      const count = node(atomicLoad(buf.element(bucket))).toVar()
+      atomicStore(buf.element(bucket.add(uint(DISTANCE_BUCKETS))), next)
+      atomicStore(buf.element(bucket), uint(0))
+      next.addAssign(count)
+    })
+  })().computeKernel([1, 1, 1])
+}
+
 /** Cull node; dispatch with `renderer.compute(node, sectionSlots * CULL_WORKGROUP_SIZE)`. */
-export function createSectionCull(res: CullResources, u: CullUniforms) {
+export function createSectionCull(res: CullResources, u: CullUniforms, sorted?: SortedCull) {
   const metaBuf = storageTyped(res.sectionMeta, 'int', res.sectionMeta.count * SECTION_META_STRIDE).toReadOnly()
   const visibleBuf = storageTyped(res.visible, 'uint', res.visible.count)
   const argsBuf = storageTyped(res.args, 'uint', ARGS_LENGTH).toAtomic()
   const planesBuf = storageTyped(res.frustumPlanes, 'vec4', 6).toReadOnly()
   const occlusionBuf = storageTyped(res.occlusion, 'uint', res.occlusion.count).toReadOnly()
+
+  const bucketsBuf = sorted && storageTyped(sorted.buckets, 'uint', DISTANCE_BUCKETS * 2).toAtomic()
 
   // per direction run: where it goes in the visible list, how many, where it starts in the stream
   const runBase = workgroupArrayTyped('uint', FACE_DIRECTIONS)
@@ -227,6 +263,20 @@ export function createSectionCull(res: CullResources, u: CullUniforms) {
             total.assign(itemCount)
           })
 
+          if (sorted) {
+            const gridDistance = (axis: 'x' | 'y' | 'z', index: number) => node(abs(metaBuf.element(m.add(int(index))).sub(int(u.sectionOriginRel[axis]))))
+            const distance = gridDistance('x', 0).add(gridDistance('y', 1)).add(gridDistance('z', 2))
+            const bucket = uint(node(min)(distance, int(DISTANCE_BUCKETS - 1))).toVar()
+            if (sorted.phase === 'count') {
+              atomicAdd(bucketsBuf.element(bucket), total)
+              for (let d = 0; d < FACE_DIRECTIONS; d++) runCount.element(uint(d)).assign(uint(0))
+              return
+            }
+            atomicAdd(argsBuf.element(uint(ARG_COUNTER)), total)
+            const base = node(atomicAdd(bucketsBuf.element(bucket.add(uint(DISTANCE_BUCKETS))), total)).toVar()
+            for (let d = 0; d < FACE_DIRECTIONS; d++) node(runBase.element(uint(d))).addAssign(base)
+            return
+          }
           const base = node(atomicAdd(argsBuf.element(uint(ARG_COUNTER)), total)).toVar()
           for (let d = 0; d < FACE_DIRECTIONS; d++) node(runBase.element(uint(d))).addAssign(base)
         })

@@ -44,7 +44,7 @@ Loading numbers are from one run each. The WebGPU renderer does not draw everyth
 
 **Browsers:** Chrome and Edge 113+, Safari 26+ (macOS and iOS). Tested on Chrome (macOS) and Safari (iOS 26).
 
-**Not on WebGPU yet:** fireworks, third-person camera, waypoints, videos and images in the world, animated block textures, waving grass, sun shadows and other post effects, menu background, chunk border debug view, VR, and rendering in a worker (it runs on the main thread). See-through faces are not sorted by distance.
+**Not on WebGPU yet:** fireworks, third-person camera, waypoints, videos and images in the world, animated block textures, waving grass, sun shadows and other post effects, menu background, chunk border debug view, VR, and rendering in a worker (it runs on the main thread). See-through faces are sorted per 16x16x16 section, not inside one.
 
 ### Browser support
 

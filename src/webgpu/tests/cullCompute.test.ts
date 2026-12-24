@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import * as THREE from 'three/webgpu'
 import {
+  createBucketStarts,
   createChunkIndex,
   createCullFinalize,
   createCullUniforms,
+  createDistanceBuckets,
   createSectionCull,
   createVisibleList,
   DRAW_CHUNK_INDICES,
@@ -40,10 +42,39 @@ describe('compute nodes', () => {
       frustumPlanes: storage(6, 4),
       occlusion: new THREE.StorageBufferAttribute(new Uint32Array(4), 1)
     }
-    for (const node of [createSectionCull(resources, createCullUniforms()), createCullFinalize(resources)] as any[]) {
+    const buckets = createDistanceBuckets()
+    const nodes = [
+      createSectionCull(resources, createCullUniforms()),
+      createSectionCull(resources, createCullUniforms(), { buckets, phase: 'count' }),
+      createBucketStarts(buckets),
+      createSectionCull(resources, createCullUniforms(), { buckets, phase: 'write' }),
+      createCullFinalize(resources)
+    ]
+    for (const node of nodes as any[]) {
       expect(node.isComputeNode).toBe(true)
       expect(node.count).toBeNull()
       expect(node.dispatchSize).toBeNull()
+    }
+  })
+})
+
+describe('order of see-through sections', () => {
+  it('along any line of sight the grid distance grows with every section border, so far-to-near by it is exact', () => {
+    let seed = 1
+    const random = () => (seed = (seed * 16_807) % 2_147_483_647) / 2_147_483_647
+    for (let n = 0; n < 300; n++) {
+      const eye = [random() * 16, random() * 16, random() * 16]
+      const direction = [random() - 0.5, random() - 0.5, random() - 0.5]
+      let section = '0,0,0'
+      let distance = 0
+      for (let t = 0; t < 200; t += 0.05) {
+        const at = eye.map((e, i) => Math.floor((e + direction[i]! * t) / 16))
+        if (at.join() === section) continue
+        const next = at.reduce((sum, v) => sum + Math.abs(v), 0)
+        expect(next).toBeGreaterThan(distance)
+        section = at.join()
+        distance = next
+      }
     }
   })
 })
