@@ -32,7 +32,9 @@ import { selectReadySectionFlushes } from '../lighting/versioning/pendingSection
 import { EntityLightController } from '../lighting/entity/entityLightController'
 import { SceneOrigin } from '../three/sceneOrigin'
 import { CameraShake } from '../three/cameraShake'
+import { placeThirdPersonCamera, resetThirdPersonCamera, thirdPersonDistance } from '../three/thirdPersonCamera'
 import { CursorBlock } from '../three/world/cursorBlock'
+import { SectionBorders } from '../three/world/sectionBorder'
 import { cursorLinesWebGPU } from './cursorLinesGPU'
 import { Entities } from '../three/entities'
 import { DEFAULT_TEMPERATURE, SkyboxRenderer } from '../three/skyboxRenderer'
@@ -138,11 +140,13 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   readonly skyMaterials = skyMaterialsWebGPU
   /** Sun, moon, stars, clouds, rain, view bobbing, block break particles. */
   private readonly modules: RendererModules<ModuleHost>
+  private readonly sectionBorders: SectionBorders
   readonly ambientLight = new THREE.AmbientLight(0xcc_cc_cc, LEGACY_TO_PHYSICAL_LIGHT)
   readonly directionalLight = new THREE.DirectionalLight(0xff_ff_ff, 0.5 * LEGACY_TO_PHYSICAL_LIGHT)
   private skyLevel = 1
   private lastRenderTime = 0
   private readonly _cameraPos = new THREE.Vector3()
+  private readonly _cameraOffset = new THREE.Vector3()
 
   constructor(
     public documentRenderer: DocumentRendererGPU,
@@ -170,6 +174,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.skyboxRenderer = new SkyboxRenderer(this.scene, false, null)
     this.cameraShake = new CameraShake(this, this.onRender)
     this.cursorBlock = new CursorBlock(this, cursorLinesWebGPU)
+    this.sectionBorders = new SectionBorders(this.scene, this.sceneOrigin)
     this.entityLightController = new EntityLightController({
       getLight: (x, y, z) => this.rendererLightCache.getLight(x, y, z),
       getSkyLevel: () => this.skyLevel,
@@ -199,8 +204,11 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
 
   override watchReactiveConfig(): void {
     super.watchReactiveConfig()
-    this.onReactiveConfigUpdated('defaultSkybox', value => this.skyboxRenderer.updateDefaultSkybox(value))
-    this.onReactiveConfigUpdated('*' as any, () => this.modules.updateFromConfig())
+    this.valtioUnsubs.push(
+      this.onReactiveConfigUpdated('defaultSkybox', value => this.skyboxRenderer.updateDefaultSkybox(value)),
+      this.onReactiveConfigUpdated('showChunkBorders', value => this.updateShowChunksBorder(value)),
+      this.onReactiveConfigUpdated('*' as any, () => this.modules.updateFromConfig())
+    )
   }
 
   /** Block break and item particles; undefined modules are simply not there. */
@@ -369,6 +377,10 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
       }),
       this.onReactivePlayerStateUpdated('diggingBlock', value => {
         this.cursorBlock.updateBreakAnimation(value, value?.stage ?? null, value?.mergedShape)
+      }),
+      this.onReactivePlayerStateUpdated('perspective', () => {
+        const { yaw, pitch } = this.cameraShake.getBaseRotation()
+        this.updateCamera(null, yaw, pitch)
       })
     )
   }
@@ -509,6 +521,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
 
     feedQuadBuffer(legacy, key, quadGeometry(geometry), sx, sy, sz)
     feedQuadBuffer(blend, key, quadGeometry(geometry.blend), sx, sy, sz)
+    if (this.worldRendererConfig.showChunkBorders) this.sectionBorders.set(key, this.hasSectionOnScreen(key))
   }
 
   removeColumn(x: number, z: number, opts?: { preserveClientLight?: boolean }): void {
@@ -517,6 +530,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     const sectionHeight = this.getSectionHeight()
     for (let y = this.worldMinYRender; y < this.worldMaxYRender; y += sectionHeight) {
       this.documentRenderer.removeSection(`${x},${y},${z}`)
+      this.sectionBorders.set(`${x},${y},${z}`, false)
     }
     for (const key of [...this.pendingSectionUpdates.keys()]) {
       if (key.startsWith(`${x},`) && key.endsWith(`,${z}`)) this.dropPendingSection(key)
@@ -526,6 +540,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   resetWorld(): void {
     super.resetWorld()
     this.clearPendingSectionUpdates()
+    this.sectionBorders?.clear()
     this.documentRenderer?.clearWorld()
   }
 
@@ -558,9 +573,13 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     }
     // yaw / pitch (+ damage roll, bobbing) go through CameraShake onto the camera container
     this.cameraShake.setBaseRotation(pitch, yaw)
-    // first person only for now: clear any offset left on the camera inside the container (x/y belong to bobbing)
-    this.camera.position.z = 0
-    this.camera.rotation.set(0, 0, 0)
+    const { perspective } = this.playerStateReactive
+    if (this.playerStateUtils.isThirdPerson()) {
+      const distance = thirdPersonDistance(this.cameraWorldPos, perspective, yaw, pitch, (x, y, z) => this.cameraCollisionBlockCache.isSolidBlock(x, y, z))
+      placeThirdPersonCamera(this.camera, perspective, distance)
+    } else {
+      resetThirdPersonCamera(this.camera)
+    }
   }
 
   private cameraTarget: { x: number; y: number; z: number } | null = null
@@ -630,8 +649,10 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.documentRenderer.setFog(fog?.color ?? null, fog?.near, fog?.far)
 
     this.applyPendingSectionUpdates()
-    const eye = this.cameraWorldPos
-    this.documentRenderer.updateOcclusion(this.isSmartCullEnabled(), Math.floor(eye.x / 16), Math.floor(eye.y / 16), Math.floor(eye.z / 16))
+    const from = this.getCameraPosition()
+    // from where the third-person camera is, not the player: it can see sections around a corner that the player cannot
+    if (this.playerStateUtils.isThirdPerson()) from.add(camera.getWorldPosition(this._cameraOffset))
+    this.documentRenderer.updateOcclusion(this.isSmartCullEnabled(), Math.floor(from.x / 16), Math.floor(from.y / 16), Math.floor(from.z / 16))
     this.documentRenderer.renderFrame()
     this.renderHands()
     this.documentRenderer.endFrame()
@@ -655,12 +676,15 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.documentRenderer.setShading(this.worldRendererConfig.shadingTheme, this.worldRendererConfig.cardinalLight)
   }
 
-  updateShowChunksBorder(_value: boolean): void {
-    // Chunk-border debug geometry is not ported to the WebGPU backend yet.
+  updateShowChunksBorder(value: boolean): void {
+    this.sectionBorders.clear()
+    if (!value) return
+    for (const key of Object.keys(this.finishedSections)) this.sectionBorders.set(key, this.hasSectionOnScreen(key))
   }
 
   worldStop(): void {
     this.entities.clear()
+    this.sectionBorders.clear()
     this.clearPendingSectionUpdates()
     this.documentRenderer.clearWorld()
   }
@@ -670,6 +694,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.modules.dispose()
     this.skyboxRenderer.dispose()
     this.cursorBlock.dispose()
+    this.sectionBorders.clear()
     this.clearPendingSectionUpdates()
     this.holdingBlock.dispose()
     this.holdingBlockLeft.dispose()
