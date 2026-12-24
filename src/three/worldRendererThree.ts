@@ -58,6 +58,7 @@ import {
   thirdPersonDistance,
   THIRD_PERSON_DISTANCE
 } from './thirdPersonCamera'
+import { SmoothFov } from './smoothFov'
 import { BUILTIN_MODULES } from './modules/index'
 import { formatPerformanceFactorsDebug, PerformanceMonitor } from '../performanceMonitor'
 import { ShaderWarmup } from './shaderWarmup'
@@ -141,9 +142,7 @@ export class WorldRendererThree extends WorldRendererCommon {
   cursorBlock: CursorBlock
   onRender: Array<(deltaTime: number) => void> = []
   private lastRenderTime = 0
-  private animatedFov = 0
-  private lastFovAnimTime = 0
-  private static readonly FOV_TRANSITION_MS = 200
+  private readonly smoothFov = new SmoothFov()
   cameraShake: CameraShake
   cameraContainer!: THREE.Object3D
   media: ThreeJsMedia
@@ -1022,7 +1021,7 @@ export class WorldRendererThree extends WorldRendererCommon {
   }
 
   setCinimaticFov(fov: number): void {
-    this.animatedFov = fov
+    this.smoothFov.set(fov)
     this.camera.fov = fov
     this.camera.updateProjectionMatrix()
   }
@@ -1030,30 +1029,9 @@ export class WorldRendererThree extends WorldRendererCommon {
   private updateSmoothFov(): void {
     if (this.cinimaticScript.running) return
 
-    const baseFov = this.displayOptions.inWorldRenderingConfig.fov
-    const mult = this.playerStateReactive.fovMultiplier
-    const targetFov = baseFov * (Number.isFinite(mult) ? mult : 1)
-
-    const now = performance.now()
-    if (this.animatedFov === 0) {
-      this.animatedFov = targetFov
-    }
-
-    if (Math.abs(this.animatedFov - targetFov) >= 0.01) {
-      const elapsed = now - this.lastFovAnimTime
-      const progress = Math.min(elapsed / WorldRendererThree.FOV_TRANSITION_MS, 1)
-      const easeOutCubic = (t: number) => 1 - (1 - t) ** 3
-      this.animatedFov += (targetFov - this.animatedFov) * easeOutCubic(progress)
-      if (Math.abs(this.animatedFov - targetFov) < 0.01) {
-        this.animatedFov = targetFov
-      }
-    } else {
-      this.animatedFov = targetFov
-    }
-    this.lastFovAnimTime = now
-
-    if (this.camera.fov !== this.animatedFov) {
-      this.camera.fov = this.animatedFov
+    const fov = this.smoothFov.update(this.displayOptions.inWorldRenderingConfig.fov, this.playerStateReactive.fovMultiplier)
+    if (this.camera.fov !== fov) {
+      this.camera.fov = fov
       this.camera.updateProjectionMatrix()
     }
   }

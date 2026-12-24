@@ -32,6 +32,7 @@ import { selectReadySectionFlushes } from '../lighting/versioning/pendingSection
 import { EntityLightController } from '../lighting/entity/entityLightController'
 import { SceneOrigin } from '../three/sceneOrigin'
 import { CameraShake } from '../three/cameraShake'
+import { SmoothFov } from '../three/smoothFov'
 import { placeThirdPersonCamera, resetThirdPersonCamera, thirdPersonDistance } from '../three/thirdPersonCamera'
 import { CursorBlock } from '../three/world/cursorBlock'
 import { SectionBorders } from '../three/world/sectionBorder'
@@ -145,6 +146,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   readonly directionalLight = new THREE.DirectionalLight(0xff_ff_ff, 0.5 * LEGACY_TO_PHYSICAL_LIGHT)
   private skyLevel = 1
   private lastRenderTime = 0
+  private readonly smoothFov = new SmoothFov()
   private readonly _cameraPos = new THREE.Vector3()
   private readonly _cameraOffset = new THREE.Vector3()
 
@@ -638,7 +640,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
 
     const config = this.displayOptions.inWorldRenderingConfig
     const camera = this.documentRenderer.camera
-    const fov = config.fov * (Number.isFinite(this.playerStateReactive.fovMultiplier) ? this.playerStateReactive.fovMultiplier : 1)
+    const fov = this.smoothFov.update(config.fov, this.playerStateReactive.fovMultiplier, start)
     if (camera.fov !== fov) {
       camera.fov = fov
       camera.updateProjectionMatrix()
