@@ -42,7 +42,7 @@ Loading numbers are from one run each. The WebGPU renderer does not draw everyth
 
 **Which renderer is used:** `createGraphicsBackendAuto` picks WebGPU when the browser and the graphics card support it, and WebGL otherwise. Browsers on VR headsets get WebGL, because VR is only implemented there. `resolveAutoBackend()` tells you the choice and the reason. To force one, use `createGraphicsBackendWebGPU` or one of the WebGL backends.
 
-**In a worker (experimental):** `createGraphicsBackendWebGPUOffThread` runs the same WebGPU renderer in a worker with an OffscreenCanvas, off the main thread. Auto never picks it. The app has to serve `dist/webgpuWorker.js` next to the mesher workers (`bundlePrepareMesherWorkers` copies it). World sounds do not play with it yet, and it does not run in single file builds.
+**In a worker (experimental):** `createGraphicsBackendWebGPUOffThread` runs the same WebGPU renderer in a worker with an OffscreenCanvas, off the main thread. Auto never picks it. The app has to serve `dist/webgpuWorker.js` next to the mesher workers (`bundlePrepareMesherWorkers` copies it). It does not run in single file builds yet.
 
 **Browsers:** Chrome and Edge 113+, Safari 26+ (macOS and iOS). Tested on Chrome (macOS) and Safari (iOS 26).
 

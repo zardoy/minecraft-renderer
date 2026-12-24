@@ -58,7 +58,6 @@ createGraphicsBackendWebGPUOffThread.id = 'webgpu-off-thread'
 createGraphicsBackendWebGPUOffThread.displayName = 'WebGPU Offscreen (experimental)'
 createGraphicsBackendWebGPUOffThread.description = [
   'WebGPU in a worker with an OffscreenCanvas: the same renderer as WebGPU Blocking, off the main thread.',
-  'World sounds do not play yet.',
   'Requires WebGPU in workers (Chrome / Edge 113+, Safari 26).'
 ].join(' ')
 

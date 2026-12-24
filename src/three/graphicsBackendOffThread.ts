@@ -10,6 +10,7 @@ import type { createGraphicsBackendBase, ThreeJsBackendMethods } from './graphic
 import { addCanvasForWorker, timelineSize, WORKER_FRAME_TIMES } from './documentRenderer'
 import { FrameTimeline } from '../lib/ui/frameTimeline'
 import type { WorldView } from '../worldView'
+import { PageSound } from './pageSound'
 
 function initThreeWorker(onGotMessage: (data: any) => void) {
   // Node environment needs an absolute path, but browser needs the url of the file
@@ -56,6 +57,7 @@ export const createOffThreadBackend = (initOptions: GraphicsInitOptions, spec: O
   let frameTimeline: FrameTimeline | undefined
   let stopFrameTimeline = () => {}
   let clearChunksStat = () => {}
+  let sound: PageSound | undefined
   const worker = spec.startWorker(data => {
     if (data?.type === WORKER_FRAME_TIMES) {
       frameTimeline?.addFrames(data.frames)
@@ -111,6 +113,8 @@ export const createOffThreadBackend = (initOptions: GraphicsInitOptions, spec: O
     },
     async startWorld(options) {
       const worldView = options.worldView as unknown as WorldView
+      sound?.dispose()
+      sound = new PageSound({ worldView, inWorldRenderingConfig: options.inWorldRenderingConfig, playerStateReactive: options.playerStateReactive })
       workerSideChannel.onMessage = (data: any) => {
         if (data?.type === 'reloadLoadedChunks') {
           void worldView.reloadLoadedChunks().catch(err => {
@@ -205,6 +209,8 @@ export const createOffThreadBackend = (initOptions: GraphicsInitOptions, spec: O
     disconnect() {
       stopFrameTimeline()
       clearChunksStat()
+      sound?.dispose()
+      sound = undefined
       canvas.destroy()
       proxy.disconnect()
       worker.terminate()
@@ -213,9 +219,12 @@ export const createOffThreadBackend = (initOptions: GraphicsInitOptions, spec: O
       proxy.setRendering(rendering)
     },
     updateCamera(pos, yaw, pitch, options) {
+      sound?.updateCamera(pos, yaw, pitch)
       proxy.updateCamera(pos ? { x: pos.x, y: pos.y, z: pos.z } : null, yaw, pitch, options)
     },
-    soundSystem: undefined,
+    get soundSystem() {
+      return sound?.system
+    },
     backendMethods: backendMethodsProxy
   }
 

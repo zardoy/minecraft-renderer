@@ -8,7 +8,9 @@ const _pannerQuaternion = /*@__PURE__*/ new THREE.Quaternion()
 const _pannerScale = /*@__PURE__*/ new THREE.Vector3()
 
 /** What positional sounds need from the world renderer: the camera to hear from and the scene origin to place sounds in. */
-export type ThreeJsSoundHost = Pick<WorldRendererThree, 'camera' | 'cameraWorldPos' | 'sceneOrigin' | 'onWorldSwitched' | 'onReactiveConfigUpdated'>
+export type ThreeJsSoundHost = Pick<WorldRendererThree, 'camera' | 'cameraWorldPos' | 'sceneOrigin' | 'onWorldSwitched'> & {
+  onReactiveConfigUpdated(key: 'volume', callback: (value: number) => void): unknown
+}
 
 export class ThreeJsSound implements SoundSystem {
   audioListener: THREE.AudioListener | undefined
