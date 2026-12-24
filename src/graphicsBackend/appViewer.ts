@@ -61,6 +61,8 @@ export class AppViewer {
   // Backend
   backend?: GraphicsBackend
   backendLoader?: GraphicsBackendLoader
+  /** Changes with every load and disconnect: a load that is no longer the current one must not set `backend`. */
+  private backendLoadId = 0
   private currentState?: {
     method: string
     args: any[]
@@ -146,17 +148,19 @@ export class AppViewer {
   }
 
   /**
-   * Load a graphics backend.
+   * Load a graphics backend. Loaders can take a while (one that starts a worker does): if another load or a disconnect comes in the
+   * meantime, this one is dropped and what it created is disconnected.
    */
   async loadBackend(loader: GraphicsBackendLoader): Promise<void> {
     if (this.backend) {
       this.disconnectBackend()
     }
 
-    await Promise.all(this.waitBackendLoadPromises)
-    this.waitBackendLoadPromises = []
-
+    const loadId = ++this.backendLoadId
     this.backendLoader = loader
+    await Promise.all(this.waitBackendLoadPromises)
+    if (loadId !== this.backendLoadId) return
+    this.waitBackendLoadPromises = []
 
     const loaderOptions: GraphicsInitOptions = {
       config: this.config,
@@ -175,8 +179,12 @@ export class AppViewer {
       rendererSpecificSettings: {}
     }
 
-    const backendResult = loader(loaderOptions)
-    this.backend = await Promise.resolve(backendResult)
+    const backend = await loader(loaderOptions)
+    if (loadId !== this.backendLoadId) {
+      backend.disconnect()
+      return
+    }
+    this.backend = backend
 
     // Execute queued action if exists
     if (this.currentState) {
@@ -276,6 +284,7 @@ export class AppViewer {
    * Disconnect the backend.
    */
   disconnectBackend(cleanState = false): void {
+    this.backendLoadId++
     if (cleanState) {
       this.currentState = undefined
       this.currentDisplay = null
