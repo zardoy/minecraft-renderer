@@ -599,6 +599,8 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     // Worker topology revisions belong to the previous mesher lifetime.
     // Reloaded columns replay owner snapshots through identical ingest.
     this.lightCoordinator.forgetRequiredTopology()
+    // the light engine runs with the WASM mesher only: stop it before legacy workers take over (initWorkers starts it for WASM ones)
+    if (!this.worldRendererConfig.wasmMesher) this.lightCoordinator.terminate()
     this.terminateAllMesherWorkers()
     this.initWorkers()
     await this.bootstrapMesherWorkers()
