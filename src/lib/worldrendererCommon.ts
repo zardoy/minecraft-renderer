@@ -58,7 +58,7 @@ import { shouldDispatchCoveringRemesh, validateMeshResultVersions } from '../lig
 import type { FeedChunkPacketPayload } from '../worldView/types'
 import { versionToNumber } from './utils'
 import { parseColumn } from './columnSectionStates'
-import { WASM_MESHER_URL_GLOBAL } from '../wasm-mesher/wasmBinaryUrl'
+import { inlinedWorkerUrl } from './inlinedWorkers'
 
 function mod(x, n) {
   return ((x % n) + n) % n
@@ -2069,39 +2069,10 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
   }
 }
 
-let singleFileWasmUrl: string | null | undefined
-
-/**
- * Blob URL of a worker inlined in a single file build. The client inlines every worker script as
- * `<script id="<name>-worker-code">` (mesher.js -> mesher-worker-code) and the mesher wasm as a
- * base64 JSON string in `<script id="mesher-wasm">`; a blob worker cannot fetch the binary, so it
- * gets it as a `data:` URL in a global (see `getWasmMesherBinaryUrl`).
- */
-const singleFileWorkerUrl = (workerName: string): string => {
-  const name = workerName.replace(/^.*\//, '').replace(/\.js$/, '')
-  let code = document.getElementById(`${name}-worker-code`)?.textContent
-  // single file builds that inline only the legacy mesher: the meshers fall back to it (no wasm, no shader cubes)
-  if (!code && name.startsWith('mesher')) code = document.getElementById('mesher-worker-code')?.textContent
-  // any other worker (the light engine) fails on start, through the worker's error path, instead of running the mesher's code
-  code ||= `throw new Error(${JSON.stringify(`${workerName} is not inlined in this single file build`)})`
-
-  if (singleFileWasmUrl === undefined) {
-    const inlined = document.getElementById('mesher-wasm')?.textContent
-    singleFileWasmUrl = inlined ? `data:application/wasm;base64,${JSON.parse(inlined)}` : null
-  }
-  const prelude = singleFileWasmUrl ? `self.${WASM_MESHER_URL_GLOBAL} = ${JSON.stringify(singleFileWasmUrl)};\n` : ''
-  return URL.createObjectURL(new Blob([prelude, code], { type: 'text/javascript' }))
-}
-
 export const initMesherWorker = (onGotMessage: (data: any) => void, workerName = 'mesher.js') => {
   // Node environment needs an absolute path, but browser needs the url of the file
 
-  let worker: any
-  if (process.env.SINGLE_FILE_BUILD) {
-    worker = new Worker(singleFileWorkerUrl(workerName))
-  } else {
-    worker = new Worker(workerName)
-  }
+  const worker: any = new Worker(inlinedWorkerUrl(workerName) ?? workerName)
 
   worker.onmessage = ({ data }) => {
     onGotMessage(data)

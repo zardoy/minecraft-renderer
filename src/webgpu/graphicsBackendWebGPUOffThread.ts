@@ -6,6 +6,7 @@
  */
 
 import type { GraphicsBackend, GraphicsBackendLoader, GraphicsInitOptions } from '../graphicsBackend'
+import { isWorkerInlined } from '../lib/inlinedWorkers'
 import { initMesherWorker } from '../lib/worldrendererCommon'
 import { createOffThreadBackend } from '../three/graphicsBackendOffThread'
 import { detectWebGpuSupport } from './capabilities'
@@ -16,7 +17,7 @@ const WORKER_SCRIPT = 'webgpuWorker.js'
 
 /** Why it can't run here, or undefined. */
 async function unsupportedReason(): Promise<string | undefined> {
-  if (process.env.SINGLE_FILE_BUILD) return 'the render worker cannot start its own workers in a single file build'
+  if (process.env.SINGLE_FILE_BUILD && !isWorkerInlined(WORKER_SCRIPT)) return 'this single file build does not include the render worker'
   if (typeof OffscreenCanvas === 'undefined' || !('transferControlToOffscreen' in HTMLCanvasElement.prototype)) return 'the browser has no OffscreenCanvas'
   const support = await detectWebGpuSupport()
   return support.supported ? undefined : support.reason
