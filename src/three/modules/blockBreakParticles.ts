@@ -1,62 +1,41 @@
 import * as THREE from 'three'
-import type { WorldRendererThree } from '../worldRendererThree'
-import type { RendererModuleController, RendererModuleManifest } from '../rendererModuleSystem'
+import tintsJson from '../../mesher-shared/blockTints.json'
+import type { ModuleHost, RendererModuleController, RendererModuleManifest } from '../rendererModuleSystem'
+import { ParticleQuads } from './particleQuads'
 
-// --- Tint data (lazy-loaded from globalThis.loadedData.tints at runtime) ---
-const tints: Record<string, Record<string, [number, number, number]>> = {}
-let tintsInitialized = false
+type Tint = [number, number, number]
 
-function ensureTintsLoaded(): void {
-  if (tintsInitialized) return
-  const tintsData = (globalThis as any).loadedData?.tints
-  if (!tintsData) return
-  for (const key of Object.keys(tintsData)) {
-    tints[key] = prepareTints(tintsData[key])
-  }
-  tintsInitialized = true
+const tintToGl = (tint: number): Tint => [((tint >> 16) & 0xff) / 255, ((tint >> 8) & 0xff) / 255, (tint & 0xff) / 255]
+
+/** From the table the blocks are tinted with; the game data of newer versions has no defaults and no spruce, birch and lily pad colours. */
+function lookUpTint(table: { default: number; data: Array<{ keys: Array<string | number>; color: number }> }, key: string): Tint {
+  return tintToGl(table.data.find(entry => entry.keys.includes(key))?.color ?? table.default)
 }
 
-function prepareTints(data: any): Record<string, [number, number, number]> {
-  const result: Record<string, [number, number, number]> = {}
-  const defaultColor = tintToGl(data.default ?? 0xffffff)
-  if (data.data) {
-    for (const entry of data.data) {
-      const color = tintToGl(entry.color)
-      for (const key of entry.keys) {
-        result[key] = color
-      }
-    }
-  }
-  return new Proxy(result, {
-    get(target, prop: string) {
-      return target[prop] ?? defaultColor
-    }
-  })
-}
+const NO_TINT: Tint = [1, 1, 1]
+const CONSTANT_TINTED = new Set(['birch_leaves', 'spruce_leaves', 'lily_pad'])
+/** Coloured in their texture. */
+const UNTINTED_LEAVES = new Set(['cherry_leaves', 'pale_oak_leaves', 'azalea_leaves', 'flowering_azalea_leaves'])
+const GRASS_TINTED = new Set(['short_grass', 'tall_grass', 'fern', 'large_fern', 'potted_fern', 'sugar_cane', 'grass', 'bush', 'leaf_litter'])
 
-function tintToGl(tint: number): [number, number, number] {
-  return [((tint >> 16) & 0xff) / 255, ((tint >> 8) & 0xff) / 255, (tint & 0xff) / 255]
-}
-
-function resolveTintColor(blockName: string, biomeName: string): [number, number, number] {
-  ensureTintsLoaded()
-  if (blockName === 'grass_block') return [1, 1, 1]
-  if (blockName === 'redstone_wire') return [1, 1, 1]
-  if (blockName === 'birch_leaves' || blockName === 'spruce_leaves' || blockName === 'lily_pad') {
-    return tints.constant?.[blockName] ?? [1, 1, 1]
-  }
-  if (blockName.includes('leaves') || blockName === 'vine') {
-    return tints.foliage?.[biomeName] ?? [1, 1, 1]
-  }
-  const grassTintedBlocks = ['short_grass', 'tall_grass', 'fern', 'large_fern', 'sugar_cane', 'grass']
-  if (grassTintedBlocks.includes(blockName)) {
-    return tints.grass?.[biomeName] ?? [1, 1, 1]
-  }
-  return [1, 1, 1]
+function resolveTintColor(blockName: string, biomeName: string): Tint {
+  // grass_block is not here: its particles are the dirt of its side
+  if (CONSTANT_TINTED.has(blockName)) return lookUpTint(tintsJson.constant, blockName)
+  if ((blockName.endsWith('leaves') && !UNTINTED_LEAVES.has(blockName)) || blockName === 'vine') return lookUpTint(tintsJson.foliage, biomeName)
+  if (GRASS_TINTED.has(blockName)) return lookUpTint(tintsJson.grass, biomeName)
+  // the power is not known here: unpowered
+  if (blockName === 'redstone_wire') return tintToGl(tintsJson.redstone.default)
+  return NO_TINT
 }
 
 interface BreakParticle {
-  mesh: THREE.Mesh
+  quads: ParticleQuads | undefined
+  size: number
+  u: number
+  v: number
+  su: number
+  sv: number
+  color: [number, number, number]
   active: boolean
   x: number
   y: number
@@ -100,18 +79,18 @@ function vanillaItemParticleMotion(camQuat: THREE.Quaternion): { px: number; py:
 
 export class BlockBreakParticlesModule implements RendererModuleController {
   private particles: BreakParticle[] = []
-  private sharedMaterial?: THREE.MeshBasicMaterial
-  private itemMaterial?: THREE.MeshBasicMaterial
+  /** One draw call per atlas. */
+  private blockQuads?: ParticleQuads
+  private itemQuads?: ParticleQuads
   private enabled = false
   private tickAccumulator = 0
   private nextParticleIndex = 0
 
-  constructor(private readonly worldRenderer: WorldRendererThree) {}
+  constructor(private readonly worldRenderer: ModuleHost) {}
 
   enable(): void {
     if (this.enabled) return
     this.enabled = true
-    this.ensureMaterial()
   }
 
   disable(): void {
@@ -120,17 +99,15 @@ export class BlockBreakParticlesModule implements RendererModuleController {
   }
 
   dispose(): void {
-    for (const p of this.particles) {
-      if (p.active) {
-        this.worldRenderer.sceneOrigin.removeAndUntrack(p.mesh)
-      }
-      p.mesh.geometry.dispose()
+    for (const quads of [this.blockQuads, this.itemQuads]) {
+      if (!quads) continue
+      this.worldRenderer.sceneOrigin.removeAndUntrack(quads.mesh)
+      quads.mesh.material.dispose()
+      quads.dispose()
     }
+    this.blockQuads = undefined
+    this.itemQuads = undefined
     this.particles = []
-    this.sharedMaterial?.dispose()
-    this.sharedMaterial = undefined
-    this.itemMaterial?.dispose()
-    this.itemMaterial = undefined
     this.nextParticleIndex = 0
   }
 
@@ -192,7 +169,9 @@ export class BlockBreakParticlesModule implements RendererModuleController {
    * with a downward local offset toward the held item.
    */
   spawnItemParticles(worldX: number, worldY: number, worldZ: number, itemName: string, particleCount: number, floorMap?: number[]): void {
-    if (!this.enabled || particleCount <= 0 || !this.ensureItemMaterial()) return
+    if (!this.enabled || particleCount <= 0) return
+    const quads = this.getItemQuads()
+    if (!quads) return
 
     const texInfo = this.resolveItemTexture(itemName)
     if (!texInfo) return
@@ -217,7 +196,7 @@ export class BlockBreakParticlesModule implements RendererModuleController {
         worldZ,
         0.6,
         [1, 1, 1],
-        this.itemMaterial
+        quads
       )
     }
   }
@@ -263,19 +242,24 @@ export class BlockBreakParticlesModule implements RendererModuleController {
   }
 
   private updateVisuals(alpha: number): void {
-    // Camera is at ~(0,0,0) in scene space (sceneOrigin tracks camera)
-    const cameraPosScene = this.worldRenderer.camera.position
-
+    const batches = [this.getBlockQuads(), this.getItemQuads()]
+    const eye = this.worldRenderer.getCameraPosition()
+    const ax = Math.floor(eye.x)
+    const ay = Math.floor(eye.y)
+    const az = Math.floor(eye.z)
+    for (const quads of batches) quads?.begin(eye.x - ax, eye.y - ay, eye.z - az)
     for (const p of this.particles) {
       if (!p.active) continue
-
-      const displayX = p.prevX + (p.x - p.prevX) * alpha
-      const displayY = p.prevY + (p.y - p.prevY) * alpha
-      const displayZ = p.prevZ + (p.z - p.prevZ) * alpha
-
-      p.mesh.position.set(displayX, displayY, displayZ)
-      // lookAt operates in parent (scene) coords — use scene-local camera pos
-      p.mesh.lookAt(cameraPosScene.x, cameraPosScene.y, cameraPosScene.z)
+      const x = p.prevX + (p.x - p.prevX) * alpha
+      const y = p.prevY + (p.y - p.prevY) * alpha
+      const z = p.prevZ + (p.z - p.prevZ) * alpha
+      p.quads?.add(x - ax, y - ay, z - az, p.size, p.u, p.v, p.su, p.sv, p.color)
+    }
+    for (const quads of batches) {
+      if (!quads) continue
+      quads.end()
+      // a tracked object takes world coordinates and follows the camera's origin until the next frame
+      if (quads.mesh.visible) quads.mesh.position.set(ax, ay, az)
     }
   }
 
@@ -338,10 +322,9 @@ export class BlockBreakParticlesModule implements RendererModuleController {
     blockZ: number,
     scaleFactor = 1.0,
     tintColor: [number, number, number] = [1, 1, 1],
-    material?: THREE.MeshBasicMaterial
+    quads = this.getBlockQuads()
   ): void {
-    this.ensureMaterial()
-
+    if (!quads) return
     let particle = this.findInactiveParticle()
 
     if (!particle) {
@@ -351,16 +334,17 @@ export class BlockBreakParticlesModule implements RendererModuleController {
         particle = this.recycleOldest()
       }
     }
-    particle.mesh.material = material ?? this.sharedMaterial!
+    particle.quads = quads
 
     const randomU = Math.floor(Math.random() * 4)
     const randomV = Math.floor(Math.random() * 4)
-    const particleU = texInfo.u + (randomU / 4) * texInfo.su
-    const particleV = texInfo.v + (randomV / 4) * texInfo.sv
-    const particleSU = texInfo.su / 4
-    const particleSV = texInfo.sv / 4
-
-    this.setGeometryUVs(particle.mesh.geometry as THREE.PlaneGeometry, particleU, particleV, particleSU, particleSV)
+    particle.u = texInfo.u + (randomU / 4) * texInfo.su
+    particle.v = texInfo.v + (randomV / 4) * texInfo.sv
+    particle.su = texInfo.su / 4
+    particle.sv = texInfo.sv / 4
+    // Apply tint: base darkening 0.6 × tint color
+    particle.color = [0.6 * tintColor[0], 0.6 * tintColor[1], 0.6 * tintColor[2]]
+    particle.size = 0.1 * (0.5 + Math.random() * 0.5) * 2 * scaleFactor
 
     particle.active = true
     particle.x = px
@@ -378,35 +362,17 @@ export class BlockBreakParticlesModule implements RendererModuleController {
     particle.floorMap = floorMap
     particle.blockX = Math.floor(blockX)
     particle.blockZ = Math.floor(blockZ)
-
-    const scale = 0.1 * (0.5 + Math.random() * 0.5) * 2 * scaleFactor
-    particle.mesh.scale.set(scale, scale, scale)
-    particle.mesh.position.set(px, py, pz)
-    particle.mesh.visible = true
-
-    // Apply tint: base darkening 0.6 × tint color
-    const r = 0.6 * tintColor[0]
-    const g = 0.6 * tintColor[1]
-    const b = 0.6 * tintColor[2]
-    const colorArray = new Float32Array([r, g, b, r, g, b, r, g, b, r, g, b])
-    const colorAttr = particle.mesh.geometry.getAttribute('color') as THREE.BufferAttribute
-    if (colorAttr) {
-      colorAttr.set(colorArray)
-      colorAttr.needsUpdate = true
-    } else {
-      particle.mesh.geometry.setAttribute('color', new THREE.Float32BufferAttribute(colorArray, 3))
-    }
-
-    this.worldRenderer.sceneOrigin.addAndTrack(particle.mesh)
   }
 
   private allocateParticle(): BreakParticle {
-    const geometry = new THREE.PlaneGeometry(1, 1)
-    const mesh = new THREE.Mesh(geometry, this.sharedMaterial!)
-    mesh.visible = false
-
     const particle: BreakParticle = {
-      mesh,
+      quads: undefined,
+      size: 0,
+      u: 0,
+      v: 0,
+      su: 0,
+      sv: 0,
+      color: [1, 1, 1],
       active: false,
       x: 0,
       y: 0,
@@ -452,10 +418,7 @@ export class BlockBreakParticlesModule implements RendererModuleController {
   }
 
   private deactivateParticle(p: BreakParticle): void {
-    if (!p.active) return
     p.active = false
-    p.mesh.visible = false
-    this.worldRenderer.sceneOrigin.removeAndUntrack(p.mesh)
   }
 
   private getFloorY(particle: BreakParticle): number {
@@ -517,46 +480,34 @@ export class BlockBreakParticlesModule implements RendererModuleController {
     }
   }
 
-  private setGeometryUVs(geometry: THREE.PlaneGeometry, u: number, v: number, su: number, sv: number): void {
-    const uvAttr = geometry.getAttribute('uv') as THREE.BufferAttribute
-    // PlaneGeometry UV layout: (0,1) (1,1) (0,0) (1,0)
-    uvAttr.setXY(0, u, v)
-    uvAttr.setXY(1, u + su, v)
-    uvAttr.setXY(2, u, v + sv)
-    uvAttr.setXY(3, u + su, v + sv)
-    uvAttr.needsUpdate = true
+  private getBlockQuads(): ParticleQuads | undefined {
+    this.blockQuads = this.syncQuads(this.blockQuads, this.worldRenderer.material.map)
+    return this.blockQuads
   }
 
-  private ensureMaterial(): void {
-    if (this.sharedMaterial) return
-    const atlasTexture = this.worldRenderer.material.map
-    if (!atlasTexture) return
-    this.sharedMaterial = new THREE.MeshBasicMaterial({
-      map: atlasTexture,
-      vertexColors: true,
-      transparent: true,
-      alphaTest: 0.1
-    })
+  private getItemQuads(): ParticleQuads | undefined {
+    this.itemQuads = this.syncQuads(this.itemQuads, this.worldRenderer.itemsTexture)
+    return this.itemQuads
   }
-  private ensureItemMaterial(): boolean {
-    const atlasTexture = this.worldRenderer.itemsTexture
-    if (!atlasTexture) return false
-    if (this.itemMaterial) {
-      this.itemMaterial.map = atlasTexture
-      this.itemMaterial.needsUpdate = true
-      return true
+
+  /** The atlas is replaced when a resource pack is switched. */
+  private syncQuads(quads: ParticleQuads | undefined, atlas: THREE.Texture | null): ParticleQuads | undefined {
+    if (!atlas) return undefined
+    if (!quads) {
+      const material = new THREE.MeshBasicMaterial({ map: atlas, vertexColors: true, transparent: true, alphaTest: 0.1 })
+      quads = new ParticleQuads(material, MAX_PARTICLES)
+      this.worldRenderer.sceneOrigin.addAndTrack(quads.mesh)
     }
-    this.itemMaterial = new THREE.MeshBasicMaterial({
-      map: atlasTexture,
-      vertexColors: true,
-      transparent: true,
-      alphaTest: 0.1
-    })
-    return true
+    const material = quads.mesh.material as THREE.MeshBasicMaterial
+    if (material.map !== atlas) {
+      material.map = atlas
+      material.needsUpdate = true
+    }
+    return quads
   }
 }
 
-export const blockBreakParticlesManifest: RendererModuleManifest = {
+export const blockBreakParticlesManifest: RendererModuleManifest<ModuleHost> = {
   id: 'blockBreakParticles',
   controller: BlockBreakParticlesModule,
   enabledDefault: true,

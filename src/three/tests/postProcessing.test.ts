@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { describe, expect, it } from 'vitest'
-import { needsBlockEmission, POST_EFFECTS_OFF, PostProcessing, usesPostProcessing, type PostEffectSettings, type PostFrameInfo } from '../postProcessing'
+import { needsBlockEmission, PostProcessing } from '../postProcessing'
+import { POST_EFFECTS_OFF, usesPostProcessing, type PostEffectSettings, type PostFrameInfo } from '../postFrame'
 import { RENDERER_DEFAULT_OPTIONS } from '../../graphicsBackend/rendererDefaultOptions'
 
 function fakeRenderer(width = 800, height = 600) {
@@ -79,7 +80,7 @@ describe('pass sequence', () => {
     expect(calls).toEqual(['target 100x100', 'target 100x100', 'draw final', 'canvas', 'draw fxaa'])
   })
 
-  it('bloom: half and quarter resolution blur, composite, then the hand draws on top with cleared depth', () => {
+  it('bloom: blur at 1/4, 1/8 and 1/16 of the resolution, composite, then the hand draws on top with cleared depth', () => {
     const post = new PostProcessing()
     const { renderer, calls } = fakeRenderer(100, 60)
     post.begin(renderer, settings({ bloom: true }))
@@ -89,15 +90,23 @@ describe('pass sequence', () => {
       'target 100x60',
       'target 50x30',
       'draw bloomPrefilter',
-      'target 50x30',
-      'draw blur',
-      'target 50x30',
-      'draw blur',
       'target 25x15',
       'draw downsample',
       'target 25x15',
       'draw blur',
       'target 25x15',
+      'draw blur',
+      'target 13x8',
+      'draw downsample',
+      'target 13x8',
+      'draw blur',
+      'target 13x8',
+      'draw blur',
+      'target 7x4',
+      'draw downsample',
+      'target 7x4',
+      'draw blur',
+      'target 7x4',
       'draw blur',
       'target 100x60',
       'draw composite',

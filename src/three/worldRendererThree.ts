@@ -5,11 +5,10 @@ import nbt from 'prismarine-nbt'
 import * as tweenJs from '@tweenjs/tween.js'
 import { Biome } from 'minecraft-data'
 import { DisplayWorldOptions, GraphicsInitOptions } from '../graphicsBackend/types'
-import { AnimatedBlockTextures, createAnimatedBlockTextures } from './blockAnimations'
+import { animateBlocksAtlas, type AnimatedBlockTextures } from './blockAnimations'
 import { BlockEffects } from './blockEffects'
-import { needsBlockEmission, POST_EFFECTS_OFF, PostProcessing, type PostEffectSettings, type PostFrameInfo } from './postProcessing'
-import { sunDirectionFromTime, sunShadowStrength } from './sunShadowMath'
-import { rawLightAtEyes } from './vignetteMath'
+import { needsBlockEmission, PostProcessing } from './postProcessing'
+import { createPostFrameInfo, POST_EFFECTS_OFF, updatePostFrameInfo, type PostEffectSettings, type PostFrameInfo } from './postFrame'
 import { sectionPos } from '../lib/simpleUtils'
 import { WorldRendererCommon } from '../lib/worldrendererCommon'
 import { noteInstalledSignature, sectionTrace } from '../lib/sectionTrace'
@@ -49,8 +48,17 @@ import { ChunkMeshManager } from './chunkMeshManager'
 import { selectReadySectionFlushes } from '../lighting/versioning/pendingSectionFlush'
 import { isClientLightTraceEnabled, recordClientLightTrace } from '../lighting/debug/clientLightTrace'
 import { EntityLightController } from '../lighting/entity/entityLightController'
-import { raycastVoxelSolid } from './thirdPersonVoxelRaycast'
-import type { RendererModuleManifest, RegisteredModule, RendererModuleController } from './rendererModuleSystem'
+import { RendererModules, type RendererModuleManifest } from './rendererModuleSystem'
+import {
+  isThirdPersonPerspective,
+  placeThirdPersonCamera,
+  resetThirdPersonCamera,
+  thirdPersonDirection,
+  thirdPersonDistance,
+  THIRD_PERSON_DISTANCE
+} from './thirdPersonCamera'
+import { SmoothFov } from './smoothFov'
+import { installFogDistance } from './fogDistance'
 import { BUILTIN_MODULES } from './modules/index'
 import { formatPerformanceFactorsDebug, PerformanceMonitor } from '../performanceMonitor'
 import { ShaderWarmup } from './shaderWarmup'
@@ -134,9 +142,7 @@ export class WorldRendererThree extends WorldRendererCommon {
   cursorBlock: CursorBlock
   onRender: Array<(deltaTime: number) => void> = []
   private lastRenderTime = 0
-  private animatedFov = 0
-  private lastFovAnimTime = 0
-  private static readonly FOV_TRANSITION_MS = 200
+  private readonly smoothFov = new SmoothFov()
   cameraShake: CameraShake
   cameraContainer!: THREE.Object3D
   media: ThreeJsMedia
@@ -170,7 +176,7 @@ export class WorldRendererThree extends WorldRendererCommon {
     return this.chunkMeshManager.getEstimatedMemoryUsage().total
   }
   // Module system
-  private modules = {} as Record<string, RegisteredModule>
+  private readonly modules: RendererModules<WorldRendererThree>
   sectionsOffsetsAnimations = {} as {
     [chunkKey: string]: {
       time: number
@@ -206,16 +212,6 @@ export class WorldRendererThree extends WorldRendererCommon {
   private currentRotTween?: tweenJs.Tween<{ pitch: number; yaw: number }>
   private currentCameraTarget: { x: number; y: number; z: number } | null = null
   private currentCameraMovementMode: CameraMovementMode | null = null
-
-  // Pre-allocated objects for getThirdPersonCamera (avoid per-frame allocs)
-  private readonly _tpDirection = new THREE.Vector3()
-  private readonly _tpPitchQuat = new THREE.Quaternion()
-  private readonly _tpYawQuat = new THREE.Quaternion()
-  private readonly _tpFinalQuat = new THREE.Quaternion()
-  private readonly _tpScenePos = new THREE.Vector3()
-  private readonly _tpAxisX = new THREE.Vector3(1, 0, 0)
-  private readonly _tpAxisY = new THREE.Vector3(0, 1, 0)
-  private readonly _tpChunkWorldPos = new THREE.Vector3()
 
   get tilesRendered() {
     return this.chunkMeshManager.getTotalTiles()
@@ -267,11 +263,10 @@ export class WorldRendererThree extends WorldRendererCommon {
     this.holdingBlockLeft = createHoldingBlock(this, true)
 
     // Register built-in modules
-    for (const manifest of Object.values(BUILTIN_MODULES)) {
-      this.registerModule(manifest as RendererModuleManifest)
-    }
+    this.modules = new RendererModules<WorldRendererThree>(this, this.onRender, BUILTIN_MODULES)
 
     // Initialize skybox renderer
+    installFogDistance()
     this.skyboxRenderer = new SkyboxRenderer(this.realScene, false, null)
     void this.skyboxRenderer.init()
 
@@ -306,124 +301,16 @@ export class WorldRendererThree extends WorldRendererCommon {
     })
     this.worldSwitchActions()
 
-    // Initialize modules
-    this.initializeModules()
+    this.modules.updateFromConfig()
   }
 
-  /**
-   * Register a renderer module
-   */
   registerModule(manifest: RendererModuleManifest): void {
-    if (manifest.id in this.modules) {
-      console.warn(`Module ${manifest.id} is already registered`)
-      return
-    }
-
-    const controller = new manifest.controller(this)
-
-    const registered: RegisteredModule = {
-      manifest,
-      controller,
-      enabled: false,
-      toggle: () => this.toggleModule(manifest.id)
-    }
-
-    this.modules[manifest.id] = registered
-
-    if (manifest.enabledDefault) {
-      this.toggleModule(manifest.id, true)
-    }
+    this.modules.register(manifest)
   }
 
-  /**
-   * Enable a module
-   */
-  enableModule(moduleId: string): void {
-    const module = this.modules[moduleId]
-    if (!module) {
-      console.warn(`Module ${moduleId} not found`)
-      return
-    }
-
-    if (module.enabled) return
-
-    module.enabled = true
-    module.controller.enable()
-
-    // Register render callback if provided
-    if (module.controller.render) {
-      this.onRender.push(module.controller.render)
-    }
-  }
-
-  /**
-   * Disable a module
-   */
-  disableModule(moduleId: string): void {
-    const module = this.modules[moduleId]
-    if (!module) {
-      console.warn(`Module ${moduleId} not found`)
-      return
-    }
-
-    if (module.manifest.cannotBeDisabled) {
-      console.warn(`Module ${moduleId} cannot be disabled`)
-      return
-    }
-
-    if (!module.enabled) return
-
-    module.enabled = false
-    module.controller.disable()
-
-    // Unregister render callback if provided
-    if (module.controller.render) {
-      const index = this.onRender.indexOf(module.controller.render)
-      if (index > -1) {
-        this.onRender.splice(index, 1)
-      }
-    }
-  }
-
-  /**
-   * Toggle a module on/off, or force a specific state
-   */
+  /** Toggle a module on/off, or force a specific state. */
   toggleModule(moduleId: string, forceState?: boolean): boolean {
-    const module = this.modules[moduleId]
-    if (!module) {
-      console.warn(`Module ${moduleId} not found`)
-      return false
-    }
-
-    const targetState = forceState !== undefined ? forceState : !module.enabled
-
-    if (targetState === module.enabled) return module.enabled
-
-    if (!targetState && module.manifest.cannotBeDisabled) {
-      console.warn(`Module ${moduleId} cannot be disabled`)
-      return true
-    }
-
-    module.enabled = targetState
-
-    if (targetState) {
-      module.controller.enable()
-      // Register render callback if provided
-      if (module.controller.render && !this.onRender.includes(module.controller.render)) {
-        this.onRender.push(module.controller.render)
-      }
-    } else {
-      module.controller.disable()
-      // Unregister render callback if provided
-      if (module.controller.render) {
-        const index = this.onRender.indexOf(module.controller.render)
-        if (index > -1) {
-          this.onRender.splice(index, 1)
-        }
-      }
-    }
-
-    return targetState
+    return this.modules.toggle(moduleId, forceState)
   }
 
   setRain(enabled: boolean): void {
@@ -431,33 +318,13 @@ export class WorldRendererThree extends WorldRendererCommon {
     this.toggleModule('rain', enabled)
   }
 
-  /**
-   * Dispose all modules
-   */
-  private disposeModules(): void {
-    for (const module of Object.values(this.modules)) {
-      module.controller.dispose()
-    }
-    this.modules = {}
-  }
-
-  /**
-   * Initialize all registered modules
-   */
-  private initializeModules(): void {
-    // Use updateModulesFromConfig to handle initial state correctly (respects force states and auto-enable)
-    this.updateModulesFromConfig()
-  }
-
-  /**
-   * Get a module controller by ID
-   */
+  /** Get a module controller by ID */
   getModule<T = any>(moduleId: string): T | undefined {
-    return this.modules[moduleId]?.controller as T | undefined
+    return this.modules.get<T>(moduleId)
   }
 
   protected override anyModuleRequiresHeightmap(): boolean {
-    return Object.values(this.modules).some(m => m.enabled && m.manifest.requiresHeightmap)
+    return this.modules.requiresHeightmap
   }
 
   /** Returns the active camera container (may differ in VR mode). Used for position resets and rotation. */
@@ -679,58 +546,11 @@ export class WorldRendererThree extends WorldRendererCommon {
 
     // Watch for config changes that affect modules
     this.onReactiveConfigUpdated('*' as any, () => {
-      this.updateModulesFromConfig()
+      this.modules.updateFromConfig()
     })
 
     // Initial update
-    this.updateModulesFromConfig()
-  }
-
-  /**
-   * Update module states based on config (force states and auto-enable checks)
-   */
-  private updateModulesFromConfig(): void {
-    const { moduleStates } = this.worldRendererConfig
-
-    for (const [moduleId, module] of Object.entries(this.modules)) {
-      const forceState = moduleStates[moduleId]
-
-      // Check force states first
-      if (forceState === 'enabled') {
-        if (!module.enabled) {
-          this.toggleModule(moduleId, true)
-        }
-        continue
-      }
-
-      if (forceState === 'disabled') {
-        if (module.enabled && !module.manifest.cannotBeDisabled) {
-          this.toggleModule(moduleId, false)
-        }
-        continue
-      }
-
-      // Auto mode: use autoEnableCheck if available, otherwise use enabledDefault
-      if (forceState === 'auto' || forceState === undefined) {
-        if (module.controller.autoEnableCheck) {
-          const shouldEnable = module.controller.autoEnableCheck()
-
-          if (shouldEnable && !module.enabled) {
-            this.toggleModule(moduleId, true)
-          } else if (!shouldEnable && module.enabled && !module.manifest.cannotBeDisabled) {
-            this.toggleModule(moduleId, false)
-          }
-        } else {
-          // No autoEnableCheck: use enabledDefault
-          const shouldEnable = module.manifest.enabledDefault ?? false
-          if (shouldEnable && !module.enabled) {
-            this.toggleModule(moduleId, true)
-          } else if (!shouldEnable && module.enabled && !module.manifest.cannotBeDisabled) {
-            this.toggleModule(moduleId, false)
-          }
-        }
-      }
-    }
+    this.modules.updateFromConfig()
   }
 
   changeHandSwingingState(isAnimationPlaying: boolean, isLeft = false) {
@@ -754,7 +574,8 @@ export class WorldRendererThree extends WorldRendererCommon {
     // nearest filtering never samples mipmaps, but three would regenerate them for the whole atlas on every animated texture update
     texture.generateMipmaps = false
     this.material.map = texture
-    this.setupBlockAnimations(texture, resources)
+    this.blockAnimations?.dispose()
+    this.blockAnimations = animateBlocksAtlas(texture, resources)
     this.blockEffects.setTileFlagsFromAtlas(resources.blocksAtlasJson)
     this.chunkMeshManager.syncCubeShaderUniforms()
     this.chunkMeshManager.syncLegacyShaderUniforms()
@@ -781,26 +602,6 @@ export class WorldRendererThree extends WorldRendererCommon {
     }
   }
 
-  private setupBlockAnimations(atlasTexture: THREE.Texture, resources: NonNullable<typeof this.resourcesManager.currentResources>) {
-    this.blockAnimations?.dispose()
-    this.blockAnimations = undefined
-    if (!resources.blockAnimationAssets) return
-    try {
-      const { animations, framesImage } = resources.blockAnimationAssets
-      const replaced = new Set(resources.replacedBlockTextures)
-      this.blockAnimations = createAnimatedBlockTextures({
-        atlasTexture,
-        atlasJson: resources.blocksAtlasJson,
-        version: resources.texturesVersion,
-        animations,
-        framesImage,
-        skip: name => replaced.has(name)
-      })
-    } catch (err) {
-      console.warn('Animated block textures are disabled:', err)
-    }
-  }
-
   onAllTexturesLoaded() {
     this.holdingBlock.ready = true
     this.holdingBlock.updateItem()
@@ -817,18 +618,13 @@ export class WorldRendererThree extends WorldRendererCommon {
   }
 
   timeUpdated(newTime: number): void {
-    for (const module of Object.values(this.modules)) {
-      ;(module.controller as { updateTimeOfDay?: (time: number) => void }).updateTimeOfDay?.(newTime)
-    }
-
+    this.modules.updateTimeOfDay(newTime)
     this.skyboxRenderer.updateTime(newTime)
     this.syncSkyLevelFromTime(newTime)
   }
 
   moonPhaseUpdated(phase: number): void {
-    for (const module of Object.values(this.modules)) {
-      ;(module.controller as { updateMoonPhase?: (phase: number) => void }).updateMoonPhase?.(phase)
-    }
+    this.modules.updateMoonPhase(phase)
   }
 
   private syncSkyLevelFromTime(timeOfDay: number): void {
@@ -1157,71 +953,6 @@ export class WorldRendererThree extends WorldRendererCommon {
     this.updateCameraSectionPos()
   }
 
-  getThirdPersonCamera(pos: THREE.Vector3 | null, yaw: number, pitch: number) {
-    pos ??= new THREE.Vector3(this.cameraWorldPos.x, this.cameraWorldPos.y, this.cameraWorldPos.z)
-
-    // Calculate camera offset based on perspective
-    const isBack = this.playerStateReactive.perspective === 'third_person_back'
-    const distance = 4 // Default third person distance
-
-    // Calculate direction vector using proper world orientation
-    // We need to get the camera's current look direction and use that for positioning
-
-    // Create a direction vector that represents where the camera is looking
-    // This matches the Three.js camera coordinate system
-    const direction = this._tpDirection.set(0, 0, -1) // Forward direction in camera space
-
-    // Apply the same rotation that's applied to the camera container
-    const pitchQuat = this._tpPitchQuat.setFromAxisAngle(this._tpAxisX, pitch)
-    const yawQuat = this._tpYawQuat.setFromAxisAngle(this._tpAxisY, yaw)
-    const finalQuat = this._tpFinalQuat.multiplyQuaternions(yawQuat, pitchQuat)
-
-    // Transform the direction vector by the camera's rotation
-    direction.applyQuaternion(finalQuat)
-
-    // For back view, we want the camera behind the player (opposite to view direction)
-    // For front view, we want the camera in front of the player (same as view direction)
-    if (isBack) {
-      direction.multiplyScalar(-1)
-    }
-
-    // Create debug visualization if advanced stats are enabled
-    if (this.DEBUG_RAYCAST) {
-      this.debugRaycast(pos, direction, distance)
-    }
-
-    /** Swept-sphere radius for third-person camera collision (baked into voxel AABB expansion). */
-    const CAMERA_COLLISION_RADIUS = 0.25
-    /** Hard floor only guards zero/negative; never clamp up past a hit distance. */
-    const MIN_CAMERA_DISTANCE = 0.05
-    /** Eye→camera minimum so the lens stays outside the player head when a wall squeeze would pull closer. */
-    const MIN_THIRD_PERSON_BODY_CLEARANCE = 0.4
-
-    const blockCache = this.cameraCollisionBlockCache
-    const voxelHit = raycastVoxelSolid(
-      pos.x,
-      pos.y,
-      pos.z,
-      direction.x,
-      direction.y,
-      direction.z,
-      distance,
-      CAMERA_COLLISION_RADIUS,
-      MIN_CAMERA_DISTANCE,
-      (bx, by, bz) => blockCache.isSolidBlock(bx, by, bz)
-    )
-
-    let finalDistance = distance
-    if (voxelHit !== undefined) {
-      finalDistance = Math.min(finalDistance, voxelHit.distance)
-    }
-    if (finalDistance < MIN_THIRD_PERSON_BODY_CLEARANCE) {
-      finalDistance = MIN_THIRD_PERSON_BODY_CLEARANCE
-    }
-
-    return new Vec3(pos.x + direction.x * finalDistance, pos.y + direction.y * finalDistance, pos.z + direction.z * finalDistance)
-  }
-
   private debugRaycastHelper?: THREE.ArrowHelper
   private debugHitPoint?: THREE.Mesh
 
@@ -1272,7 +1003,7 @@ export class WorldRendererThree extends WorldRendererCommon {
   }
 
   setCinimaticFov(fov: number): void {
-    this.animatedFov = fov
+    this.smoothFov.set(fov)
     this.camera.fov = fov
     this.camera.updateProjectionMatrix()
   }
@@ -1280,30 +1011,9 @@ export class WorldRendererThree extends WorldRendererCommon {
   private updateSmoothFov(): void {
     if (this.cinimaticScript.running) return
 
-    const baseFov = this.displayOptions.inWorldRenderingConfig.fov
-    const mult = this.playerStateReactive.fovMultiplier
-    const targetFov = baseFov * (Number.isFinite(mult) ? mult : 1)
-
-    const now = performance.now()
-    if (this.animatedFov === 0) {
-      this.animatedFov = targetFov
-    }
-
-    if (Math.abs(this.animatedFov - targetFov) >= 0.01) {
-      const elapsed = now - this.lastFovAnimTime
-      const progress = Math.min(elapsed / WorldRendererThree.FOV_TRANSITION_MS, 1)
-      const easeOutCubic = (t: number) => 1 - (1 - t) ** 3
-      this.animatedFov += (targetFov - this.animatedFov) * easeOutCubic(progress)
-      if (Math.abs(this.animatedFov - targetFov) < 0.01) {
-        this.animatedFov = targetFov
-      }
-    } else {
-      this.animatedFov = targetFov
-    }
-    this.lastFovAnimTime = now
-
-    if (this.camera.fov !== this.animatedFov) {
-      this.camera.fov = this.animatedFov
+    const fov = this.smoothFov.update(this.displayOptions.inWorldRenderingConfig.fov, this.playerStateReactive.fovMultiplier)
+    if (this.camera.fov !== fov) {
+      this.camera.fov = fov
       this.camera.updateProjectionMatrix()
     }
   }
@@ -1374,26 +1084,15 @@ export class WorldRendererThree extends WorldRendererCommon {
       this.cameraShake.setBaseRotation(pitch, yaw)
 
       const { perspective } = this.playerStateReactive
-      if (perspective === 'third_person_back' || perspective === 'third_person_front') {
-        // Use getThirdPersonCamera for proper raycasting with max distance of 4
-        const currentWorldPos = new THREE.Vector3(this.cameraWorldPos.x, this.cameraWorldPos.y, this.cameraWorldPos.z)
-        const thirdPersonPos = this.getThirdPersonCamera(currentWorldPos, yaw, pitch)
-
-        const distance = currentWorldPos.distanceTo(new THREE.Vector3(thirdPersonPos.x, thirdPersonPos.y, thirdPersonPos.z))
-        // Apply Z offset based on perspective and calculated distance
-        const zOffset = perspective === 'third_person_back' ? distance : -distance
-        this.camera.position.set(0, 0, zOffset)
-
-        if (perspective === 'third_person_front') {
-          // Flip camera view 180 degrees around Y axis for front view
-          this.camera.rotation.set(0, Math.PI, 0)
-        } else {
-          this.camera.rotation.set(0, 0, 0)
+      if (isThirdPersonPerspective(perspective)) {
+        const eye = this.cameraWorldPos
+        const distance = thirdPersonDistance(eye, perspective, yaw, pitch, (x, y, z) => this.cameraCollisionBlockCache.isSolidBlock(x, y, z))
+        placeThirdPersonCamera(this.camera, perspective, distance)
+        if (this.DEBUG_RAYCAST) {
+          this.debugRaycast(new THREE.Vector3(eye.x, eye.y, eye.z), thirdPersonDirection(perspective, yaw, pitch, new THREE.Vector3()), THIRD_PERSON_DISTANCE)
         }
       } else {
-        // Only reset z (clears third-person offset); x/y are managed by CameraShake for bobbing
-        this.camera.position.z = 0
-        this.camera.rotation.set(0, 0, 0)
+        resetThirdPersonCamera(this.camera)
 
         // remove any debug raycasting
         if (this.debugRaycastHelper) {
@@ -1549,7 +1248,7 @@ export class WorldRendererThree extends WorldRendererCommon {
     this.shaderWarmup.update(this.renderer, this.scene, cam, this.material)
     if (this.postProcessing.begin(this.renderer, postEffects)) {
       this.renderer.render(this.scene, cam)
-      this.postProcessing.afterWorld(this.renderer, this.updatePostFrameInfo(cam))
+      this.postProcessing.afterWorld(this.renderer, updatePostFrameInfo((this.postFrameInfo ??= createPostFrameInfo(cam)), this, cam))
     } else {
       this.renderer.render(this.scene, cam)
     }
@@ -1606,31 +1305,6 @@ export class WorldRendererThree extends WorldRendererCommon {
     s.vignette = cfg.vignette
     s.motionBlur = cfg.motionBlur
     return s
-  }
-
-  private updatePostFrameInfo(camera: THREE.PerspectiveCamera): PostFrameInfo {
-    const cfg = this.worldRendererConfig
-    const info = (this.postFrameInfo ??= {
-      camera,
-      cameraWorldPosition: { x: 0, y: 0, z: 0 },
-      inWater: false,
-      sunDirection: new THREE.Vector3(),
-      sunStrength: 0
-    })
-    info.camera = camera
-    const e = camera.matrixWorld.elements
-    info.cameraWorldPosition.x = this.sceneOrigin.toWorldX(e[12]!)
-    info.cameraWorldPosition.y = this.sceneOrigin.toWorldY(e[13]!)
-    info.cameraWorldPosition.z = this.sceneOrigin.toWorldZ(e[14]!)
-    info.inWater = this.playerStateReactive.inWater
-    sunDirectionFromTime(this.timeOfTheDay, info.sunDirection)
-    const hasSun = cfg.defaultSkybox && cfg.cardinalLight !== 'nether'
-    info.sunStrength = hasSun ? sunShadowStrength(info.sunDirection.y) : 0
-    if (cfg.vignette) {
-      const light = this.getLightingDebugInfo(info.cameraWorldPosition.x, info.cameraWorldPosition.y, info.cameraWorldPosition.z)
-      info.eyeLight = rawLightAtEyes(light.block, light.sky, hasSun ? calculateSkyLightSimple(this.timeOfTheDay) : 15)
-    }
-    return info
   }
 
   /** New sections fade in (vanilla chunk fade) or, with the futuristic reveal, show their edges first. See shaders/sectionFadeGlsl.ts. */
@@ -1794,7 +1468,7 @@ export class WorldRendererThree extends WorldRendererCommon {
     this.pendingSectionBufferStartTimes.clear()
     this.chunkMeshManager.dispose()
     this.blockAnimations?.dispose()
-    this.disposeModules()
+    this.modules.dispose()
     this.blockEffects.dispose()
     this.postProcessing.dispose()
     this.shaderWarmup.dispose()
@@ -1804,7 +1478,7 @@ export class WorldRendererThree extends WorldRendererCommon {
     this.fireworks.dispose()
   }
 
-  shouldObjectVisible(object: THREE.Object3D) {
+  shouldObjectVisible(object: THREE.Object3D): boolean {
     // Get chunk coordinates - use world coords from userData if available, otherwise convert from scene coords
     const CHUNK_SIZE = 16
     const sectionHeight = this.getSectionHeight()

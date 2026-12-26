@@ -18,8 +18,8 @@ const createGraphicsBackendSingleThread: GraphicsBackendLoader = (initOptions: G
 }
 
 createGraphicsBackendSingleThread.id = 'threejs'
-createGraphicsBackendSingleThread.displayName = 'three.js Blocking'
-createGraphicsBackendSingleThread.description = 'Simple, old and stable main thread graphics backend providing balanced performance on top of WebGL2.'
+createGraphicsBackendSingleThread.displayName = 'WebGL Blocking'
+createGraphicsBackendSingleThread.description = 'three.js on WebGL2, rendering on the main thread (Blocking). The stable one: works everywhere.'
 
 export default createGraphicsBackendSingleThread
 export { createGraphicsBackendSingleThread }

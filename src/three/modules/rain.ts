@@ -1,6 +1,5 @@
 import * as THREE from 'three'
-import type { WorldRendererThree } from '../worldRendererThree'
-import type { RendererModuleController, RendererModuleManifest } from '../rendererModuleSystem'
+import type { ModuleHost, RendererModuleController, RendererModuleManifest } from '../rendererModuleSystem'
 
 interface RainParticleData {
   velocity: THREE.Vector3
@@ -30,7 +29,7 @@ export class RainModule implements RendererModuleController {
   private readonly heightmapGrid: Array<Int16Array | undefined> = new Array(HEIGHTMAP_GRID_SIZE * HEIGHTMAP_GRID_SIZE)
   private readonly heightmapGridFilled = new Uint8Array(HEIGHTMAP_GRID_SIZE * HEIGHTMAP_GRID_SIZE)
 
-  constructor(private readonly worldRenderer: WorldRendererThree) {
+  constructor(private readonly worldRenderer: ModuleHost) {
     this.configUnsubs.push(
       this.worldRenderer.onReactiveConfigUpdated('rainColor', () => this.syncRainAppearance()),
       this.worldRenderer.onReactiveConfigUpdated('rainOpacity', () => this.syncRainAppearance())
@@ -212,7 +211,7 @@ export class RainModule implements RendererModuleController {
   }
 }
 
-export const rainManifest: RendererModuleManifest = {
+export const rainManifest: RendererModuleManifest<ModuleHost> = {
   id: 'rain',
   controller: RainModule,
   enabledDefault: false,

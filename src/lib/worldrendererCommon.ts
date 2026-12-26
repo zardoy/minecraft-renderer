@@ -58,6 +58,7 @@ import { shouldDispatchCoveringRemesh, validateMeshResultVersions } from '../lig
 import type { FeedChunkPacketPayload } from '../worldView/types'
 import { versionToNumber } from './utils'
 import { parseColumn } from './columnSectionStates'
+import { inlinedWorkerUrl } from './inlinedWorkers'
 
 function mod(x, n) {
   return ((x % n) + n) % n
@@ -244,6 +245,11 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     return this.worldRendererConfig.shaderCubeBlocks === true
   }
 
+  /** Leaves and grass blocks on the shader cube path; WebGPU only so far. */
+  protected isShaderCubeCutoutEnabled(): boolean {
+    return false
+  }
+
   shaderCubeBlocksEnabled(): boolean {
     return this.isShaderCubeBlocksEnabled()
   }
@@ -257,7 +263,7 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
   stopMesherMessagesProcessing = false
 
   abortController = new AbortController()
-  private valtioUnsubs: Array<() => void> = []
+  protected valtioUnsubs: Array<() => void> = []
   lastRendered = 0
   renderingActive = true
   geometryReceiveCountPerSec = 0
@@ -1109,7 +1115,8 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
       worldMinY: this.worldMinYRender,
       worldMaxY: this.worldMaxYRender,
       disableConversionCache: this.worldRendererConfig.disableMesherConversionCache,
-      shaderCubeBlocks: this.isShaderCubeBlocksEnabled()
+      shaderCubeBlocks: this.isShaderCubeBlocksEnabled(),
+      shaderCubeCutout: this.isShaderCubeCutoutEnabled()
     }
   }
 
@@ -2067,14 +2074,7 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
 export const initMesherWorker = (onGotMessage: (data: any) => void, workerName = 'mesher.js') => {
   // Node environment needs an absolute path, but browser needs the url of the file
 
-  let worker: any
-  if (process.env.SINGLE_FILE_BUILD) {
-    const workerCode = document.getElementById('mesher-worker-code')!.textContent!
-    const blob = new Blob([workerCode], { type: 'text/javascript' })
-    worker = new Worker(window.URL.createObjectURL(blob))
-  } else {
-    worker = new Worker(workerName)
-  }
+  const worker: any = new Worker(inlinedWorkerUrl(workerName) ?? workerName)
 
   worker.onmessage = ({ data }) => {
     onGotMessage(data)

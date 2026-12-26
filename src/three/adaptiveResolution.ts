@@ -5,10 +5,13 @@
  * pixel ratio 3 while the frame's JS took ~3 ms (GPU fill bound), and at 60 FPS with pixel ratio 1.5.
  *
  * Every frame gets the rAF interval and the frame's CPU time. Once per window (about a second) it looks at the window:
- * - struggling: median interval above 20 ms (under 50 FPS) while the CPU work is under half of it, so the GPU is the limit;
+ * - struggling: median interval above 20 ms (under 50 FPS) while the CPU work is under half of it, so the GPU is the limit (where the
+ *   GPU time can be measured, WebGPU, it has to be too long for 60 FPS as well);
  *   lowering the resolution would not help a CPU bound frame, it would only blur it
+ * - also struggling: the measured GPU time alone is above 20 ms and so is the average interval. In a worker nothing holds the frames back
+ *   while the GPU is behind: they come in bursts (Chrome: 3, 32, 61, 6, 132, 6, 8 ms at 55 ms of GPU time), so the median says nothing
  * - healthy: 90% of the frames inside the 60 Hz budget
- * - windows with a long stall (chunk meshing, GC, a tab switch) are skipped: they say nothing about the GPU
+ * - windows with a long stall (chunk meshing, GC, a tab switch) are skipped, unless the GPU time says it is the GPU
  * Steps down after one struggling window, steps up after several healthy ones. A step up that struggles at once is undone and
  * that scale becomes the ceiling for a while, so it does not bounce between two sizes. Changes are spaced out: each one
  * reallocates the framebuffers.
@@ -51,9 +54,11 @@ const DEFAULTS: Required<AdaptiveResolutionOptions> = {
 /** a frame interval this long is a stall (loading, GC, background tab), not GPU load */
 const STALL_MS = 100
 /** under 50 FPS */
-const STRUGGLING_MEDIAN_MS = 20
+const STRUGGLING_FRAME_MS = 20
 /** frame budget of 60 Hz plus jitter */
 const HEALTHY_FRAME_MS = 18
+/** a GPU done with its frame in this time could hold 60 FPS: something else keeps the frames slow (iOS Low Power Mode holds pages at 30 FPS) */
+const GPU_FITS_60_FPS_MS = 14
 /** a step up that struggles within this time is undone */
 const FAILED_RAISE_MS = 4000
 
@@ -102,9 +107,10 @@ export class AdaptiveResolution {
    * @param intervalMs time since the previous frame started
    * @param cpuMs JS time of this frame (render call included)
    * @param basePixelRatio pixel ratio at full scale (device ratio after the cap)
+   * @param gpuMs measured GPU time per frame; null = measured but no result yet (nothing is lowered until then), undefined = can't be measured
    * @returns true when `scale` changed
    */
-  onFrame(now: number, intervalMs: number, cpuMs: number, basePixelRatio: number): boolean {
+  onFrame(now: number, intervalMs: number, cpuMs: number, basePixelRatio: number, gpuMs?: number | null): boolean {
     this.intervals.push(intervalMs)
     this.cpu.push(cpuMs)
     if (this.intervals.length < this.opts.windowFrames) return false
@@ -113,12 +119,13 @@ export class AdaptiveResolution {
     const cpu = this.cpu.sort((a, b) => a - b)
     this.intervals = []
     this.cpu = []
-    if (intervals.at(-1)! > STALL_MS) return false
+    const gpuOverBudget = !!gpuMs && gpuMs > STRUGGLING_FRAME_MS
+    if (intervals.at(-1)! > STALL_MS && !gpuOverBudget) return false
 
-    const medianInterval = percentile(intervals, 0.5)
+    const interval = gpuOverBudget ? intervals.reduce((sum, ms) => sum + ms, 0) / intervals.length : percentile(intervals, 0.5)
     const medianCpu = percentile(cpu, 0.5)
-    const gpuBound = medianCpu < medianInterval * 0.5
-    const struggling = medianInterval > STRUGGLING_MEDIAN_MS && gpuBound
+    const gpuBound = medianCpu < interval * 0.5 && (gpuMs === undefined || (gpuMs !== null && gpuMs > GPU_FITS_60_FPS_MS))
+    const struggling = interval > STRUGGLING_FRAME_MS && gpuBound
     const healthy = percentile(intervals, 0.9) <= HEALTHY_FRAME_MS
 
     const floor = this.floorFor(basePixelRatio)

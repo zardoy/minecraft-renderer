@@ -7,9 +7,8 @@ import { DebugGui } from '../lib/DebugGui'
 import { SmoothSwitcher } from '../lib/smoothSwitcher'
 import { watchProperty } from '../lib/utils/proxy'
 import { getMyHand } from './hand'
-import { WorldRendererThree } from './worldRendererThree'
 import { disposeObject } from './threeJsUtils'
-import type { IHoldingBlock } from './holdingBlockTypes'
+import type { HandRenderer, HoldingBlockHost, IHoldingBlock } from './holdingBlockTypes'
 import { HandItemBlock, MovementState } from '../playerState/types'
 import { PlayerStateRenderer } from '../playerState/playerState'
 import { getThreeBlockModelGroup } from '../mesher-shared/standaloneRenderer'
@@ -129,7 +128,7 @@ export default class HoldingBlock implements IHoldingBlock {
   private unsubs: Array<() => void> = []
 
   constructor(
-    public worldRenderer: WorldRendererThree,
+    public worldRenderer: HoldingBlockHost,
     public offHand = false
   ) {
     this.initCameraGroup()
@@ -247,7 +246,7 @@ export default class HoldingBlock implements IHoldingBlock {
     this.swingAnimator?.stopSwing()
   }
 
-  render(originalCamera: THREE.PerspectiveCamera, renderer: THREE.WebGLRenderer, ambientLight: THREE.AmbientLight, directionalLight: THREE.DirectionalLight) {
+  render(originalCamera: THREE.PerspectiveCamera, renderer: HandRenderer, ambientLight: THREE.AmbientLight, directionalLight: THREE.DirectionalLight) {
     if (!this.lastHeldItem) return
     const now = performance.now()
     if (this.lastUpdate && now - this.lastUpdate > 50) {

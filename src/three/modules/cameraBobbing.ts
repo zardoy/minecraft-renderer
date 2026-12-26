@@ -1,12 +1,11 @@
-import type { WorldRendererThree } from '../worldRendererThree'
-import type { RendererModuleController, RendererModuleManifest } from '../rendererModuleSystem'
+import type { ModuleHost, RendererModuleController, RendererModuleManifest } from '../rendererModuleSystem'
 
 export class CameraBobbingModule implements RendererModuleController {
   private enabled = false
   private lastBobWalkDist = 0
   private lastBobTickTime = 0
 
-  constructor(private readonly worldRenderer: WorldRendererThree) {}
+  constructor(private readonly worldRenderer: ModuleHost) {}
 
   enable(): void {
     this.enabled = true
@@ -54,7 +53,7 @@ export class CameraBobbingModule implements RendererModuleController {
   }
 }
 
-export const cameraBobbingManifest: RendererModuleManifest = {
+export const cameraBobbingManifest: RendererModuleManifest<ModuleHost> = {
   id: 'cameraBobbing',
   controller: CameraBobbingModule,
   enabledDefault: true,

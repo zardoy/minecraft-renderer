@@ -13,8 +13,9 @@ import { createWorkerProxy, restoreTransferred } from '../lib/workerProxy'
 import { ResourcesManager } from '../resourcesManager'
 import { FrameTimingCollector } from '../lib/frameTimingCollector'
 import { WorldRendererThree } from './worldRendererThree'
-import type { BlockBreakParticlesModule } from './modules/blockBreakParticles'
+import { getEffectMethods } from './effectMethods'
 import { DocumentRenderer, isWebWorker, ThreeRendererMainData } from './documentRenderer'
+import { startWorldTuning } from './frameTuning'
 import { MenuBackgroundRenderer } from './menuBackground'
 import type { MenuBackgroundOptions } from './menuBackground/types'
 import { WorldViewWorker } from '../worldView'
@@ -71,20 +72,7 @@ export const getBackendMethods = (worldRenderer: WorldRendererThree): any => {
     launchFirework: worldRenderer.fireworks.launchFirework.bind(worldRenderer.fireworks),
     // New method for updating skybox
     setSkyboxImage: worldRenderer.skyboxRenderer.setSkyboxImage.bind(worldRenderer.skyboxRenderer),
-    // Rain methods
-    setRain: worldRenderer.setRain.bind(worldRenderer),
-    spawnBlockBreakParticles(x: number, y: number, z: number, blockName: string, floorMap: number[], biomeName?: string) {
-      const module = worldRenderer.getModule<BlockBreakParticlesModule>('blockBreakParticles')
-      module?.spawnBlockBreakParticles(x, y, z, blockName, floorMap, biomeName)
-    },
-    spawnItemParticles(x: number, y: number, z: number, itemName: string, particleCount: number, floorMap?: number[]) {
-      const module = worldRenderer.getModule<BlockBreakParticlesModule>('blockBreakParticles')
-      module?.spawnItemParticles(x, y, z, itemName, particleCount, floorMap)
-    },
-    spawnBlockCrackParticle(x: number, y: number, z: number, face: number, blockName: string, floorMap: number[], biomeName?: string) {
-      const module = worldRenderer.getModule<BlockBreakParticlesModule>('blockBreakParticles')
-      module?.spawnCrackParticle(x, y, z, face, blockName, floorMap, biomeName)
-    },
+    ...getEffectMethods(worldRenderer),
     async loadGeometryExport(exportData: any) {
       // Import dynamically to avoid circular dependencies
       const { applyWorldGeometryExport } = await import('./worldGeometryExport')
@@ -189,7 +177,7 @@ export const createGraphicsBackendBase = () => {
   // Private state
   let initOptions!: GraphicsInitOptions
   let documentRenderer: DocumentRenderer | null = null
-  let stopPacingStat: (() => void) | undefined
+  let stopTuning: (() => void) | undefined
   let menuBackgroundRenderer: MenuBackgroundRenderer | null = null
   let worldRenderer: WorldRendererThree | null = null
   let frameTimingCollector: FrameTimingCollector | null = null
@@ -294,35 +282,20 @@ export const createGraphicsBackendBase = () => {
     documentRenderer.inWorldRenderingConfig = displayOptions.inWorldRenderingConfig
     ;(globalThis as any).world = worldRenderer
 
-    // adaptive pacing: judged on this world from now on; its render distance limit goes to the WorldView (main thread) via rendererState
-    const pacedRenderer = worldRenderer
-    const pacingDocument = documentRenderer
-    const resetPacing = () => {
-      pacingDocument.pacing.reset(performance.now())
-      displayOptions.rendererState.world.viewDistanceLimit = 0
-    }
-    resetPacing()
-    pacingDocument.pacingViewDistance = () => pacedRenderer.viewDistance
-    pacingDocument.onPacingChange = change => {
-      displayOptions.rendererState.world.viewDistanceLimit = change.viewDistanceLimit ?? 0
-      console.log(`[adaptive pacing] ${change.reason}`)
-    }
-    pacedRenderer.onWorldSwitched.push(resetPacing)
     // compact Auto smoothness / resolution line in the advanced stats: first line of the main-thread debug pane; off-thread the main side
-    // appends nonReactiveState.world.pacingInfo (synced from here) to its chunks pane
-    pacedRenderer.pacingStatusText = () => pacingDocument.pacingStatusText()
-    stopPacingStat?.()
-    const pacingStatTimer = setInterval(() => {
-      if ((initOptions.config.statsVisible ?? 0) > 1) displayOptions.nonReactiveState.world.pacingInfo = pacingDocument.pacingStatusText()
-    }, 500)
-    stopPacingStat = () => clearInterval(pacingStatTimer)
+    // appends nonReactiveState.world.pacingInfo to its chunks pane
+    const tunedDocument = documentRenderer
+    const statusText = () => tunedDocument.pacingStatusText()
+    worldRenderer.pacingStatusText = statusText
+    stopTuning?.()
+    stopTuning = startWorldTuning(tunedDocument.tuning, worldRenderer, displayOptions, statusText, () => (initOptions.config.statsVisible ?? 0) > 1)
 
     callModsMethod('worldReady', worldRenderer)
   }
 
   const disconnect = () => {
-    stopPacingStat?.()
-    stopPacingStat = undefined
+    stopTuning?.()
+    stopTuning = undefined
     if (menuBackgroundRenderer) {
       menuBackgroundRenderer.dispose()
       menuBackgroundRenderer = null

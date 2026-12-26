@@ -1,7 +1,6 @@
 import * as THREE from 'three'
-import { LineMaterial, LineSegmentsGeometry, Wireframe } from 'three-stdlib'
 import { Vec3 } from 'vec3'
-import { WorldRendererThree } from '../worldRendererThree'
+import type { WorldRendererThree } from '../worldRendererThree'
 import { loadThreeJsTextureFromUrl } from '../threeJsUtils'
 import destroyStage0 from '../../assets/destroy_stage_0.png'
 import destroyStage1 from '../../assets/destroy_stage_1.png'
@@ -14,6 +13,29 @@ import destroyStage7 from '../../assets/destroy_stage_7.png'
 import destroyStage8 from '../../assets/destroy_stage_8.png'
 import destroyStage9 from '../../assets/destroy_stage_9.png'
 import { BlockShape, BlocksShapes } from '../../playerState/types'
+import { cursorLinesWebGL, type CursorLines } from './cursorLines'
+
+/** What the outline and the cracks need from a world renderer; both backends provide it. */
+export type CursorBlockHost = Pick<WorldRendererThree, 'sceneOrigin' | 'onReactivePlayerStateUpdated' | 'playerStateReactive' | 'worldRendererConfig'> & {
+  renderer: { getPixelRatio(): number }
+}
+
+/** Slightly over the block, so its faces do not cut the lines. */
+const OUTLINE_SCALE = 1.0001
+const BREAK_SCALE = 1.001
+
+const DESTROY_STAGES = [
+  destroyStage0,
+  destroyStage1,
+  destroyStage2,
+  destroyStage3,
+  destroyStage4,
+  destroyStage5,
+  destroyStage6,
+  destroyStage7,
+  destroyStage8,
+  destroyStage9
+]
 
 export class CursorBlock {
   _cursorLinesHidden = false
@@ -21,38 +43,30 @@ export class CursorBlock {
     return this._cursorLinesHidden
   }
   set cursorLinesHidden(value: boolean) {
-    if (this.interactionLines) {
-      this.interactionLines.mesh.visible = !value
-    }
     this._cursorLinesHidden = value
+    this.outline.visible = this.highlighted !== null && !value
   }
 
-  cursorLineMaterial!: LineMaterial
-  interactionLines: null | { blockPos: Vec3; mesh: THREE.Group; shapePositions: BlocksShapes | undefined } = null
-  prevColor: string | undefined
+  private lineMaterial!: THREE.Material
+  /** One box per shape of the block looked at; boxes are kept and reused, all share `boxEdges`. */
+  private readonly outline = new THREE.Group()
+  private readonly boxEdges: THREE.EdgesGeometry
+  private readonly lineGeometry: THREE.BufferGeometry
+  private highlighted: { blockPos: Vec3; shapePositions: BlocksShapes | undefined } | null = null
+  private prevColor: string | undefined
+  private readonly unsubscribe: () => void
   blockBreakMesh: THREE.Mesh
   breakTextures: THREE.Texture[] = []
 
-  constructor(public readonly worldRenderer: WorldRendererThree) {
-    // Initialize break mesh and textures
-    const destroyStagesImages = [
-      destroyStage0,
-      destroyStage1,
-      destroyStage2,
-      destroyStage3,
-      destroyStage4,
-      destroyStage5,
-      destroyStage6,
-      destroyStage7,
-      destroyStage8,
-      destroyStage9
-    ]
-
-    for (let i = 0; i < 10; i++) {
-      void loadThreeJsTextureFromUrl(destroyStagesImages[i]).then(texture => {
+  constructor(
+    public readonly worldRenderer: CursorBlockHost,
+    private readonly lines: CursorLines = cursorLinesWebGL
+  ) {
+    for (const [i, image] of DESTROY_STAGES.entries()) {
+      void loadThreeJsTextureFromUrl(image!).then(texture => {
         texture.magFilter = THREE.NearestFilter
         texture.minFilter = THREE.NearestFilter
-        this.breakTextures.push(texture)
+        this.breakTextures[i] = texture
       })
     }
 
@@ -68,41 +82,36 @@ export class CursorBlock {
     this.blockBreakMesh.name = 'blockBreakMesh'
     this.worldRenderer.sceneOrigin.addAndTrack(this.blockBreakMesh)
 
-    this.worldRenderer.onReactivePlayerStateUpdated('gameMode', () => {
+    const box = new THREE.BoxGeometry(1, 1, 1)
+    this.boxEdges = new THREE.EdgesGeometry(box)
+    box.dispose()
+    this.lineGeometry = this.lines.createGeometry(this.boxEdges)
+    this.outline.name = 'blockOutline'
+    this.outline.visible = false
+    this.worldRenderer.sceneOrigin.addAndTrack(this.outline)
+
+    // initial call included: creates the material
+    this.unsubscribe = this.worldRenderer.onReactivePlayerStateUpdated('gameMode', () => {
       this.updateLineMaterial()
-    })
-    // todo figure out why otherwise fog from skybox breaks it
-    setTimeout(() => {
-      this.updateLineMaterial()
-      if (this.interactionLines) {
-        this.setHighlightCursorBlock(this.interactionLines.blockPos, this.interactionLines.shapePositions, true)
-      }
     })
   }
 
-  // Update functions
-  updateLineMaterial() {
-    const inCreative = this.worldRenderer.playerStateReactive.gameMode === 'creative'
-    const pixelRatio = this.worldRenderer.renderer.getPixelRatio()
-
-    if (this.cursorLineMaterial) {
-      this.cursorLineMaterial.dispose()
+  private get lineColor(): number {
+    switch (this.worldRenderer.worldRendererConfig.highlightBlockColor) {
+      case 'blue':
+        return 0x40_80_ff
+      case 'classic':
+        return 0x00_00_00
+      default:
+        return this.worldRenderer.playerStateReactive.gameMode === 'creative' ? 0x40_80_ff : 0x00_00_00
     }
-    this.cursorLineMaterial = new LineMaterial({
-      color: (() => {
-        switch (this.worldRenderer.worldRendererConfig.highlightBlockColor) {
-          case 'blue':
-            return 0x40_80_ff
-          case 'classic':
-            return 0x00_00_00
-          default:
-            return inCreative ? 0x40_80_ff : 0x00_00_00
-        }
-      })(),
-      linewidth: Math.max(pixelRatio * 0.7, 1) * 2
-      // dashed: true,
-      // dashSize: 5,
-    })
+  }
+
+  updateLineMaterial() {
+    const pixelRatio = this.worldRenderer.renderer.getPixelRatio()
+    this.lineMaterial?.dispose()
+    this.lineMaterial = this.lines.createMaterial(this.lineColor, Math.max(pixelRatio * 0.7, 1) * 2)
+    for (const child of this.outline.children) (child as THREE.Mesh).material = this.lineMaterial
     this.prevColor = this.worldRenderer.worldRendererConfig.highlightBlockColor
   }
 
@@ -110,77 +119,58 @@ export class CursorBlock {
     this.hideBreakAnimation()
     if (stage === null || !blockPosition || !mergedShape) return
 
-    const { position: _position, width, height, depth } = mergedShape
-    const position = new Vec3(_position.x, _position.y, _position.z)
-    this.blockBreakMesh.scale.set(width * 1.001, height * 1.001, depth * 1.001)
-    position.add(new Vec3(blockPosition.x, blockPosition.y, blockPosition.z))
-    this.blockBreakMesh.position.set(position.x, position.y, position.z)
+    const { position, width, height, depth } = mergedShape
+    this.blockBreakMesh.scale.set(width * BREAK_SCALE, height * BREAK_SCALE, depth * BREAK_SCALE)
+    this.blockBreakMesh.position.set(blockPosition.x + position.x, blockPosition.y + position.y, blockPosition.z + position.z)
     this.blockBreakMesh.visible = true
-    ;(this.blockBreakMesh.material as THREE.MeshBasicMaterial).map = this.breakTextures[stage] ?? this.breakTextures.at(-1)
-    ;(this.blockBreakMesh.material as THREE.MeshBasicMaterial).needsUpdate = true
+    const material = this.blockBreakMesh.material as THREE.MeshBasicMaterial
+    material.map = this.breakTextures[stage] ?? this.breakTextures.at(-1) ?? null
+    material.needsUpdate = true
   }
 
   hideBreakAnimation() {
-    if (this.blockBreakMesh) {
-      this.blockBreakMesh.visible = false
-    }
+    this.blockBreakMesh.visible = false
   }
 
-  updateDisplay() {
-    if (this.cursorLineMaterial) {
-      const { renderer } = this.worldRenderer
-      this.cursorLineMaterial.resolution.set(renderer.domElement.width, renderer.domElement.height)
-      this.cursorLineMaterial.dashOffset = performance.now() / 750
-    }
-  }
-
-  setHighlightCursorBlock(blockPos: Vec3 | null, shapePositions?: BlocksShapes, force = false): void {
-    if (
-      blockPos &&
-      this.interactionLines &&
-      blockPos.equals(this.interactionLines.blockPos) &&
-      sameArray(shapePositions ?? [], this.interactionLines.shapePositions ?? []) &&
-      !force
-    ) {
+  setHighlightCursorBlock(blockPos: Vec3 | null, shapePositions?: BlocksShapes): void {
+    const previous = this.highlighted
+    if (blockPos && previous && blockPos.equals(previous.blockPos) && sameArray(shapePositions ?? [], previous.shapePositions ?? [])) return
+    if (!blockPos) {
+      this.highlighted = null
+      this.outline.visible = false
       return
     }
-    if (this.interactionLines !== null) {
-      this.worldRenderer.sceneOrigin.removeAndUntrack(this.interactionLines.mesh)
-      // each highlight builds its own line geometries: free them, or every block looked at stays on the GPU
-      for (const child of this.interactionLines.mesh.children) {
-        ;(child as Wireframe).geometry?.dispose()
+
+    const shapes = shapePositions ?? []
+    for (const [i, { position, width, height, depth }] of shapes.entries()) {
+      let box = this.outline.children[i]
+      if (!box) {
+        box = this.lines.createMesh(this.lineGeometry, this.lineMaterial)
+        this.outline.add(box)
       }
-      this.interactionLines = null
+      box.position.set(position.x, position.y, position.z)
+      box.scale.set(OUTLINE_SCALE * width, OUTLINE_SCALE * height, OUTLINE_SCALE * depth)
     }
-    if (blockPos === null) {
-      return
-    }
-
-    const group = new THREE.Group()
-    for (const { position: _position, width, height, depth } of shapePositions ?? []) {
-      const position = new Vec3(_position.x, _position.y, _position.z)
-      const scale = [1.0001 * width, 1.0001 * height, 1.0001 * depth] as const
-      const geometry = new THREE.BoxGeometry(...scale)
-      const edges = new THREE.EdgesGeometry(geometry)
-      const lines = new LineSegmentsGeometry().fromEdgesGeometry(edges)
-      geometry.dispose()
-      edges.dispose()
-      const wireframe = new Wireframe(lines, this.cursorLineMaterial)
-      wireframe.position.set(position.x, position.y, position.z)
-      wireframe.computeLineDistances()
-      group.add(wireframe)
-    }
-    this.worldRenderer.sceneOrigin.addAndTrack(group)
-    group.position.set(blockPos.x, blockPos.y, blockPos.z)
-    group.visible = !this.cursorLinesHidden
-    this.interactionLines = { blockPos, mesh: group, shapePositions }
+    for (const [i, box] of this.outline.children.entries()) box.visible = i < shapes.length
+    this.outline.position.set(blockPos.x, blockPos.y, blockPos.z)
+    this.outline.visible = !this.cursorLinesHidden
+    this.highlighted = { blockPos, shapePositions }
   }
 
   render() {
-    if (this.prevColor !== this.worldRenderer.worldRendererConfig.highlightBlockColor) {
-      this.updateLineMaterial()
-    }
-    this.updateDisplay()
+    if (this.prevColor !== this.worldRenderer.worldRendererConfig.highlightBlockColor) this.updateLineMaterial()
+  }
+
+  dispose() {
+    this.unsubscribe()
+    this.worldRenderer.sceneOrigin.removeAndUntrack(this.outline)
+    this.worldRenderer.sceneOrigin.removeAndUntrack(this.blockBreakMesh)
+    this.lineMaterial.dispose()
+    this.lineGeometry.dispose()
+    this.boxEdges.dispose()
+    this.blockBreakMesh.geometry.dispose()
+    ;(this.blockBreakMesh.material as THREE.Material).dispose()
+    for (const texture of this.breakTextures) texture?.dispose()
   }
 }
 

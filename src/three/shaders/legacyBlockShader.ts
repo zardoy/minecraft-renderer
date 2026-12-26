@@ -1,3 +1,4 @@
+import { BLOCK_FOG_PARS_VERTEX_GLSL, BLOCK_FOG_VERTEX_GLSL } from '../fogDistance'
 import * as THREE from 'three'
 import { APPLY_LIGHTMAP_GLSL, DEFAULT_LIGHTMAP_PARAMS, type BlockLightmapParams } from '../../lib/blockEntityLighting'
 import { FOLIAGE_SWAY_GLSL } from './foliageSwayGlsl'
@@ -50,9 +51,7 @@ out float v_blockLight;
 out float vFragDepth;
 #endif
 
-#ifdef USE_FOG
-out float vFogDepth;
-#endif
+${BLOCK_FOG_PARS_VERTEX_GLSL}
 
 ${FOLIAGE_SWAY_GLSL}
 ${SUN_SHADOW_VERTEX_GLSL}
@@ -93,9 +92,7 @@ void main() {
     vFragDepth = 1.0 + gl_Position.w;
 #endif
 
-#ifdef USE_FOG
-    vFogDepth = -mvPosition.z;
-#endif
+${BLOCK_FOG_VERTEX_GLSL}
 }
 `
 
@@ -205,9 +202,7 @@ out float v_blockLight;
 out float vFragDepth;
 #endif
 
-#ifdef USE_FOG
-out float vFogDepth;
-#endif
+${BLOCK_FOG_PARS_VERTEX_GLSL}
 
 ${FOLIAGE_SWAY_GLSL}
 ${SUN_SHADOW_VERTEX_GLSL}
@@ -248,9 +243,7 @@ void main() {
     vFragDepth = 1.0 + gl_Position.w;
 #endif
 
-#ifdef USE_FOG
-    vFogDepth = -mvPosition.z;
-#endif
+${BLOCK_FOG_VERTEX_GLSL}
 }
 `
 

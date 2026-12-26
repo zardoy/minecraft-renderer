@@ -20,7 +20,9 @@ export const defaultMesherConfig = {
   disableBlockEntityTextures: false,
   disableConversionCache: false,
   /** Pack eligible full-cube faces as GPU-instanced shader words during WASM post-processing. */
-  shaderCubeBlocks: false
+  shaderCubeBlocks: false,
+  /** Pack the full-block faces of leaves and grass blocks that way too (needs a cube material that discards transparent texels in order). */
+  shaderCubeCutout: false
 }
 
 export type CustomBlockModels = {
@@ -60,7 +62,7 @@ export type MesherGeometryOutput = {
   skyLights: any
   blockLights: any
   uvs: any
-  /** Per-section blend geometry (water, lava, stained glass, ice, etc.). */
+  /** Per-section blend geometry (water, stained glass, ice, etc.). */
   blend?: MesherGeometryBucketData
 
   indices: Uint32Array | Uint16Array | number[]

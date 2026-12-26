@@ -7,6 +7,10 @@ vi.mock('../lib/DebugGui', () => ({
   }
 }))
 
+vi.mock('./threeJsUtils', () => ({
+  loadThreeJsTextureFromUrlSync: () => ({ texture: new THREE.Texture({ width: 4, height: 2 } as any), promise: Promise.resolve() })
+}))
+
 const { SkyboxRenderer } = await import('./skyboxRenderer')
 
 describe('SkyboxRenderer fog', () => {
@@ -28,6 +32,34 @@ describe('SkyboxRenderer fog', () => {
 
     sky.updateWaterState(true, false)
     expect(scene.fog).toBe(fog)
+    expect((scene.fog as THREE.Fog).near).toBe(0)
+  })
+
+  it('shows a skybox image as it is, with the terrain fading into its horizon, and the water fog in its place under water', async () => {
+    const getContext = () => ({ drawImage() {}, getImageData: () => ({ data: [255, 0, 51, 255] }) })
+    vi.stubGlobal(
+      'OffscreenCanvas',
+      class {
+        getContext = getContext
+      }
+    )
+    const scene = new THREE.Scene()
+    const sky = new SkyboxRenderer(scene, true, null)
+    await sky.setSkyboxImage('image.png')
+    vi.unstubAllGlobals()
+
+    const meshes = scene.children as Array<THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>>
+    const image = meshes.find(mesh => mesh.material.map)!
+    const planes = meshes.filter(mesh => !mesh.material.map)
+    expect(image.material.fog).toBe(false)
+    sky.updateTime(18_000)
+    expect([image.visible, ...planes.map(plane => plane.visible)]).toEqual([true, false, false])
+    expect((scene.fog as THREE.Fog).color.toArray()).toEqual([1, 0, 0.2])
+    // sideways distance only in the air, every direction under water: see fogDistance.ts
+    expect((scene.fog as THREE.Fog).near).toBeGreaterThan(0)
+
+    sky.updateWaterState(true, false)
+    expect([image.visible, ...planes.map(plane => plane.visible)]).toEqual([false, true, true])
     expect((scene.fog as THREE.Fog).near).toBe(0)
   })
 })

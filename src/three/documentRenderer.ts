@@ -17,9 +17,7 @@ import type { GraphicsBackendConfig, GraphicsInitOptions } from '../graphicsBack
 import { gpuPreferenceToWebGLPowerPreference } from '../three/menuBackground/gpuPreference'
 import { WorldRendererConfig } from '../graphicsBackend'
 import { releaseWebGLRenderer } from '../lib/webglLifecycle'
-import { FrameLimiter } from './frameLimiter'
-import { AdaptivePacing, type AdaptivePacingChange } from './adaptivePacing'
-import { AdaptiveResolution, WEAK_GPU_START_SCALE } from './adaptiveResolution'
+import { FrameTuning } from './frameTuning'
 import { isWeakMobileGpu, readGpuRenderer } from '../graphicsBackend/gpuTier'
 
 // ============================================================================
@@ -77,7 +75,7 @@ export const WORKER_FRAME_TIMES = 'workerFrameTimes'
  * The off-thread renderer has no DOM for the FPS bar: the worker records each frame's interval and CPU time and posts them to the page
  * about every 100 ms, where the same bar draws them (graphicsBackendOffThread).
  */
-class WorkerFrameReporter {
+export class WorkerFrameReporter {
   private frames: number[] = []
   private lastStart = 0
   private frameStart = 0
@@ -108,7 +106,8 @@ class WorkerFrameReporter {
   }
 }
 
-class TopRightStats {
+/** FPS strip in the top right corner, plus the JS heap and GPU panels at the advanced level. The WebGPU backend uses it too, without the GPU panel. */
+export class TopRightStats {
   private readonly timeline: FrameTimeline
   private readonly onResize = () => {
     const { width, height } = timelineSize(this.denseMode)
@@ -117,17 +116,19 @@ class TopRightStats {
     this.stats2.dom.style.right = `${width}px`
   }
   private readonly stats2: Stats
-  private readonly statsGl: StatsGl
+  /** stats-gl reads GPU time through a WebGL context: absent for a WebGPU canvas */
+  private readonly statsGl: StatsGl | undefined
   private total = 0
   private level = 0
   private readonly denseMode: boolean
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
-    initialStatsVisible = 0
+    initialStatsVisible = 0,
+    opts: { gpuPanel?: boolean } = {}
   ) {
     this.stats2 = new Stats()
-    this.statsGl = new StatsGl({ minimal: true })
+    this.statsGl = opts.gpuPanel === false ? undefined : new StatsGl({ minimal: true })
     this.stats2.showPanel(2)
     this.denseMode = (typeof process !== 'undefined' && process.env?.NODE_ENV === 'production') || (typeof window !== 'undefined' && window.innerHeight < 500)
 
@@ -167,6 +168,7 @@ class TopRightStats {
       this.addStat(this.stats2.dom)
     }
 
+    if (!this.statsGl) return
     this.statsGl.init(this.canvas)
     this.statsGl.container.style.display = 'flex'
     this.statsGl.container.style.pointerEvents = 'none'
@@ -190,11 +192,11 @@ class TopRightStats {
       // the JS heap panel floats loose on phones: there the heap number is in the advanced stats' "smooth" line instead
       const touch = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches
       this.stats2.dom.style.display = level >= 2 && !touch ? 'block' : 'none'
-      this.statsGl.container.style.display = level >= 2 ? 'block' : 'none'
+      if (this.statsGl) this.statsGl.container.style.display = level >= 2 ? 'block' : 'none'
     } else {
       this.timeline.setVisible(false)
       this.stats2.dom.style.display = 'none'
-      this.statsGl.container.style.display = 'none'
+      if (this.statsGl) this.statsGl.container.style.display = 'none'
     }
   }
 
@@ -203,13 +205,14 @@ class TopRightStats {
     // the other two panels only show in the advanced level: skip their per-frame work otherwise
     if (this.level < 2) return
     this.stats2.begin()
-    this.statsGl.begin()
+    this.statsGl?.begin()
   }
 
   markEnd() {
     this.timeline.end()
     if (this.level < 2) return
     this.stats2.end()
+    if (!this.statsGl) return
     this.statsGl.end()
     // stats-gl adds two performance marks and a measure every frame and never clears them:
     // the browser keeps all of them (~650k entries per hour of play, tens of MB, it was a big part of long-session memory growth)
@@ -222,7 +225,7 @@ class TopRightStats {
     window.removeEventListener('resize', this.onResize)
     this.timeline.dom.remove()
     this.stats2.dom.remove()
-    this.statsGl.container.remove()
+    this.statsGl?.container.remove()
   }
 }
 
@@ -235,12 +238,8 @@ export class DocumentRenderer {
   readonly renderer: THREE.WebGLRenderer
   private animationFrameId?: number
   readonly timeoutId?: number
-  private readonly frameLimiter = new FrameLimiter()
-  /** auto frame cap and render distance (config.adaptivePacing); the world start wires `pacingViewDistance` and `onPacingChange` */
-  readonly pacing = new AdaptivePacing()
-  /** render distance the world renderer shows now */
-  pacingViewDistance: (() => number) | undefined
-  onPacingChange: ((change: AdaptivePacingChange) => void) | undefined
+  /** frame limit, Auto resolution, Auto smoothness; the world start connects its render distance (`startWorldTuning`) */
+  readonly tuning = new FrameTuning(() => this.config)
 
   // Size tracking - optimized to only update on resize
   private previousCanvasWidth = 0
@@ -251,14 +250,10 @@ export class DocumentRenderer {
 
   private renderedFps = 0
   private fpsInterval: any
-  private readonly adaptiveResolution = new AdaptiveResolution()
-  /** weak mobile GPU: adaptive resolution starts below full (see WEAK_GPU_START_SCALE), applied once the device pixel ratio is known */
-  private pendingStartScale: number | undefined
   private externalDevicePixelRatio: number | undefined
   private pixelRatioDirty = false
   /** pixel ratio to apply in the next `sizeUpdated` (see `updatePixelRatio`) */
   private pendingPixelRatio: number | undefined
-  private lastFrameStart = 0
   private readonly stats: TopRightStats | undefined
   private readonly workerFrames = isWebWorker ? new WorkerFrameReporter() : undefined
   private paused = false
@@ -309,7 +304,7 @@ export class DocumentRenderer {
     }
 
     this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace
-    if (isWeakMobileGpu(readGpuRenderer(this.renderer.getContext()))) this.pendingStartScale = WEAK_GPU_START_SCALE
+    if (isWeakMobileGpu(readGpuRenderer(this.renderer.getContext()))) this.tuning.startBelowFullResolution()
 
     if (!externalCanvas) {
       this.updatePixelRatio()
@@ -358,26 +353,12 @@ export class DocumentRenderer {
   basePixelRatio(): number {
     // WebGL1 has issues with high pixel ratio
     if (!this.renderer.capabilities.isWebGL2) return 1
-    let pixelRatio = this.externalDevicePixelRatio ?? (typeof window === 'undefined' ? 1 : window.devicePixelRatio || 1)
-    const cap = this.config.maxPixelRatio
-    if (cap && cap > 0) pixelRatio = Math.min(pixelRatio, cap)
-    return pixelRatio
-  }
-
-  /** current canvas pixel ratio / the full one: below 1 while adaptive resolution has lowered it */
-  get resolutionScale(): number {
-    return this.adaptiveResolution.scale
+    return this.tuning.basePixelRatio(this.externalDevicePixelRatio ?? (typeof window === 'undefined' ? 1 : window.devicePixelRatio || 1))
   }
 
   updatePixelRatio(): void {
     if (typeof window === 'undefined' && this.externalDevicePixelRatio === undefined) return
-    if (this.pendingStartScale !== undefined) {
-      // first time the device pixel ratio is known (in the render worker it comes from the page)
-      if (this.config.adaptiveResolution) this.adaptiveResolution.setStartScale(this.pendingStartScale, this.basePixelRatio())
-      this.pendingStartScale = undefined
-    }
-    if (!this.config.adaptiveResolution && this.adaptiveResolution.scale !== 1) this.adaptiveResolution.reset()
-    const pixelRatio = Math.round(this.basePixelRatio() * this.adaptiveResolution.scale * 100) / 100
+    const pixelRatio = this.tuning.pixelRatio(this.basePixelRatio())
     if (pixelRatio === (this.pendingPixelRatio ?? this.renderer.getPixelRatio())) return
     // Applied by the next frame right before it renders. Setting it here resized the canvas at once, which clears it: called after a frame
     // was drawn (adaptive resolution, the 1 s timer), the browser showed that cleared canvas, a frame of page background (gray flash).
@@ -448,33 +429,9 @@ export class DocumentRenderer {
     }, 1000)
   }
 
-  /**
-   * One compact line for the advanced stats (readable on a phone): what Auto smoothness and Auto resolution do now, `↓` = lowered by them.
-   * e.g. `smooth: RD 2↓ of 3 · cap 60↓ · res 1.2x↓ 60% · 4 hitch/min`; `GPU` when the median frame is slow (resolution's job).
-   */
+  /** What the automatic settings do now, see `FrameTuning.statusText`. */
   pacingStatusText(): string {
-    const status = this.pacing.status(performance.now())
-    const parts: string[] = []
-    if (!this.config.adaptivePacing) parts.push('off')
-    const viewDistance = this.pacingViewDistance?.()
-    if (viewDistance !== undefined) {
-      parts.push(this.pacing.viewDistanceLimit === undefined ? `RD ${viewDistance}` : `RD ${viewDistance}↓ of ${status.lowerFrom ?? '?'}`)
-    }
-    if (this.config.fpsLimit) parts.push(`cap ${this.config.fpsLimit}`)
-    else parts.push(this.pacing.frameCap ? `cap ${this.pacing.frameCap}↓` : 'no cap')
-    const pixelRatio = Math.round(this.renderer.getPixelRatio() * 100) / 100
-    const scale = this.adaptiveResolution.scale
-    parts.push(scale < 1 ? `res ${pixelRatio}x↓ ${Math.round(scale * 100)}%` : `res ${pixelRatio}x${this.config.adaptiveResolution ? '' : ' fixed'}`)
-    parts.push(status.settling ? 'settling' : `${Math.round(status.hitchesPerMin)} hitch/min${status.gpuBound ? ' GPU' : ''}`)
-    // JS heap (Chromium only; on the main thread)
-    const heap = (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory?.usedJSHeapSize
-    if (heap) parts.push(`JS ${Math.round(heap / 1024 / 1024)} MB`)
-    return `smooth: ${parts.join(' · ')}`
-  }
-
-  /** the player's frame limit, else the adaptive pacing's cap */
-  private effectiveFpsLimit(): number | undefined {
-    return this.config.fpsLimit || (this.config.adaptivePacing ? this.pacing.frameCap : undefined)
+    return this.tuning.statusText(this.renderer.getPixelRatio())
   }
 
   private startRenderLoop(): void {
@@ -491,18 +448,16 @@ export class DocumentRenderer {
       }
 
       if (this.paused || (this.renderer.xr.isPresenting && !this.inWorldRenderingConfig?.vrPageGameRendering)) {
-        this.lastFrameStart = 0
+        this.tuning.skipFrame()
         return
       }
 
       // FPS limit (requestAnimationFrame mode), see frameLimiter.ts
-      if (!this.config.timeoutRendering && !this.frameLimiter.shouldRender(rafTime ?? performance.now(), this.effectiveFpsLimit())) {
+      if (!this.tuning.shouldRender(rafTime ?? performance.now())) {
         return
       }
 
-      const frameStart = performance.now()
-      const frameInterval = this.lastFrameStart ? frameStart - this.lastFrameStart : 0
-      this.lastFrameStart = frameStart
+      this.tuning.beginFrame(performance.now())
 
       let sizeChanged = false
 
@@ -522,23 +477,7 @@ export class DocumentRenderer {
 
       this.frameRender(sizeChanged)
 
-      // a frame limit or timer rendering paces the frames on purpose, and a hidden page gets throttled frames: that is not GPU load
-      const pageHidden = typeof document !== 'undefined' && document.hidden
-      // a cap below ~55 paces the frames on purpose (they say nothing about the GPU); a 60 cap (weak GPU default, auto cap) does not
-      const fpsLimit = this.effectiveFpsLimit()
-      const pacedOnPurpose = fpsLimit !== undefined && fpsLimit < 55
-      if (this.config.adaptiveResolution && frameInterval > 0 && !pacedOnPurpose && !this.config.timeoutRendering && !pageHidden) {
-        if (this.adaptiveResolution.onFrame(frameStart, frameInterval, performance.now() - frameStart, this.basePixelRatio())) {
-          this.updatePixelRatio()
-        }
-      }
-      if (this.config.adaptivePacing && (this.config.fpsLimit || this.config.timeoutRendering || pageHidden)) {
-        // paced on purpose (background rendering of an unfocused window, the player's limit) or hidden: nothing to judge
-        this.pacing.hold(frameStart)
-      } else if (this.config.adaptivePacing && this.pacingViewDistance && frameInterval > 0) {
-        const change = this.pacing.onFrame(frameStart, frameInterval, this.pacingViewDistance())
-        if (change) this.onPacingChange?.(change)
-      }
+      if (this.tuning.endFrame(performance.now(), this.basePixelRatio())) this.updatePixelRatio()
 
       // Update stats visibility each frame (main thread only)
       if (this.config.statsVisible !== undefined) {

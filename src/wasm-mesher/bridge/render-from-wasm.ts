@@ -29,11 +29,11 @@ import { resolveBlockPropertiesForMeshing } from '../../mesher-shared/blockPrope
 import { isSemiTransparentBlockName } from '../../mesher-shared/models'
 import { faceIsCulled } from '../../mesher-shared/faceOcclusion'
 import { foliageSwayBase, foliageSwayLevel, tagFoliageUv } from '../../mesher-shared/foliageSway'
-import { buildShaderCubesFromWords, getShaderCubeResources, tryBuildShaderCubeInstances } from './shaderCubeBridge'
+import { buildShaderCubesFromWords, getShaderCubeResources, isFullBlockElement, tryBuildShaderCubeInstances, tryPushCutoutCubeFace } from './shaderCubeBridge'
 import { appendGeometryIndices } from './geometryIndices'
 import { getBlockPosKey } from '../../lib/simpleUtils'
 import { getSideShading, vertexLightFromAo } from '../../mesher-shared/vertexShading'
-import tintsJson from 'minecraft-data/minecraft-data/data/pc/1.16.2/tints.json'
+import tintsJson from '../../mesher-shared/blockTints.json'
 
 // Handle both default and named export
 const worldBlockProvider = (worldBlockProviderModule as any).default || worldBlockProviderModule
@@ -551,6 +551,8 @@ export type RenderWasmOptions = {
    * Set false in parity tests that expect legacy vertex buffers only.
    */
   shaderCubes?: boolean
+  /** Also pack full-block faces of cutout blocks (leaves, grass blocks) into shader words. */
+  shaderCubeCutout?: boolean
 }
 
 /**
@@ -626,6 +628,7 @@ export function renderWasmOutputToGeometry(
   const [sectionOx, sectionOy, sectionOz] = sectionKey.split(',').map(v => parseInt(v, 10))
   const shaderWordBuffer: number[] = []
   const shaderResources = shaderCubesEnabled ? getShaderCubeResources() : null
+  const cutoutResources = options?.shaderCubeCutout && sectionHeight === 16 ? shaderResources : null
 
   for (const block of wasmOutput.blocks) {
     const [bx, by, bz] = block.position
@@ -820,6 +823,8 @@ export function renderWasmOutputToGeometry(
       const doAO = (model as any).ao ?? cachedModel.boundingBox !== 'empty'
 
       for (const element of model.elements ?? []) {
+        // an overridden model may use textures outside the atlas the cube path reads
+        const cutoutCube = cutoutResources && !routeToBlend && !modelOverride && !model.x && !model.y && !model.z && isFullBlockElement(element)
         let localMatrix = null as any
         let localShift = null as any
         if (element.rotation) {
@@ -881,6 +886,20 @@ export function renderWasmOutputToGeometry(
           }
 
           const faceDataIndex = faceIdx === undefined ? undefined : wasmFaceToDataIndex[faceIdx]
+          if (
+            cutoutCube &&
+            faceDataIndex !== undefined &&
+            tryPushCutoutCubeFace(shaderWordBuffer, block, faceIdx!, faceDataIndex, matchingEFace, cutoutResources.textureIndexMapping, {
+              sectionOrigin: { x: sectionOx, y: sectionOy, z: sectionOz },
+              biome,
+              tintPalette: cutoutResources.tintPalette,
+              doAO,
+              blockName: cachedModel.blockName,
+              blockProps: cachedModel.blockProps
+            })
+          ) {
+            continue
+          }
           const aoValuesRaw = faceDataIndex === undefined ? undefined : block.ao_data[faceDataIndex]
           const skyValuesRaw = faceDataIndex === undefined ? undefined : block.sky_light_data?.[faceDataIndex]
           const blockValuesRaw = faceDataIndex === undefined ? undefined : block.block_light_data?.[faceDataIndex]
@@ -1047,13 +1066,10 @@ export function renderWasmOutputToGeometry(
         q.biome,
         q.water,
         q.isRealWater,
-        liquidPositions,
-        liquidNormals,
-        liquidColors,
-        liquidSkyLights,
-        liquidBlockLights,
-        liquidUvs,
-        liquidIndices
+        // lava is not see-through: with the water its faces would not hide each other
+        ...(q.water
+          ? ([liquidPositions, liquidNormals, liquidColors, liquidSkyLights, liquidBlockLights, liquidUvs, liquidIndices] as const)
+          : ([positions, normals, colors, skyLights, blockLights, uvs, indices] as const))
       )
     }
   }
@@ -1153,7 +1169,7 @@ export function renderWasmOutputToGeometry(
 export function splitColumnWasmOutputToSections(
   fullColumnOutput: WasmGeometryOutput,
   requestedSectionKeys: Array<{ x: number; y: number; z: number }>,
-  ctx: { version: string; world?: World; sectionHeight?: number; shaderCubes?: boolean }
+  ctx: { version: string; world?: World; sectionHeight?: number; shaderCubes?: boolean; shaderCubeCutout?: boolean }
 ): Map<string, { exported: ExportedSection; blocksCount: number }> {
   const { version, world } = ctx
   const sectionHeight = ctx.sectionHeight ?? SECTION_HEIGHT
@@ -1190,7 +1206,11 @@ export function splitColumnWasmOutputToSections(
 
     const sectionKey = `${x},${y},${z}`
     const sectionPosition = { x: x + 8, y: y + 8, z: z + 8 }
-    const exported = renderWasmOutputToGeometry(sectionView, version, sectionKey, sectionPosition, world, { sectionHeight, shaderCubes: ctx.shaderCubes })
+    const exported = renderWasmOutputToGeometry(sectionView, version, sectionKey, sectionPosition, world, {
+      sectionHeight,
+      shaderCubes: ctx.shaderCubes,
+      shaderCubeCutout: ctx.shaderCubeCutout
+    })
     out.set(sectionKey, { exported, blocksCount: sectionBlocks.length })
   }
 

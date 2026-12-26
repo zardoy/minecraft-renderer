@@ -41,3 +41,19 @@ test('renderLiquid blend output satisfies 6/4 quad invariant with both windings'
     expect(d).toBe(b + 4)
   }
 })
+
+test('lava is solid geometry: its faces must hide each other', () => {
+  const { getGeometry } = setup(
+    '1.16.5',
+    [
+      [[0, 0, 0], 'lava'],
+      [[2, 0, 0], 'water']
+    ],
+    { noDebugTiles: true }
+  )
+  const { attr } = getGeometry()
+  // 6 faces, each seen from both sides
+  expect(attr.positions.length / 3 / 4).toBe(12)
+  expect(attr.indicesCount / 6).toBe(12)
+  expect(attr.blend!.positions.length / 3 / 4).toBe(12)
+})

@@ -1,10 +1,13 @@
 import { AppViewer } from '../graphicsBackend'
 import { ThreeJsBackendMethods } from './graphicsBackendBase'
 
+/** The WebGPU backend has the same methods; the ones it does not support yet do nothing. */
+const hasRendererMethods = (backend: { id: string } | undefined): boolean => ['threejs', 'webgpu', 'webgpu-off-thread'].includes(backend?.id ?? '')
+
 /** @deprecated Use getDecoratedThreeJsRendererMethods instead */
 export function getThreeJsRendererMethods(): ThreeJsBackendMethods | undefined {
   const renderer = globalThis.appViewer.backend
-  if (renderer?.id !== 'threejs' || !renderer.backendMethods) return
+  if (!renderer?.backendMethods || !hasRendererMethods(renderer)) return
   return new Proxy(renderer.backendMethods, {
     get(target, prop) {
       return async (...args) => {
@@ -18,7 +21,7 @@ export function getThreeJsRendererMethods(): ThreeJsBackendMethods | undefined {
 export function getDecoratedThreeJsRendererMethods(appViewer: AppViewer): ThreeJsBackendMethods | undefined {
   return () => {
     const renderer = appViewer.backend
-    if (renderer?.id !== 'threejs' || !renderer.backendMethods) return
+    if (!renderer?.backendMethods || !hasRendererMethods(renderer)) return
     return new Proxy(renderer.backendMethods, {
       get(target, prop) {
         return async (...args) => {

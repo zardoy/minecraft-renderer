@@ -1,8 +1,7 @@
 import * as THREE from 'three'
 import sunPng from 'mc-assets/dist/other-textures/latest/environment/sun.png'
 import moonPhasesPng from 'mc-assets/dist/other-textures/latest/environment/moon_phases.png'
-import type { WorldRendererThree } from '../worldRendererThree'
-import type { RendererModuleController, RendererModuleManifest } from '../rendererModuleSystem'
+import type { ModuleHost, RendererModuleController, RendererModuleManifest } from '../rendererModuleSystem'
 import { vanillaCelestialAngle } from '../../lib/skyLight'
 import { loadThreeJsTextureFromUrlSync } from '../threeJsUtils'
 
@@ -48,7 +47,7 @@ export class SunMoonModule implements RendererModuleController {
   private timeOfDay: number
   private moonPhase = 0
 
-  constructor(private readonly worldRenderer: WorldRendererThree) {
+  constructor(private readonly worldRenderer: ModuleHost) {
     this.timeOfDay = worldRenderer.timeOfTheDay
   }
 
@@ -146,7 +145,7 @@ export class SunMoonModule implements RendererModuleController {
   }
 }
 
-export const sunMoonManifest: RendererModuleManifest = {
+export const sunMoonManifest: RendererModuleManifest<ModuleHost> = {
   id: 'sunMoon',
   controller: SunMoonModule,
   enabledDefault: true
