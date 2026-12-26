@@ -5,7 +5,8 @@
  *   1. queue the changed ranges of the section buffers for upload
  *   2. cull compute: frustum + face-direction test per section, compacted visible list
  *   3. finalize compute: draw args from the visible count
- * then one render: one indexed indirect draw per stream.
+ * then one render: one indexed indirect draw per stream. With `depthCulling` the opaque streams go through 2, 3 and the render twice,
+ * see `drawInTwoSteps`.
  *
  * Per-frame CPU work does not depend on how many sections are loaded: the CPU uploads what
  * changed, a few uniforms and the frustum planes, and issues the same handful of commands.
@@ -20,9 +21,11 @@ import { createCubeBlockNodeMaterial, createCubeBlockUniforms } from './shaders/
 import { createLegacyBlockNodeMaterial, createLegacyBlockUniforms } from './shaders/legacyBlockNode'
 import { detectWebGpuSupport, maxFacesForLimits, type WebGpuSupport } from './capabilities'
 import { WorldPass } from './worldPass'
+import { DepthPyramid } from './depthPyramid'
 import { GpuTimer } from './gpuTimer'
 import { splitCutoutFaces } from './cutoutTiles'
 import { OcclusionGrid } from '../lib/occlusionGrid'
+import { SKY_PLANE_RENDER_ORDER } from '../three/skyboxRenderer'
 import { BlockEffectsGPU } from './blockEffectsGPU'
 import { SunShadowsGPU } from './sunShadowsGPU'
 
@@ -88,6 +91,10 @@ export class DocumentRendererGPU {
   readonly occlusion = new OcclusionGrid()
   private readonly occlusionMasks = new THREE.StorageBufferAttribute(this.occlusion.hidden, 1)
   private uploadedOcclusion = 0
+
+  /** Leave out what is behind nearer blocks. */
+  depthCulling = false
+  private readonly depthPyramid: DepthPyramid
 
   private readonly frustumPlanes = new THREE.StorageBufferAttribute(new Float32Array(6 * 4), 4)
   private readonly cubePass: WorldPass<GlobalBlockBufferGPU>
@@ -157,16 +164,23 @@ export class DocumentRendererGPU {
         casterMatrix
       }).material
     const cubeAttributes = (s: GlobalBlockBufferGPU) => [s.faceWords]
-    this.cubePass = new WorldPass('worldCubesGPU', this.blocks, shared, cubeMaterial(false), cubeAttributes)
+    this.depthPyramid = new DepthPyramid(renderer)
+    // models may reach into the next block (flowers with an offset, big custom models), full blocks only need room for rounding
+    const cubeDepth = { pyramid: this.depthPyramid, margin: 0.02 }
+    const quadDepth = { pyramid: this.depthPyramid, margin: 1 }
+    this.cubePass = new WorldPass('worldCubesGPU', this.blocks, shared, cubeMaterial(false), cubeAttributes, { depthCull: cubeDepth })
     // after the opaque cubes: the grass block's side overlay lies on one of their faces
-    this.cutoutCubePass = new WorldPass('worldCutoutCubesGPU', this.cutoutBlocks, shared, cubeMaterial(true), cubeAttributes, 1)
+    this.cutoutCubePass = new WorldPass('worldCutoutCubesGPU', this.cutoutBlocks, shared, cubeMaterial(true), cubeAttributes, {
+      renderOrder: 1,
+      depthCull: cubeDepth
+    })
     this.legacyPass = new WorldPass(
       'worldQuadsGPU',
       this.legacy,
       shared,
       (stream, visible) => createLegacyBlockNodeMaterial(stream, visible, opts.atlas, this.legacyUniforms, { effects }),
       quadAttributes,
-      2
+      { renderOrder: 2, depthCull: quadDepth }
     )
     // blended last, over the depth both opaque passes wrote
     this.blendPass = new WorldPass(
@@ -175,8 +189,7 @@ export class DocumentRendererGPU {
       shared,
       (stream, visible) => createLegacyBlockNodeMaterial(stream, visible, opts.atlas, this.blendUniforms, { transparent: true, effects }),
       quadAttributes,
-      10,
-      true
+      { renderOrder: 10, sorted: true, depthCull: quadDepth }
     )
     this.passes = [this.cubePass, this.cutoutCubePass, this.legacyPass, this.blendPass]
     // the light only sees what casts: no water or glass
@@ -314,11 +327,15 @@ export class DocumentRendererGPU {
     this.cullUniforms.cameraOffset.value.setFromMatrixPosition(this.camera.matrixWorld)
     this.gpuTimer.beginFrame()
     beforeWorld?.()
-    for (const pass of this.passes) pass.cullAndFinalize()
     // the hand pass after the world turns autoClear off; the world always starts from a cleared frame
     this.renderer.autoClear = true
-    this.gpuTimer.enter('world')
-    this.renderer.render(this.scene, this.camera)
+    if (this.depthCulling) {
+      this.drawInTwoSteps()
+    } else {
+      for (const pass of this.passes) pass.cullAndFinalize()
+      this.gpuTimer.enter('world')
+      this.renderer.render(this.scene, this.camera)
+    }
     this.gpuTimer.enter('overlay')
 
     this.frame++
@@ -338,6 +355,42 @@ export class DocumentRendererGPU {
     }
     return this.lastStats
   }
+
+  /**
+   * The opaque blocks that were in sight in the last frame, then everything else: by then their depth tells which of the other sections
+   * are hidden (`DepthCull`). The camera of both is this frame's, so what comes into sight is never a frame late.
+   */
+  private drawInTwoSteps(): void {
+    const { renderer, scene, camera, cullUniforms, passes, blendPass } = this
+    cullUniforms.toClip.value.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+    for (const pass of passes) if (pass !== blendPass) pass.cullKnown()
+    this.gpuTimer.enter('world')
+
+    // the sky planes ignore depth, they have to be under the blocks. Lights in both steps: other lights are other shaders for three
+    const objects = this.sceneObjects
+    objects.length = 0
+    for (const object of scene.children) if (object.visible) objects.push(object)
+    const isSky = (object: THREE.Object3D) => object.renderOrder === SKY_PLANE_RENDER_ORDER
+    const isBlocks = (object: THREE.Object3D) => passes.some(pass => pass.mesh === object && pass !== blendPass)
+    for (const object of objects) object.visible = isBlocks(object) || isSky(object) || (object as THREE.Light).isLight === true
+    renderer.render(scene, camera)
+
+    this.depthPyramid.build()
+    for (const pass of passes) pass.cullRest()
+
+    for (const object of objects) object.visible = !isSky(object)
+    const { background, matrixWorldAutoUpdate } = scene
+    // a background colour clears the frame even without autoClear
+    scene.background = null
+    scene.matrixWorldAutoUpdate = false
+    renderer.autoClear = false
+    renderer.render(scene, camera)
+    renderer.autoClear = true
+    scene.background = background
+    scene.matrixWorldAutoUpdate = matrixWorldAutoUpdate
+    for (const object of objects) object.visible = true
+  }
+  private readonly sceneObjects: THREE.Object3D[] = []
 
   /** After everything drawn this frame, the hand included. */
   endFrame(): void {
@@ -377,6 +430,7 @@ export class DocumentRendererGPU {
     this.disposed = true
     this.sunShadows.dispose()
     for (const pass of this.passes) pass.dispose()
+    this.depthPyramid.dispose()
     this.effects.dispose()
     this.renderer.dispose()
   }

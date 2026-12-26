@@ -676,6 +676,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     // from where the third-person camera is, not the player: it can see sections around a corner that the player cannot
     if (this.playerStateUtils.isThirdPerson()) from.add(camera.getWorldPosition(this._cameraOffset))
     this.documentRenderer.updateOcclusion(this.isSmartCullEnabled(), Math.floor(from.x / 16), Math.floor(from.y / 16), Math.floor(from.z / 16))
+    this.documentRenderer.depthCulling = this.worldRendererConfig.depthCulling
     this.blockAnimations?.update(this.atlasFrames, start, this.worldRendererConfig.animatedTextures)
     this.syncEffects(start)
     const post = this.postProcessing.begin(this.postEffects)

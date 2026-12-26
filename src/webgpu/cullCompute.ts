@@ -4,8 +4,9 @@
  * Per frame and per geometry stream (cubes, quads, blended quads):
  *
  *   1. **cull**: one workgroup per section slot. Lane 0 drops sections Smart Cull found out of sight,
- *      frustum-tests the section's 16^3 box in camera-relative space, keeps the direction runs that can face the camera, and reserves room
- *      in the visible list with one `atomicAdd`. The workgroup then writes the kept item indices.
+ *      frustum-tests the section's 16^3 box in camera-relative space, drops what is behind nearer blocks (`DepthCull`), keeps the
+ *      direction runs that can face the camera, and reserves room in the visible list with one `atomicAdd`. The workgroup then writes
+ *      the kept item indices.
  *   2. **finalize**: one workgroup. Turns the visible count into the draw's instance count, fills
  *      the rest of the last draw chunk with a sentinel the vertex shader drops, and resets the
  *      counter for the next frame. The CPU never writes the draw arguments after creation.
@@ -25,9 +26,16 @@ import {
   int,
   float,
   vec3,
+  vec2,
+  vec4,
+  ivec2,
   abs,
   floor,
+  log2,
+  clamp,
+  max,
   min,
+  Break,
   uniform,
   atomicAdd,
   atomicLoad,
@@ -39,6 +47,7 @@ import {
 
 import { SECTION_META_STRIDE, RUN_COUNTS_OFFSET, FACE_DIRECTIONS } from './globalBlockBufferGPU'
 import { storageTyped, workgroupArrayTyped, node } from './shaders/tslCompat'
+import { PYRAMID_LENGTH, PYRAMID_SIZE, type DepthPyramid } from './depthPyramid'
 import { OCCLUSION_GRID_SIZE, OCCLUSION_MASK_WORDS, OCCLUSION_MAX_HEIGHT } from '../lib/occlusionGrid'
 
 export const CULL_WORKGROUP_SIZE = 64
@@ -131,7 +140,9 @@ export function createCullUniforms() {
     /** 1 = drop the sections with a hidden bit (Smart Cull). */
     occlusionCullEnabled: uniform(0),
     /** Section y of bit 0 in the hidden masks. */
-    occlusionMinY: uniform(0)
+    occlusionMinY: uniform(0),
+    /** From the space of the section boxes to clip space, for `DepthCull`. */
+    toClip: uniform(new THREE.Matrix4())
   }
 }
 
@@ -179,14 +190,92 @@ export function createBucketStarts(buckets: THREE.StorageBufferAttribute) {
   })().computeKernel([1, 1, 1])
 }
 
+/**
+ * Leaves out sections that are completely behind nearer blocks. The world is drawn in two steps, so that nothing is ever missing:
+ *
+ *   1. `known`: the sections that were in sight in the last frame, a good guess for this one.
+ *   2. The depth pyramid is made from what that drew. `rest` tests every section against it, remembers the result for the next frame
+ *      (`seen`), and draws those in sight that step 1 did not.
+ *
+ * `all` is for a stream that hides nothing itself and is drawn once, in step 2 (see-through faces).
+ */
+export type DepthCull = {
+  pyramid: DepthPyramid
+  phase: 'known' | 'rest' | 'all'
+  /** One u32 per section slot, not for `all`. A slot that got another section only costs one frame of a wrong guess. */
+  seen?: THREE.StorageBufferAttribute
+  /** Blocks by which the faces of a section may stick out of it. */
+  margin: number
+}
+
+export const createSeenSections = (sections: number): THREE.StorageBufferAttribute => new THREE.StorageBufferAttribute(new Uint32Array(sections), 1)
+
+/** Up to this many pyramid values per side are looked at. More finds more hidden sections: with 2 it was 44% of the faces, 4: 59%, 8: 63%. */
+const PYRAMID_SPAN = 8
+
+/** 1 if nothing in the box can be in front of what the pyramid saw. */
+function behindPyramid(pyramid: DepthPyramid, toClip: any, boxMin: any, boxMax: any): any {
+  const values = storageTyped(pyramid.values, 'float', PYRAMID_LENGTH).toReadOnly()
+  const lo = vec2(2).toVar()
+  const hi = vec2(-2).toVar()
+  const nearest = float(0).toVar()
+  const hidden = uint(1).toVar()
+  for (let corner = 0; corner < 8; corner++) {
+    const at = vec4(corner & 1 ? boxMax.x : boxMin.x, corner & 2 ? boxMax.y : boxMin.y, corner & 4 ? boxMax.z : boxMin.z, 1)
+    const clip = node(toClip).mul(at).toVar()
+    // reaches to the camera or behind it
+    If(clip.w.lessThan(float(0.06)), () => {
+      hidden.assign(uint(0))
+    })
+    const p = clip.xyz.div(node(max)(clip.w, float(0.06))).toVar()
+    lo.assign(node(min)(lo, p.xy))
+    hi.assign(node(max)(hi, p.xy))
+    nearest.assign(node(max)(nearest, p.z))
+  }
+
+  If(hidden.equal(uint(1)), () => {
+    const scale = uniform(pyramid.scale)
+    const last = node(uniform(pyramid.dims)).sub(1)
+    const texel = (x: any, y: any) => node(ivec2)(node(clamp)(floor(vec2(x.mul(0.5).add(0.5), y.mul(-0.5).add(0.5)).mul(scale)), vec2(0), last))
+    const from = node(texel(lo.x, hi.y)).toVar()
+    const to = node(texel(hi.x, lo.y)).toVar()
+    const span = float(node(max)(to.x.sub(from.x), to.y.sub(from.y))).toVar()
+    // the level where the rectangle is at most PYRAMID_SPAN steps wide
+    const level = uint(node(max)(floor(log2(node(max)(span, 1).div(PYRAMID_SPAN))).add(1), 0)).toVar()
+    const start = uint(4 ** Math.log2(PYRAMID_SIZE * 2))
+      .sub(node(uint(1)).shiftLeft(uint(Math.log2(PYRAMID_SIZE * 2) * 2).sub(level.mul(2))))
+      .div(uint(3))
+      .toVar()
+    const x0 = uint(from.x).shiftRight(level).toVar()
+    const x1 = uint(to.x).shiftRight(level).toVar()
+    const y0 = uint(from.y).shiftRight(level).toVar()
+    const y1 = uint(to.y).shiftRight(level).toVar()
+    Loop({ start: y0, end: y1, type: 'uint', condition: '<=', name: 'py' } as any, ({ py }: any) => {
+      const row = start.add(py.mul(node(uint(PYRAMID_SIZE)).shiftRight(level))).toVar()
+      Loop({ start: x0, end: x1, type: 'uint', condition: '<=', name: 'px' } as any, ({ px }: any) => {
+        If(values.element(row.add(px)).lessThanEqual(nearest), () => {
+          hidden.assign(uint(0))
+          Break()
+        })
+      })
+      If(hidden.equal(uint(0)), () => {
+        Break()
+      })
+    })
+  })
+  return hidden
+}
+
 /** Cull node; dispatch with `renderer.compute(node, sectionSlots * CULL_WORKGROUP_SIZE)`. */
-export function createSectionCull(res: CullResources, u: CullUniforms, sorted?: SortedCull) {
+export function createSectionCull(res: CullResources, u: CullUniforms, sorted?: SortedCull, depth?: DepthCull) {
   const metaBuf = storageTyped(res.sectionMeta, 'int', res.sectionMeta.count * SECTION_META_STRIDE).toReadOnly()
   const visibleBuf = storageTyped(res.visible, 'uint', res.visible.count)
   const argsBuf = storageTyped(res.args, 'uint', ARGS_LENGTH).toAtomic()
   const planesBuf = storageTyped(res.frustumPlanes, 'vec4', 6).toReadOnly()
   const occlusionBuf = storageTyped(res.occlusion, 'uint', res.occlusion.count).toReadOnly()
 
+  const seenBuf = depth?.seen && storageTyped(depth.seen, 'uint', depth.seen.count)
+  if (depth?.phase === 'known') seenBuf.toReadOnly()
   const bucketsBuf = sorted && storageTyped(sorted.buckets, 'uint', DISTANCE_BUCKETS * 2).toAtomic()
 
   // per direction run: where it goes in the visible list, how many, where it starts in the stream
@@ -262,6 +351,26 @@ export function createSectionCull(res: CullResources, u: CullUniforms, sorted?: 
           }
         })
 
+        if (depth?.phase === 'known') {
+          If(seenBuf.element(section).equal(uint(0)), () => {
+            inside.assign(uint(0))
+          })
+        } else if (depth) {
+          If(inside.equal(uint(1)), () => {
+            const margin = vec3(depth.margin)
+            const inSight = uint(1)
+              .sub(behindPyramid(depth.pyramid, u.toClip, boxMin.sub(margin).toVar(), boxMax.add(margin).toVar()))
+              .toVar()
+            if (seenBuf) {
+              // drawn by step 1 already?
+              inside.assign(inSight.mul(uint(1).sub(seenBuf.element(section))))
+              seenBuf.element(section).assign(inSight)
+            } else {
+              inside.assign(inSight)
+            }
+          })
+        }
+
         If(inside.equal(uint(1)), () => {
           const total = uint(0).toVar()
           const offset = uint(0).toVar()
@@ -329,8 +438,11 @@ export function createSectionCull(res: CullResources, u: CullUniforms, sorted?: 
   })().computeKernel([CULL_WORKGROUP_SIZE, 1, 1])
 }
 
-/** Finalize node; dispatch with `renderer.compute(node, FINALIZE_THREADS)` after the cull. */
-export function createCullFinalize(res: Pick<CullResources, 'visible' | 'args'>) {
+/**
+ * Finalize node; dispatch with `renderer.compute(node, FINALIZE_THREADS)` after the cull. The second step of a frame (`DepthCull`) uses
+ * the same list and arguments again and adds to the first one's visible count.
+ */
+export function createCullFinalize(res: Pick<CullResources, 'visible' | 'args'>, secondStep = false) {
   const visibleBuf = storageTyped(res.visible, 'uint', res.visible.count)
   const argsBuf = storageTyped(res.args, 'uint', ARGS_LENGTH).toAtomic()
   const shared = workgroupArrayTyped('uint', 2)
@@ -344,7 +456,8 @@ export function createCullFinalize(res: Pick<CullResources, 'visible' | 'args'>)
         .div(uint(DRAW_CHUNK_QUADS))
         .toVar()
       atomicStore(argsBuf.element(uint(ARG_INSTANCE_COUNT)), chunks)
-      atomicStore(argsBuf.element(uint(ARG_LAST_VISIBLE)), count)
+      if (secondStep) atomicAdd(argsBuf.element(uint(ARG_LAST_VISIBLE)), count)
+      else atomicStore(argsBuf.element(uint(ARG_LAST_VISIBLE)), count)
       atomicStore(argsBuf.element(uint(ARG_COUNTER)), uint(0))
       shared.element(uint(0)).assign(count)
       shared.element(uint(1)).assign(chunks.mul(uint(DRAW_CHUNK_QUADS)))

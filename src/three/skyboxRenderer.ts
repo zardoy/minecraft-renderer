@@ -10,7 +10,7 @@ export const DEFAULT_TEMPERATURE = 0.75
  * The planes ignore depth, so they paint over every solid object drawn before them. three orders those by material id,
  * i.e. by who was created first: without an order of their own they covered the block outline.
  */
-const SKY_PLANE_RENDER_ORDER = -100
+export const SKY_PLANE_RENDER_ORDER = -100
 
 /** Average of the middle rows of an equirectangular image, which are the ones at eye level. */
 function averageHorizonColor(image: OffscreenCanvas): THREE.Color {
