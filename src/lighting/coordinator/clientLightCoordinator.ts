@@ -152,7 +152,7 @@ export class ClientLightCoordinator {
     const { worldRendererConfig, version } = this.host
     if (!shouldSpawnClientLightOwner(worldRendererConfig, version)) {
       if (worldRendererConfig.enableClientLight === true) {
-        this.failureReason = clientLightOwnerVersionBlockReason(version)
+        this.failureReason = worldRendererConfig.wasmMesher === false ? 'client light owner needs the WASM mesher' : clientLightOwnerVersionBlockReason(version)
       }
       return
     }

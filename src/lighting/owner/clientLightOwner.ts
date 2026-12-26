@@ -35,9 +35,13 @@ export const LIGHT_OWNER_WORKER_SCRIPT = 'lightOwnerWorker.js'
 
 export type ClientLightOwnerLifecycle = 'starting' | 'ready' | 'failed'
 
-/** The owner needs light tables for the session version (see lightTablesRuntime.ts), older versions must not start the worker. */
-export function shouldSpawnClientLightOwner(config: { enableClientLight?: boolean }, version: string): boolean {
-  return config.enableClientLight === true && supportsRuntimeLightTables(version)
+/**
+ * The owner needs light tables for the session version (see lightTablesRuntime.ts), older versions must not start the worker.
+ * It also needs the WASM mesher: the legacy JS mesher sends meshes without a light version, the coordinator rejects each one for a
+ * section that requires newer light and asks again, so those sections never finish loading.
+ */
+export function shouldSpawnClientLightOwner(config: { enableClientLight?: boolean; wasmMesher?: boolean }, version: string): boolean {
+  return config.enableClientLight === true && config.wasmMesher !== false && supportsRuntimeLightTables(version)
 }
 
 export function clientLightOwnerVersionBlockReason(version: string): string | null {
