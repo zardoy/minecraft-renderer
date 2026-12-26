@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { WorldRendererThree } from './worldRendererThree'
+import type { SceneOrigin } from './sceneOrigin'
 import { createWaypointSprite, type WaypointSprite } from './waypointSprite'
 
 interface Waypoint {
@@ -22,36 +22,30 @@ interface WaypointOptions {
   metadata?: any
 }
 
+/** What the waypoints need from a world renderer. */
+export type WaypointsHost = {
+  /** World coordinates. */
+  getCameraPosition(): THREE.Vector3
+  readonly camera: THREE.PerspectiveCamera
+  readonly sceneOrigin: SceneOrigin
+  readonly renderer: {
+    autoClear: boolean
+    getSize(target: THREE.Vector2): THREE.Vector2
+    render(scene: THREE.Scene, camera: THREE.Camera): void
+  }
+}
+
 export class WaypointsRenderer {
   private readonly waypoints = new Map<string, Waypoint>()
   private readonly waypointScene = new THREE.Scene()
 
-  // Performance optimization: cache camera position to reduce update frequency
-  private readonly lastCameraPosition = new THREE.Vector3()
-  private lastUpdateTime = 0
-  private readonly UPDATE_THROTTLE_MS = 16 // ~60fps max update rate
+  constructor(private readonly worldRenderer: WaypointsHost) {}
 
-  constructor(private readonly worldRenderer: WorldRendererThree) {
-    if (process.env.NODE_ENV !== 'production') {
-      // this.addWaypoint('spawn', 0, 0, 0, { })
-    }
-  }
-
+  /** Every frame: the scene moves with the camera, so a waypoint that skips one jumps. */
   private updateWaypoints() {
-    const currentTime = performance.now()
     const playerPos = this.worldRenderer.getCameraPosition()
-
-    // Performance optimization: throttle updates and check for significant camera movement
-    const cameraMovedSignificantly = this.lastCameraPosition.distanceTo(playerPos) > 0.5
-    const timeToUpdate = currentTime - this.lastUpdateTime > this.UPDATE_THROTTLE_MS
-
-    if (!cameraMovedSignificantly && !timeToUpdate) {
-      return // Skip update if camera hasn't moved much and not enough time passed
-    }
-
-    this.lastCameraPosition.copy(playerPos)
-    this.lastUpdateTime = currentTime
-
+    // the sprites are placed in the scene, whose origin follows the player
+    const cameraInScene = new THREE.Vector3().setFromMatrixPosition(this.worldRenderer.camera.matrixWorld)
     const sizeVec = this.worldRenderer.renderer.getSize(new THREE.Vector2())
 
     for (const waypoint of this.waypoints.values()) {
@@ -68,8 +62,7 @@ export class WaypointsRenderer {
           this.worldRenderer.sceneOrigin.toSceneY(waypoint.y),
           this.worldRenderer.sceneOrigin.toSceneZ(waypoint.z)
         )
-        // Ensure camera-based update each frame
-        waypoint.sprite.updateForCamera(this.worldRenderer.getCameraPosition(), this.worldRenderer.camera, sizeVec.width, sizeVec.height)
+        waypoint.sprite.updateForCamera(cameraInScene, this.worldRenderer.camera, sizeVec.width, sizeVec.height)
       }
     }
   }
@@ -80,8 +73,12 @@ export class WaypointsRenderer {
     // Update waypoint scaling
     this.updateWaypoints()
 
-    // Render waypoints scene with the world camera
-    this.worldRenderer.renderer.render(this.waypointScene, this.worldRenderer.camera)
+    // over the finished frame: without a hand pass before it, autoClear can still be on
+    const { renderer, camera } = this.worldRenderer
+    const { autoClear } = renderer
+    renderer.autoClear = false
+    renderer.render(this.waypointScene, camera)
+    renderer.autoClear = autoClear
   }
 
   // Removed sprite/label texture creation. Use utils/waypointSprite.ts

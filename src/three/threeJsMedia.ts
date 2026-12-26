@@ -1,5 +1,8 @@
 import * as THREE from 'three'
-import { WorldRendererThree } from './worldRendererThree'
+import type { WorldRendererConfig } from '../graphicsBackend'
+import type { SoundSystem } from '../graphicsBackend/types'
+import type { CursorBlock } from './world/cursorBlock'
+import type { SceneOrigin } from './sceneOrigin'
 import { ThreeJsSound } from './threeJsSound'
 import { isWebWorker } from './documentRenderer'
 import { loadThreeJsTextureFromUrlSync } from './threeJsUtils'
@@ -41,10 +44,25 @@ interface MediaData {
   destroyed?: boolean
 }
 
+/** What videos and images in the world need from a world renderer (WebGL and WebGPU). */
+export type MediaHost = {
+  readonly scene: THREE.Scene
+  readonly camera: THREE.Camera
+  readonly sceneOrigin: SceneOrigin
+  readonly onRender: Array<(deltaTime: number) => void>
+  readonly onWorldSwitched: Array<() => void>
+  readonly worldRendererConfig: WorldRendererConfig
+  readonly soundSystem: SoundSystem | undefined
+  readonly cursorBlock: Pick<CursorBlock, 'cursorLinesHidden'>
+  readonly reactiveState: { world: { intersectMedia: { id: string; x: number; y: number } | null } }
+  onReactiveConfigUpdated(key: 'volume', callback: (value: number) => void): unknown
+  shouldObjectVisible(object: THREE.Object3D): boolean
+}
+
 export class ThreeJsMedia {
   customMedia = new Map<string, MediaData>()
 
-  constructor(private readonly worldRenderer: WorldRendererThree) {
+  constructor(private readonly worldRenderer: MediaHost) {
     this.worldRenderer.onWorldSwitched.push(() => {
       this.onWorldGone()
     })

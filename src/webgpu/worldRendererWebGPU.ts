@@ -38,6 +38,10 @@ import { placeThirdPersonCamera, resetThirdPersonCamera, thirdPersonDistance } f
 import { CursorBlock } from '../three/world/cursorBlock'
 import { SectionBorders } from '../three/world/sectionBorder'
 import { cursorLinesWebGPU } from './cursorLinesGPU'
+import { createFireworkLookGPU } from './fireworksGPU'
+import { FireworksManager } from '../three/fireworks'
+import { WaypointsRenderer } from '../three/waypoints'
+import { ThreeJsMedia } from '../three/threeJsMedia'
 import { Entities } from '../three/entities'
 import { DEFAULT_TEMPERATURE, SkyboxRenderer } from '../three/skyboxRenderer'
 import { RendererModules, type ModuleHost } from '../three/rendererModuleSystem'
@@ -147,6 +151,10 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   /** Sun, moon, stars, clouds, rain, view bobbing, block break particles. */
   private readonly modules: RendererModules<ModuleHost>
   private readonly sectionBorders: SectionBorders
+  readonly waypoints: WaypointsRenderer
+  readonly fireworks: FireworksManager
+  /** Videos and images placed in the world. */
+  readonly media: ThreeJsMedia
   readonly ambientLight = new THREE.AmbientLight(0xcc_cc_cc, LEGACY_TO_PHYSICAL_LIGHT)
   readonly directionalLight = new THREE.DirectionalLight(0xff_ff_ff, 0.5 * LEGACY_TO_PHYSICAL_LIGHT)
   private skyLevel = 1
@@ -190,6 +198,8 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.cameraShake = new CameraShake(this, this.onRender)
     this.cursorBlock = new CursorBlock(this, cursorLinesWebGPU)
     this.sectionBorders = new SectionBorders(this.scene, this.sceneOrigin)
+    this.waypoints = new WaypointsRenderer(this)
+    this.fireworks = new FireworksManager(this.scene, this.sceneOrigin, { look: createFireworkLookGPU() })
     this.entityLightController = new EntityLightController({
       getLight: (x, y, z) => this.rendererLightCache.getLight(x, y, z),
       getSkyLevel: () => this.skyLevel,
@@ -200,6 +210,11 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     })
     this.entities = new Entities(this, (globalThis as any).mcData)
     this.soundSystem = new ThreeJsSound(this)
+    this.media = new ThreeJsMedia(this)
+    this.onWorldSwitched.push(() => {
+      this.waypoints.clear()
+      this.fireworks.clear()
+    })
     this.holdingBlock = createHoldingBlock(this)
     this.holdingBlockLeft = createHoldingBlock(this, true)
     let currentHandRenderer = this.displayOptions.inWorldRenderingConfig.handRenderer
@@ -695,6 +710,8 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     })
     if (post) this.postProcessing.afterWorld(updatePostFrameInfo(this.postFrameInfo, this, camera))
     this.renderHands()
+    this.waypoints.render()
+    this.fireworks.update()
     if (post) this.postProcessing.end()
     this.documentRenderer.endFrame()
 
@@ -739,17 +756,23 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   }
 
   worldStop(): void {
+    this.media.onWorldStop()
     this.entities.clear()
     this.sectionBorders.clear()
+    this.waypoints.clear()
+    this.fireworks.clear()
     this.clearPendingSectionUpdates()
     this.documentRenderer.clearWorld()
   }
 
   destroy(): void {
     this.entities.clear()
+    this.media.onWorldGone()
     this.modules.dispose()
     this.skyboxRenderer.dispose()
     this.cursorBlock.dispose()
+    this.waypoints.clear()
+    this.fireworks.dispose()
     this.sectionBorders.clear()
     this.clearPendingSectionUpdates()
     this.holdingBlock.dispose()
