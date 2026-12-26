@@ -5,7 +5,7 @@
  *   1. queue the changed ranges of the section buffers for upload
  *   2. cull compute: frustum + face-direction test per section, compacted visible list
  *   3. finalize compute: draw args from the visible count
- * then one render: one indexed indirect draw per stream. With `depthCulling` the opaque streams go through 2, 3 and the render twice,
+ * then one render: one indexed indirect draw per stream. With depth culling the opaque streams go through 2, 3 and the render twice,
  * see `drawInTwoSteps`.
  *
  * Per-frame CPU work does not depend on how many sections are loaded: the CPU uploads what
@@ -20,8 +20,9 @@ import { createChunkIndex, createCullUniforms, updateFrustumPlanes } from './cul
 import { createCubeBlockNodeMaterial, createCubeBlockUniforms } from './shaders/cubeBlockNode'
 import { createLegacyBlockNodeMaterial, createLegacyBlockUniforms } from './shaders/legacyBlockNode'
 import { detectWebGpuSupport, maxFacesForLimits, type WebGpuSupport } from './capabilities'
-import { WorldPass } from './worldPass'
+import { WorldPass, runCompute } from './worldPass'
 import { DepthPyramid } from './depthPyramid'
+import { DepthCullGate, type DepthCullMode } from './depthCullGate'
 import { GpuTimer } from './gpuTimer'
 import { splitCutoutFaces } from './cutoutTiles'
 import { OcclusionGrid } from '../lib/occlusionGrid'
@@ -92,8 +93,9 @@ export class DocumentRendererGPU {
   private readonly occlusionMasks = new THREE.StorageBufferAttribute(this.occlusion.hidden, 1)
   private uploadedOcclusion = 0
 
-  /** Leave out what is behind nearer blocks. */
-  depthCulling = false
+  /** Leave out what is behind nearer blocks; `auto` = while that saves more than it costs. */
+  depthCulling: DepthCullMode = 'auto'
+  readonly depthCullGate = new DepthCullGate()
   private readonly depthPyramid: DepthPyramid
 
   private readonly frustumPlanes = new THREE.StorageBufferAttribute(new Float32Array(6 * 4), 4)
@@ -110,6 +112,11 @@ export class DocumentRendererGPU {
 
   /** GPU time per pass, measured only while something reads it (F3). */
   readonly gpuTimer: GpuTimer
+
+  /** Reused every frame. */
+  private readonly computeList: THREE.ComputeNode[] = []
+  private readonly sceneObjects: THREE.Object3D[] = []
+  private readonly bufferSize = new THREE.Vector2()
 
   private disposed = false
   private frame = 0
@@ -329,10 +336,11 @@ export class DocumentRendererGPU {
     beforeWorld?.()
     // the hand pass after the world turns autoClear off; the world always starts from a cleared frame
     this.renderer.autoClear = true
-    if (this.depthCulling) {
+    if (this.depthCullGate.isActive(this.depthCulling)) {
       this.drawInTwoSteps()
     } else {
-      for (const pass of this.passes) pass.cullAndFinalize()
+      for (const pass of this.passes) pass.cullAndFinalize(this.computeList)
+      runCompute(this.renderer, this.computeList)
       this.gpuTimer.enter('world')
       this.renderer.render(this.scene, this.camera)
     }
@@ -363,7 +371,8 @@ export class DocumentRendererGPU {
   private drawInTwoSteps(): void {
     const { renderer, scene, camera, cullUniforms, passes, blendPass } = this
     cullUniforms.toClip.value.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
-    for (const pass of passes) if (pass !== blendPass) pass.cullKnown()
+    for (const pass of passes) if (pass !== blendPass) pass.cullKnown(this.computeList)
+    runCompute(renderer, this.computeList)
     this.gpuTimer.enter('world')
 
     // the sky planes ignore depth, they have to be under the blocks. Lights in both steps: other lights are other shaders for three
@@ -376,7 +385,8 @@ export class DocumentRendererGPU {
     renderer.render(scene, camera)
 
     this.depthPyramid.build()
-    for (const pass of passes) pass.cullRest()
+    for (const pass of passes) pass.cullRest(this.computeList)
+    runCompute(renderer, this.computeList)
 
     for (const object of objects) object.visible = !isSky(object)
     const { background, matrixWorldAutoUpdate } = scene
@@ -390,8 +400,6 @@ export class DocumentRendererGPU {
     scene.matrixWorldAutoUpdate = matrixWorldAutoUpdate
     for (const object of objects) object.visible = true
   }
-  private readonly sceneObjects: THREE.Object3D[] = []
-
   /** After everything drawn this frame, the hand included. */
   endFrame(): void {
     this.gpuTimer.endFrame()
@@ -401,8 +409,13 @@ export class DocumentRendererGPU {
     if (this.readingStats) return
     this.readingStats = true
     try {
-      const counts = await Promise.all(this.passes.map(async pass => pass.readVisibleCount()))
-      for (const [i, count] of counts.entries()) this.visibleCounts[i] = count
+      const counts = await Promise.all(this.passes.map(async pass => pass.readCounts()))
+      for (const [i, { visible }] of counts.entries()) this.visibleCounts[i] = visible
+      const [cubes, cutout, quads] = counts
+      // of a hidden full block section about half the faces would have been drawn: at most three directions can face the camera
+      const hidden = (cubes!.hidden + cutout!.hidden) / 2 + quads!.hidden
+      const { x, y } = this.renderer.getDrawingBufferSize(this.bufferSize)
+      this.depthCullGate.update(cubes!.visible + cutout!.visible + quads!.visible, hidden, x * y, performance.now())
     } catch {
       // device lost or renderer disposed mid-read; stats stay stale
     } finally {

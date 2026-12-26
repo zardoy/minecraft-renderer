@@ -11,6 +11,8 @@
 import * as THREE from 'three/webgpu'
 
 import {
+  ARG_HIDDEN,
+  ARG_LAST_VISIBLE,
   createDrawArgs,
   createVisibleList,
   createSectionCull,
@@ -18,8 +20,6 @@ import {
   createBucketStarts,
   createDistanceBuckets,
   createSeenSections,
-  CULL_WORKGROUP_SIZE,
-  FINALIZE_THREADS,
   type CullResources,
   type CullUniforms,
   type DepthCull
@@ -65,6 +65,21 @@ export type WorldPassOptions = {
 /** The compute nodes of one cull: one dispatch over all sections, two for a sorted pass with `bucketStarts` between them. */
 type CullStep = { culls: THREE.ComputeNode[]; finalize: THREE.ComputeNode }
 
+const setWorkgroups = (node: THREE.ComputeNode, count: number): void => {
+  const size = (node as any).dispatchSize as number[] | null
+  if (size) size[0] = count
+  else (node as any).dispatchSize = [count, 1, 1]
+}
+
+/**
+ * Runs compute steps in order, as one submission: every submission has a fixed price, and on its own each of these small steps would
+ * be one. `list` has to be the same array every time, three keeps its state by it.
+ */
+export function runCompute(renderer: THREE.WebGPURenderer, list: THREE.ComputeNode[]): void {
+  if (list.length > 0) renderer.compute(list)
+  list.length = 0
+}
+
 /** Storage attributes of a stream (its own plus the visible list), released when replaced. */
 type BoundAttributes = Set<THREE.BufferAttribute>
 
@@ -98,6 +113,7 @@ export class WorldPass<S extends WorldStream> {
     if (options.sorted) {
       this.buckets = createDistanceBuckets()
       this.bucketStarts = createBucketStarts(this.buckets)
+      setWorkgroups(this.bucketStarts, 1)
     }
     const geometry = new THREE.BufferGeometry()
     // never read by the shaders; three still expects a position attribute on a mesh geometry
@@ -147,11 +163,13 @@ export class WorldPass<S extends WorldStream> {
   private createStep(resources: CullResources, depth?: DepthCull): CullStep {
     const { buckets } = this
     const { cullUniforms } = this.shared
+    const finalize = createCullFinalize(resources, depth?.phase === 'rest')
+    setWorkgroups(finalize, 1)
     return {
       culls: buckets
         ? (['count', 'write'] as const).map(phase => createSectionCull(resources, cullUniforms, { buckets, phase }, depth))
         : [createSectionCull(resources, cullUniforms, undefined, depth)],
-      finalize: createCullFinalize(resources, depth?.phase === 'rest')
+      finalize
     }
   }
 
@@ -176,36 +194,35 @@ export class WorldPass<S extends WorldStream> {
     return pending
   }
 
-  /** Cull every section slot into the visible list, then derive the draw args. */
-  cullAndFinalize(): void {
-    this.runStep(this.whole)
+  /** Adds the steps that cull every section slot into the visible list and derive the draw args; `runCompute` runs them. */
+  cullAndFinalize(list: THREE.ComputeNode[]): void {
+    this.addStep(list, this.whole)
   }
 
   /** First of two draws of a frame: the sections that were in sight in the last one. Not for a sorted pass. */
-  cullKnown(): void {
-    this.runStep(this.known)
+  cullKnown(list: THREE.ComputeNode[]): void {
+    this.addStep(list, this.known)
   }
 
   /** Once the depth pyramid has what the first draw left: the sections in sight that are not drawn yet. */
-  cullRest(): void {
-    this.runStep(this.rest)
+  cullRest(list: THREE.ComputeNode[]): void {
+    this.addStep(list, this.rest)
   }
 
-  private runStep(step: CullStep | undefined): void {
+  private addStep(list: THREE.ComputeNode[], step: CullStep | undefined): void {
     if (!step) return
-    const { renderer } = this.shared
-    const threads = Math.max(1, this.stream.sectionDispatchCount) * CULL_WORKGROUP_SIZE
     for (const [i, cull] of step.culls.entries()) {
-      if (i > 0) renderer.compute(this.bucketStarts!, 1)
-      renderer.compute(cull, threads)
+      if (i > 0) list.push(this.bucketStarts!)
+      setWorkgroups(cull, Math.max(1, this.stream.sectionDispatchCount))
+      list.push(cull)
     }
-    renderer.compute(step.finalize, FINALIZE_THREADS)
+    list.push(step.finalize)
   }
 
-  /** Visible items of the last finished frame (async GPU readback; for stats only). */
-  async readVisibleCount(): Promise<number> {
-    const buffer = await this.shared.renderer.getArrayBufferAsync(this.args)
-    return new Uint32Array(buffer)[6] ?? 0
+  /** Items drawn in the last finished frame and items of the sections its depth test left out (async GPU readback). */
+  async readCounts(): Promise<{ visible: number; hidden: number }> {
+    const args = new Uint32Array(await this.shared.renderer.getArrayBufferAsync(this.args))
+    return { visible: args[ARG_LAST_VISIBLE] ?? 0, hidden: args[ARG_HIDDEN] ?? 0 }
   }
 
   dispose(): void {

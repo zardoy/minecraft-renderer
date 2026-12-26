@@ -27,9 +27,11 @@ export const defaultWorldRendererConfig = {
 
   /** Master toggle for section occlusion graph (smart / cave cull). Disabled in spectator. */
   smartCull: true,
-  /** WebGPU: do not draw sections that are completely behind nearer blocks (tested on the GPU against the depth of the frame).
-   * Off until its fixed cost is measured on phones: it draws the world in two passes. */
-  depthCulling: false,
+  /**
+   * WebGPU: do not draw sections that are completely behind nearer blocks (tested on the GPU against the depth of the frame). The picture
+   * is the same; `auto` does it while that saves more than it costs. Off by default until it is tested in Safari and on phones.
+   */
+  depthCulling: 'off' as 'auto' | 'on' | 'off',
 
   // Performance settings
   wasmMesher: true,

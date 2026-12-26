@@ -50,7 +50,7 @@ import { storageTyped, workgroupArrayTyped, node } from './shaders/tslCompat'
 import { PYRAMID_LENGTH, PYRAMID_SIZE, type DepthPyramid } from './depthPyramid'
 import { OCCLUSION_GRID_SIZE, OCCLUSION_MASK_WORDS, OCCLUSION_MAX_HEIGHT } from '../lib/occlusionGrid'
 
-export const CULL_WORKGROUP_SIZE = 64
+const CULL_WORKGROUP_SIZE = 64
 const FINALIZE_WORKGROUP_SIZE = 256
 
 /** Quads per draw instance (65536 corner vertices, indices 0..65535). */
@@ -65,11 +65,13 @@ export const VISIBLE_SENTINEL = 0xff_ff_ff_ff
  *   0..4  drawIndexedIndirect: indexCount, instanceCount, firstIndex, baseVertex, firstInstance
  *   5     visible counter, accumulated by the cull pass, reset by finalize
  *   6     last frame's visible count (stats)
+ *   7     items of sections the depth test left out last frame, all directions (`DepthCull`)
  */
 export const ARGS_LENGTH = 8
 const ARG_INSTANCE_COUNT = 1
 const ARG_COUNTER = 5
-const ARG_LAST_VISIBLE = 6
+export const ARG_LAST_VISIBLE = 6
+export const ARG_HIDDEN = 7
 
 export function createDrawArgs(): THREE.IndirectStorageBufferAttribute {
   const args = new Uint32Array(ARGS_LENGTH)
@@ -173,7 +175,7 @@ export const DISTANCE_BUCKETS = 128
 /** Counts of all buckets, then their places in the visible list. */
 export const createDistanceBuckets = (): THREE.StorageBufferAttribute => new THREE.StorageBufferAttribute(new Uint32Array(DISTANCE_BUCKETS * 2), 1)
 
-/** Places of the buckets, farthest first; also clears the counts for the next frame. Dispatch with one thread. */
+/** Places of the buckets, farthest first; also clears the counts for the next frame. One workgroup. */
 export function createBucketStarts(buckets: THREE.StorageBufferAttribute) {
   const buf = storageTyped(buckets, 'uint', DISTANCE_BUCKETS * 2).toAtomic()
   return Fn(() => {
@@ -266,7 +268,7 @@ function behindPyramid(pyramid: DepthPyramid, toClip: any, boxMin: any, boxMax: 
   return hidden
 }
 
-/** Cull node; dispatch with `renderer.compute(node, sectionSlots * CULL_WORKGROUP_SIZE)`. */
+/** Cull node: one workgroup per section slot. */
 export function createSectionCull(res: CullResources, u: CullUniforms, sorted?: SortedCull, depth?: DepthCull) {
   const metaBuf = storageTyped(res.sectionMeta, 'int', res.sectionMeta.count * SECTION_META_STRIDE).toReadOnly()
   const visibleBuf = storageTyped(res.visible, 'uint', res.visible.count)
@@ -363,7 +365,11 @@ export function createSectionCull(res: CullResources, u: CullUniforms, sorted?: 
               .toVar()
             if (seenBuf) {
               // drawn by step 1 already?
-              inside.assign(inSight.mul(uint(1).sub(seenBuf.element(section))))
+              const seen = node(seenBuf.element(section)).toVar()
+              If(inSight.add(seen).equal(uint(0)), () => {
+                atomicAdd(argsBuf.element(uint(ARG_HIDDEN)), itemCount)
+              })
+              inside.assign(inSight.mul(uint(1).sub(seen)))
               seenBuf.element(section).assign(inSight)
             } else {
               inside.assign(inSight)
@@ -439,7 +445,7 @@ export function createSectionCull(res: CullResources, u: CullUniforms, sorted?: 
 }
 
 /**
- * Finalize node; dispatch with `renderer.compute(node, FINALIZE_THREADS)` after the cull. The second step of a frame (`DepthCull`) uses
+ * Finalize node, one workgroup, after the cull. The second step of a frame (`DepthCull`) uses
  * the same list and arguments again and adds to the first one's visible count.
  */
 export function createCullFinalize(res: Pick<CullResources, 'visible' | 'args'>, secondStep = false) {
@@ -456,8 +462,12 @@ export function createCullFinalize(res: Pick<CullResources, 'visible' | 'args'>,
         .div(uint(DRAW_CHUNK_QUADS))
         .toVar()
       atomicStore(argsBuf.element(uint(ARG_INSTANCE_COUNT)), chunks)
-      if (secondStep) atomicAdd(argsBuf.element(uint(ARG_LAST_VISIBLE)), count)
-      else atomicStore(argsBuf.element(uint(ARG_LAST_VISIBLE)), count)
+      if (secondStep) {
+        atomicAdd(argsBuf.element(uint(ARG_LAST_VISIBLE)), count)
+      } else {
+        atomicStore(argsBuf.element(uint(ARG_LAST_VISIBLE)), count)
+        atomicStore(argsBuf.element(uint(ARG_HIDDEN)), uint(0))
+      }
       atomicStore(argsBuf.element(uint(ARG_COUNTER)), uint(0))
       shared.element(uint(0)).assign(count)
       shared.element(uint(1)).assign(chunks.mul(uint(DRAW_CHUNK_QUADS)))
@@ -470,8 +480,6 @@ export function createCullFinalize(res: Pick<CullResources, 'visible' | 'args'>,
     })
   })().computeKernel([FINALIZE_WORKGROUP_SIZE, 1, 1])
 }
-
-export const FINALIZE_THREADS = FINALIZE_WORKGROUP_SIZE
 
 /** Extracts the 6 camera-relative frustum planes into the storage buffer. */
 const _frustum = new THREE.Frustum()

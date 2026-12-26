@@ -253,6 +253,9 @@ class WebGPUBackend implements GraphicsBackend {
         'Smart Cull': this.worldRenderer?.isSmartCullEnabled()
           ? `${dr.occlusion.visitedSections} sections in sight, rebuild ${dr.occlusion.lastRebuildMs.toFixed(2)} ms`
           : 'off',
+        'Behind blocks': dr.depthCullGate.isActive(dr.depthCulling)
+          ? `${(dr.depthCullGate.hidden / 1000).toFixed(0)}k faces left out`
+          : `off (${dr.depthCulling})`,
         'Geo Memory': `${(dr.gpuBytes / 1024 / 1024).toFixed(0)} MB`
       }
     }

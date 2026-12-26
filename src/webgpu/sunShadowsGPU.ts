@@ -13,7 +13,7 @@ import { SmoothTimeOfDay } from '../three/smoothTimeOfDay'
 import { computeShadowFrame, shadowNeedsRerender, sunDirectionFromTime, sunShadowStrength, type ShadowRerenderState } from '../three/sunShadowMath'
 import type { BlockEffectsGPU } from './blockEffectsGPU'
 import { createCullUniforms, setFrustumPlanes } from './cullCompute'
-import type { WorldPass, WorldPassShared } from './worldPass'
+import { runCompute, type WorldPass, type WorldPassShared } from './worldPass'
 
 /** The light frame is computed relative to this grid: it moves rarely, and float32 never holds a world coordinate. */
 const ORIGIN_GRID_SECTIONS = 16
@@ -42,6 +42,7 @@ export class SunShadowsGPU {
   private readonly mapMatrix = new THREE.Matrix4()
   private readonly mapOrigin = new THREE.Vector3()
   private readonly tmp = new THREE.Matrix4()
+  private readonly computeList: THREE.ComputeNode[] = []
   private resources: MapResources | undefined
   private last: ShadowRerenderState | undefined
 
@@ -143,7 +144,8 @@ export class SunShadowsGPU {
     )
 
     for (const pass of passes) pass.prepare(false)
-    for (const pass of passes) pass.cullAndFinalize()
+    for (const pass of passes) pass.cullAndFinalize(this.computeList)
+    runCompute(renderer, this.computeList)
     const previousTarget = renderer.getRenderTarget()
     const previousAutoClear = renderer.autoClear
     renderer.autoClear = true
