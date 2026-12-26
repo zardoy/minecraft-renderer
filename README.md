@@ -47,6 +47,8 @@ The WebGPU numbers include its default effects (waving plants, warm colours, sun
 
 **Browsers:** Chrome and Edge 113+, Safari 26+ (macOS and iOS). Tested on Chrome (macOS) and Safari (iOS 26).
 
+**Automatic settings** (both renderers): the resolution goes down while the graphics card cannot keep 50 FPS and back up when it can. On WebGPU the measured GPU time decides whether it really is the graphics card. *Auto smoothness* (experimental, off by default) caps the frame rate at 60 and lowers the render distance while the game stutters. Effects are never switched automatically, because Safari compiles shaders while the picture stands still.
+
 **Not on WebGPU yet:** fireworks, waypoints, videos and images in the world, the fade-in of new chunks, menu background and VR. See-through faces are sorted per 16x16x16 section, not inside one.
 
 ### Browser support

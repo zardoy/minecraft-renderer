@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { AppViewer } from './appViewer'
 import type { GraphicsBackend, GraphicsBackendLoader } from './types'
+import { deepPrepareForTransfer, restoreTransferred } from '../lib/workerProxy'
 
 // these load the block atlases and the default skin on import; nothing here needs them
 vi.mock('../resourcesManager', () => ({ ResourcesManager: class {} }))
@@ -55,5 +56,26 @@ describe('AppViewer.loadBackend', () => {
     await load
     expect(viewer.backend).toBeUndefined()
     expect(late.backend.disconnect).toHaveBeenCalledOnce()
+  })
+})
+
+describe('AppViewer.config', () => {
+  it('sends later changes to a renderer in a worker', async () => {
+    const viewer = new AppViewer({ config: { menuBackground: { panorama: true } as any } }, {} as any)
+    const { port1, port2 } = new MessageChannel()
+    port1.start()
+    port2.start()
+    // what the page hands to the worker, and what the worker makes of it
+    const sent = structuredClone(deepPrepareForTransfer({ config: viewer.config }, port1 as unknown as Worker))
+    const { config } = restoreTransferred(sent, [], port2 as unknown as Worker)
+    expect(config).toMatchObject({ maxPixelRatio: 2, adaptiveResolution: true, menuBackground: { panorama: true } })
+
+    viewer.config.fpsLimit = 30
+    viewer.config.adaptiveResolution = false
+    await vi.waitFor(() => expect(config).toMatchObject({ fpsLimit: 30, adaptiveResolution: false }))
+    viewer.config.fpsLimit = undefined
+    await vi.waitFor(() => expect(config.fpsLimit).toBeUndefined())
+    port1.close()
+    port2.close()
   })
 })

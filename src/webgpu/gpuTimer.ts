@@ -58,6 +58,13 @@ export class GpuTimer {
     return { cullMs, worldMs, overlayMs, frames }
   }
 
+  /** GPU time of a whole frame, ms: null until the first result is in, undefined = can't be measured here. */
+  frameMs(): number | null | undefined {
+    if (!this.supported) return undefined
+    const timings = this.request()
+    return timings ? timings.cullMs + timings.worldMs + timings.overlayMs : null
+  }
+
   /** Before the frame's first pass. */
   beginFrame(now = performance.now()): void {
     if (!this.supported) return

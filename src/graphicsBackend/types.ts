@@ -76,7 +76,7 @@ export interface NonReactiveState {
     chunksLoadedCount: number
     chunksTotalNumber: number
     chunksFullInfo: string
-    /** Auto smoothness / Auto resolution state, one line for the advanced stats (see DocumentRenderer.pacingStatusText) */
+    /** Auto smoothness / Auto resolution state, one line for the advanced stats (see three/frameTuning.ts) */
     pacingInfo: string
     allChunksLoaded?: boolean
   }

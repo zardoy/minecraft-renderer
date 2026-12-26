@@ -10,7 +10,7 @@
  */
 
 import { Vec3 } from 'vec3'
-import { proxy } from 'valtio'
+import { proxy, ref } from 'valtio'
 import { subscribeKey } from 'valtio/utils'
 import type {
   GraphicsBackend,
@@ -95,10 +95,14 @@ export class AppViewer {
     options: AppViewerOptions = {},
     public resourcesManager: ResourcesManager = new ResourcesManager()
   ) {
-    this.config = {
+    const { menuBackground } = options.config ?? {}
+    // reactive: this is how later changes (frame limit, resolution, ...) reach a renderer in a worker
+    this.config = proxy({
       ...defaultGraphicsBackendConfig,
-      ...options.config
-    }
+      ...options.config,
+      // may hold a resources manager
+      menuBackground: menuBackground && ref(menuBackground)
+    })
     this.menuBackgroundOptions = {
       ...options.config?.menuBackground,
       ...options.menuBackground

@@ -17,6 +17,8 @@ import type { UpdateCameraOptions } from '../graphicsBackend/types'
 import type { FeedChunkPacketPayload } from '../worldView/types'
 import { setSectionTraceEnabled } from '../lib/sectionTrace'
 import { getEffectMethods } from '../three/effectMethods'
+import { FrameTuning, startWorldTuning } from '../three/frameTuning'
+import { detectGpuRenderer, detectGpuRendererInWorker, isWeakMobileGpu } from '../graphicsBackend/gpuTier'
 import { DocumentRendererGPU } from './documentRendererGPU'
 import { detectWebGpuSupport } from './capabilities'
 import { cutoutTilesOfAtlas } from './cutoutTiles'
@@ -114,6 +116,13 @@ class WebGPUBackend implements GraphicsBackend {
   private methods: ReturnType<typeof createBackendMethods> | undefined
   private stats: FrameStatsPanel | undefined
   private sizeChanged = false
+  /** Frame limit, Auto resolution, Auto smoothness: the same as on WebGL. */
+  private readonly tuning = new FrameTuning(() => this.initOptions.config)
+  private stopTuning: (() => void) | undefined
+  /** The screen's, as of the last `applySize`. */
+  private devicePixelRatio = 1
+  /** What the canvas has now. */
+  private pixelRatio = 0
   private rendering = true
   private frameRequest: number | undefined
 
@@ -122,25 +131,41 @@ class WebGPUBackend implements GraphicsBackend {
     private readonly host: WebGPUBackendHost = createPageHost()
   ) {}
 
+  private wantedPixelRatio(): number {
+    return this.tuning.pixelRatio(this.tuning.basePixelRatio(this.devicePixelRatio))
+  }
+
   private applySize(): void {
     const { width, height, pixelRatio } = this.host.getSize()
     this.sizeChanged = false
-    this.documentRenderer?.setSize(width, height, Math.min(pixelRatio || 1, 2))
+    this.devicePixelRatio = pixelRatio || 1
+    this.pixelRatio = this.wantedPixelRatio()
+    this.documentRenderer?.setSize(width, height, this.pixelRatio)
   }
 
-  private readonly tick = (): void => {
+  private readonly tick = (now: number): void => {
     this.frameRequest = requestAnimationFrame(this.tick)
     const { statsVisible } = this.initOptions.config
     if (statsVisible !== undefined) this.stats?.setVisibility(statsVisible)
-    if (!this.rendering || !this.worldRenderer?.active) return
+    if (!this.rendering || !this.worldRenderer?.active) {
+      this.tuning.skipFrame()
+      return
+    }
+    if (!this.tuning.shouldRender(now)) return
+    this.tuning.beginFrame(performance.now())
     this.stats?.markStart()
     // a new size clears the canvas: right before the draw, so that the empty canvas is never shown
-    if (this.sizeChanged) this.applySize()
+    if (this.sizeChanged || this.wantedPixelRatio() !== this.pixelRatio) this.applySize()
     // entity movement and damage tints run on the global tween group (the WebGL backend updates it the same way)
     tween.update()
     this.worldRenderer.render()
     this.stats?.markEnd()
+    // a changed pixel ratio is picked up by the next frame
+    this.tuning.endFrame(performance.now(), this.tuning.basePixelRatio(this.devicePixelRatio))
   }
+
+  /** What the automatic settings do now, for the debug screen. */
+  private readonly tuningStatus = (): string => this.tuning.statusText(this.pixelRatio)
 
   get backendMethods() {
     return this.methods
@@ -179,6 +204,9 @@ class WebGPUBackend implements GraphicsBackend {
       cutoutTiles: cutoutTilesOfAtlas(resources.blocksAtlasImage),
       initialCapacityFaces: estimateFaces(viewDistance)
     })
+    if (isWeakMobileGpu(typeof document === 'undefined' ? detectGpuRendererInWorker() : detectGpuRenderer())) this.tuning.startBelowFullResolution()
+    const { gpuTimer } = this.documentRenderer
+    this.tuning.gpuMs = () => gpuTimer.frameMs()
     this.applySize()
     this.host.onResize = () => {
       this.sizeChanged = true
@@ -187,6 +215,7 @@ class WebGPUBackend implements GraphicsBackend {
     // WorldRendererCommon connects itself to the world view and owns the mesher workers
     this.worldRenderer = new WorldRendererWebGPU(this.documentRenderer, this.initOptions, options)
     this.methods = createBackendMethods(this.worldRenderer)
+    this.stopTuning = startWorldTuning(this.tuning, this.worldRenderer, options, this.tuningStatus, () => (this.initOptions.config.statsVisible ?? 0) > 1)
     ;(globalThis as any).world = this.worldRenderer
     await this.worldRenderer.worldReadyPromise
 
@@ -220,6 +249,7 @@ class WebGPUBackend implements GraphicsBackend {
         'GPU quads': `${(s.visibleQuads / 1e3).toFixed(0)}k / ${(s.usedQuads / 1e3).toFixed(0)}k, blend ${(s.visibleBlendQuads / 1e3).toFixed(0)}k / ${(s.usedBlendQuads / 1e3).toFixed(0)}k`,
         'GPU frame CPU': `${s.cpuFrameMs.toFixed(2)} ms${s.uploadsPending ? ' (uploading)' : ''}`,
         'GPU time': gpuTime,
+        Auto: this.tuningStatus(),
         'Smart Cull': this.worldRenderer?.isSmartCullEnabled()
           ? `${dr.occlusion.visitedSections} sections in sight, rebuild ${dr.occlusion.lastRebuildMs.toFixed(2)} ms`
           : 'off',
@@ -231,6 +261,8 @@ class WebGPUBackend implements GraphicsBackend {
   disconnect(): void {
     if (this.frameRequest !== undefined) cancelAnimationFrame(this.frameRequest)
     this.frameRequest = undefined
+    this.stopTuning?.()
+    this.stopTuning = undefined
     this.worldRenderer?.destroy()
     this.worldRenderer = undefined
     this.methods = undefined

@@ -24,6 +24,21 @@ export function detectGpuRenderer(): string | undefined {
   return cachedRenderer ?? undefined
 }
 
+/** The same in a worker, from an OffscreenCanvas; undefined where workers have no WebGL. Not cached: ask once. */
+export function detectGpuRendererInWorker(): string | undefined {
+  if (typeof OffscreenCanvas === 'undefined') return undefined
+  try {
+    const canvas = new OffscreenCanvas(1, 1)
+    const gl = (canvas.getContext('webgl2') ?? canvas.getContext('webgl')) as WebGLRenderingContext | null
+    if (!gl) return undefined
+    const renderer = readGpuRenderer(gl)
+    gl.getExtension('WEBGL_lose_context')?.loseContext()
+    return renderer
+  } catch {
+    return undefined
+  }
+}
+
 /** Renderer string of an existing context (unmasked when the browser allows it): works in a worker too. */
 export function readGpuRenderer(gl: WebGLRenderingContext | WebGL2RenderingContext): string | undefined {
   try {
