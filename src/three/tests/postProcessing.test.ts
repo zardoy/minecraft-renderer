@@ -80,7 +80,7 @@ describe('pass sequence', () => {
     expect(calls).toEqual(['target 100x100', 'target 100x100', 'draw final', 'canvas', 'draw fxaa'])
   })
 
-  it('bloom: half and quarter resolution blur, composite, then the hand draws on top with cleared depth', () => {
+  it('bloom: blur at 1/4, 1/8 and 1/16 of the resolution, composite, then the hand draws on top with cleared depth', () => {
     const post = new PostProcessing()
     const { renderer, calls } = fakeRenderer(100, 60)
     post.begin(renderer, settings({ bloom: true }))
@@ -90,15 +90,23 @@ describe('pass sequence', () => {
       'target 100x60',
       'target 50x30',
       'draw bloomPrefilter',
-      'target 50x30',
-      'draw blur',
-      'target 50x30',
-      'draw blur',
       'target 25x15',
       'draw downsample',
       'target 25x15',
       'draw blur',
       'target 25x15',
+      'draw blur',
+      'target 13x8',
+      'draw downsample',
+      'target 13x8',
+      'draw blur',
+      'target 13x8',
+      'draw blur',
+      'target 7x4',
+      'draw downsample',
+      'target 7x4',
+      'draw blur',
+      'target 7x4',
       'draw blur',
       'target 100x60',
       'draw composite',

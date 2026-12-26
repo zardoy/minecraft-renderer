@@ -12,7 +12,15 @@ import * as THREE from 'three/webgpu'
 import { Fn, clamp, dot, exp, float, length, max, mix, select, smoothstep, step, texture, textureSize, uniform, uv, vec2, vec3, vec4 } from 'three/tsl'
 import { fxaa } from 'three/examples/jsm/tsl/display/FXAANode.js'
 
-import { BLOOM_INTENSITY, MOTION_BLUR_SHUTTER, PostFrameState, usesPostProcessing, type PostEffectSettings, type PostFrameInfo } from '../three/postFrame'
+import {
+  BLOOM_INTENSITY,
+  BLOOM_LEVELS,
+  MOTION_BLUR_SHUTTER,
+  PostFrameState,
+  usesPostProcessing,
+  type PostEffectSettings,
+  type PostFrameInfo
+} from '../three/postFrame'
 import { EMISSION_SCALE } from '../three/shaders/blockEmissionGlsl'
 import { GOD_RAYS_SAMPLES, MOTION_BLUR_SAMPLES } from '../three/shaders/postEffectsGlsl'
 import { pixelNoise } from './shaders/blockEffectsNode'
@@ -30,8 +38,10 @@ const createTargets = () => {
     scene,
     world: colorTarget(true),
     final: colorTarget(),
-    half: [colorTarget(), colorTarget()] as const,
-    quarter: [colorTarget(), colorTarget()] as const,
+    /** The glowing pixels at half resolution, not blurred. */
+    glow: colorTarget(),
+    /** The blurred result and a scratch target per level, each half the size of the one before. */
+    bloom: BLOOM_LEVELS.map(() => [colorTarget(), colorTarget()] as const),
     rays: colorTarget()
   }
 }
@@ -153,7 +163,9 @@ const composite = (t: Targets, u: Uniforms, parts: CompositeParts) =>
       color.assign(read(t.scene, at).rgb)
     }
     if (parts.bloom) {
-      const glow = read(t.half[0], at).rgb.mul(0.85).add(read(t.quarter[0], at).rgb).mul(BLOOM_INTENSITY).toVar()
+      let sum: any = vec3(0)
+      for (const [i, weight] of BLOOM_LEVELS.entries()) sum = sum.add(read(t.bloom[i]![0], at).rgb.mul(weight))
+      const glow = sum.mul(BLOOM_INTENSITY).toVar()
       // keep the glow colourful instead of washing out to white
       color.addAssign(mix(vec3(dot(glow, vec3(...LUMA))), glow, 1.2))
       // soft shoulder on the brightest channel: highlights roll off but keep their hue and texture
@@ -224,13 +236,12 @@ export class PostProcessingGPU {
     if (!settings.bloom && !sun && !blurMatrix) return
 
     if (settings.bloom) {
-      const { scene, half, quarter } = targets
-      this.draw('bloomSource', half[0], () => bloomSource(scene))
-      this.draw('blurHalfX', half[1], () => blur(half[0], 1, 0))
-      this.draw('blurHalfY', half[0], () => blur(half[1], 0, 1))
-      this.draw('downsample', quarter[0], () => downsample(half[0]))
-      this.draw('blurQuarterX', quarter[1], () => blur(quarter[0], 1, 0))
-      this.draw('blurQuarterY', quarter[0], () => blur(quarter[1], 0, 1))
+      this.draw('bloomSource', targets.glow, () => bloomSource(targets.scene))
+      for (const [i, [level, scratch]] of targets.bloom.entries()) {
+        this.draw(`bloom ${i}`, level, () => downsample(i === 0 ? targets.glow : targets.bloom[i - 1]![0]))
+        this.draw(`bloom ${i} blur x`, scratch, () => blur(level, 1, 0))
+        this.draw(`bloom ${i} blur y`, level, () => blur(scratch, 0, 1))
+      }
     }
     if (sun) {
       u.sunUv.value.set(sun.x * 0.5 + 0.5, 0.5 - sun.y * 0.5)
@@ -271,7 +282,7 @@ export class PostProcessingGPU {
     const { targets } = this
     if (targets) {
       targets.scene.depthTexture?.dispose()
-      for (const target of Object.values(targets).flat()) target.dispose()
+      for (const target of Object.values(targets).flat(2)) target.dispose()
     }
     for (const quad of this.quads.values()) (quad.material as THREE.Material).dispose()
     this.quads.clear()
@@ -283,8 +294,8 @@ export class PostProcessingGPU {
   private resize(t: Targets, width: number, height: number): void {
     const fit = (target: THREE.RenderTarget, scale: number) => target.setSize(Math.max(1, Math.ceil(width / scale)), Math.max(1, Math.ceil(height / scale)))
     for (const target of [t.scene, t.world, t.final]) fit(target, 1)
-    for (const target of [...t.half, t.rays]) fit(target, 2)
-    for (const target of t.quarter) fit(target, 4)
+    for (const target of [t.glow, t.rays]) fit(target, 2)
+    for (const [i, pair] of t.bloom.entries()) for (const target of pair) fit(target, 2 ** (i + 2))
   }
 
   private draw(name: string, target: THREE.RenderTarget | null, createOutput: () => any): void {

@@ -77,6 +77,12 @@ const MAX_BLUR_MOVE = 4
 /** Fraction of the per-frame camera motion that smears (a 180° shutter). */
 export const MOTION_BLUR_SHUTTER = 0.5
 export const BLOOM_INTENSITY = 0.75
+/**
+ * How much of the glow comes from each blurred copy of the glowing pixels: at 1/4, 1/8 and 1/16 of the resolution. The blur has the same few
+ * texels at every size, so each copy reaches twice as far as the one before. The glow used to come from 1/2 and 1/4: it ended after a few
+ * pixels, which looked like an outline, and the blur at 1/2 filled more pixels than all of these together.
+ */
+export const BLOOM_LEVELS = [0.55, 0.65, 0.8] as const
 
 /** Sun on screen in clip space (-1..1, y up). */
 export type SunOnScreen = { x: number; y: number; strength: number }

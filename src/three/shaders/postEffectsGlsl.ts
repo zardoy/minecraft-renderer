@@ -1,3 +1,4 @@
+import { BLOOM_LEVELS } from '../postFrame'
 import { EMISSION_SCALE } from './blockEmissionGlsl'
 
 /**
@@ -127,8 +128,7 @@ uniform float blurScale;
 #endif
 
 #ifdef BLOOM
-uniform sampler2D tBloomHalf;
-uniform sampler2D tBloomQuarter;
+uniform sampler2D tBloom[${BLOOM_LEVELS.length}];
 uniform float bloomIntensity;
 #endif
 
@@ -168,7 +168,7 @@ void main() {
 #endif
 
 #ifdef BLOOM
-    vec3 glow = bloomIntensity * (0.85 * texture(tBloomHalf, uv).rgb + 1.0 * texture(tBloomQuarter, uv).rgb);
+    vec3 glow = bloomIntensity * (${BLOOM_LEVELS.map((weight, i) => `${weight.toFixed(3)} * texture(tBloom[${i}], uv).rgb`).join(' + ')});
     // keep the glow colourful and warm instead of washing out to white
     float glowLuma = dot(glow, vec3(0.2126, 0.7152, 0.0722));
     glow = mix(vec3(glowLuma), glow, 1.2);

@@ -3,6 +3,7 @@ import { FXAAShader } from 'three/examples/jsm/shaders/FXAAShader.js'
 import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js'
 import {
   BLOOM_INTENSITY,
+  BLOOM_LEVELS,
   MOTION_BLUR_SHUTTER,
   POST_EFFECTS_OFF,
   PostFrameState,
@@ -83,8 +84,10 @@ export class PostProcessing {
   private scene?: THREE.WebGLRenderTarget
   private world?: THREE.WebGLRenderTarget
   private final?: THREE.WebGLRenderTarget
-  private bloomHalf?: [THREE.WebGLRenderTarget, THREE.WebGLRenderTarget]
-  private bloomQuarter?: [THREE.WebGLRenderTarget, THREE.WebGLRenderTarget]
+  /** The glowing pixels at half resolution, not blurred. */
+  private glow?: THREE.WebGLRenderTarget
+  /** The blurred result and a scratch target per level, each half the size of the one before. */
+  private bloom?: Array<[THREE.WebGLRenderTarget, THREE.WebGLRenderTarget]>
   private rays?: THREE.WebGLRenderTarget
   private readonly materials = new Map<string, PassMaterial>()
   private quad?: FullScreenQuad
@@ -131,8 +134,7 @@ export class PostProcessing {
       projectionScale: { value: new THREE.Vector2() },
       logFar: { value: 1 },
       blurScale: { value: MOTION_BLUR_SHUTTER },
-      tBloomHalf: { value: null },
-      tBloomQuarter: { value: null },
+      tBloom: { value: [] as THREE.Texture[] },
       bloomIntensity: { value: BLOOM_INTENSITY },
       tRays: { value: null },
       raysColor: { value: new THREE.Color() }
@@ -153,10 +155,7 @@ export class PostProcessing {
       this.renderRays(renderer, rays.x * 0.5 + 0.5, rays.y * 0.5 + 0.5)
       this.frameState.raysColor(frame, rays, u.raysColor!.value)
     }
-    if (s.bloom) {
-      u.tBloomHalf!.value = this.bloomHalf![0].texture
-      u.tBloomQuarter!.value = this.bloomQuarter![0].texture
-    }
+    if (s.bloom) u.tBloom!.value = this.bloom!.map(([level]) => level.texture)
     u.tRays!.value = this.rays?.texture ?? null
 
     this.drawPass(renderer, composite, world)
@@ -193,7 +192,8 @@ export class PostProcessing {
   dispose(): void {
     for (const target of this.targets()) target.dispose()
     this.scene = this.world = this.final = this.rays = undefined
-    this.bloomHalf = this.bloomQuarter = undefined
+    this.glow = undefined
+    this.bloom = undefined
     for (const material of this.materials.values()) material.dispose()
     this.materials.clear()
     this.quad?.dispose()
@@ -203,9 +203,7 @@ export class PostProcessing {
   }
 
   private targets(): THREE.WebGLRenderTarget[] {
-    return [this.scene, this.world, this.final, this.rays, ...(this.bloomHalf ?? []), ...(this.bloomQuarter ?? [])].filter(
-      (t): t is THREE.WebGLRenderTarget => !!t
-    )
+    return [this.scene, this.world, this.final, this.rays, this.glow, ...(this.bloom ?? []).flat()].filter((t): t is THREE.WebGLRenderTarget => !!t)
   }
 
   private resize(width: number, height: number): void {
@@ -216,26 +214,22 @@ export class PostProcessing {
       this.scene.texture.name = 'postScene'
     }
     if (usesFinalPass(s) && s.antialiasing === 'fxaa') this.final ??= colorTarget(width, height)
-    if (s.bloom) {
-      this.bloomHalf ??= [colorTarget(1, 1), colorTarget(1, 1)]
-      this.bloomQuarter ??= [colorTarget(1, 1), colorTarget(1, 1)]
-    }
+    if (s.bloom) this.glow ??= colorTarget(1, 1)
+    if (s.bloom) this.bloom ??= BLOOM_LEVELS.map(() => [colorTarget(1, 1), colorTarget(1, 1)])
     if (s.godRays) this.rays ??= colorTarget(1, 1)
-    const half = (v: number) => Math.max(1, Math.ceil(v / 2))
-    const quarter = (v: number) => Math.max(1, Math.ceil(v / 4))
     const fit = (target: THREE.WebGLRenderTarget | undefined, w: number, h: number) => {
       if (target && (target.width !== w || target.height !== h)) target.setSize(w, h)
     }
     for (const target of [this.scene, this.final]) fit(target, width, height)
-    for (const target of this.bloomHalf ?? []) fit(target, half(width), half(height))
-    for (const target of this.bloomQuarter ?? []) fit(target, quarter(width), quarter(height))
-    fit(this.rays, half(width), half(height))
+    const part = (v: number, divisor: number) => Math.max(1, Math.ceil(v / divisor))
+    for (const [i, pair] of (this.bloom ?? []).entries()) {
+      for (const target of pair) fit(target, part(width, 2 ** (i + 2)), part(height, 2 ** (i + 2)))
+    }
+    for (const target of [this.glow, this.rays]) fit(target, part(width, 2), part(height, 2))
   }
 
   private renderBloom(renderer: THREE.WebGLRenderer): void {
     const scene = this.scene!
-    const [halfA, halfB] = this.bloomHalf!
-    const [quarterA, quarterB] = this.bloomQuarter!
     const prefilter = this.material('bloomPrefilter', BLOOM_PREFILTER_FRAGMENT, {
       tScene: { value: null },
       tDepth: { value: null },
@@ -244,13 +238,16 @@ export class PostProcessing {
     prefilter.uniforms.tScene!.value = scene.texture
     prefilter.uniforms.tDepth!.value = scene.depthTexture
     prefilter.uniforms.sceneTexel!.value.set(1 / scene.width, 1 / scene.height)
-    this.drawPass(renderer, prefilter, halfA)
-    this.blur(renderer, halfA, halfB)
     const down = this.material('downsample', DOWNSAMPLE_FRAGMENT, { tSource: { value: null }, sourceTexel: { value: new THREE.Vector2() } })
-    down.uniforms.tSource!.value = halfA.texture
-    down.uniforms.sourceTexel!.value.set(1 / halfA.width, 1 / halfA.height)
-    this.drawPass(renderer, down, quarterA)
-    this.blur(renderer, quarterA, quarterB)
+    this.drawPass(renderer, prefilter, this.glow!)
+    let previous = this.glow!
+    for (const [level, scratch] of this.bloom!) {
+      down.uniforms.tSource!.value = previous.texture
+      down.uniforms.sourceTexel!.value.set(1 / previous.width, 1 / previous.height)
+      this.drawPass(renderer, down, level)
+      this.blur(renderer, level, scratch)
+      previous = level
+    }
   }
 
   /** Separable blur of `target` in place (via `scratch`). */
