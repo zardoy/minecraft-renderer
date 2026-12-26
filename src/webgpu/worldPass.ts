@@ -22,7 +22,8 @@ import {
   createSeenSections,
   type CullResources,
   type CullUniforms,
-  type DepthCull
+  type DepthCull,
+  type FadeCull
 } from './cullCompute'
 import type { DepthPyramid } from './depthPyramid'
 
@@ -60,6 +61,8 @@ export type WorldPassOptions = {
   sorted?: boolean
   /** Can leave out sections behind nearer blocks, see `cullKnown` / `cullRest`. */
   depthCull?: Pick<DepthCull, 'pyramid' | 'margin'>
+  /** Without the sections that are still fading in, or only those. */
+  fade?: FadeCull
 }
 
 /** The compute nodes of one cull: one dispatch over all sections, two for a sorted pass with `bucketStarts` between them. */
@@ -107,7 +110,9 @@ export class WorldPass<S extends WorldStream> {
     private readonly createMaterial: (stream: S, visible: THREE.StorageBufferAttribute) => THREE.NodeMaterial,
     /** The stream's own storage attributes, for release after growth. */
     private readonly streamAttributes: (stream: S) => THREE.BufferAttribute[],
-    private readonly options: WorldPassOptions = {}
+    private readonly options: WorldPassOptions = {},
+    /** The pass of the same stream that draws what this one leaves out (`FadeCull`); prepared before this one, its visible list serves both. */
+    private readonly other?: WorldPass<S>
   ) {
     if (options.depthCull && !options.sorted) this.seen = createSeenSections(stream.sectionMeta.count)
     if (options.sorted) {
@@ -130,7 +135,7 @@ export class WorldPass<S extends WorldStream> {
   }
 
   private rebuild(): void {
-    const visible = createVisibleList(this.stream.capacity)
+    const visible = this.other?.visible ?? createVisibleList(this.stream.capacity, this.options.fade ? 2 : 1)
     const previousSteps = [this.whole, this.known, this.rest]
     const previousBound = this.bound
 
@@ -162,13 +167,14 @@ export class WorldPass<S extends WorldStream> {
 
   private createStep(resources: CullResources, depth?: DepthCull): CullStep {
     const { buckets } = this
+    const { fade } = this.options
     const { cullUniforms } = this.shared
-    const finalize = createCullFinalize(resources, depth?.phase === 'rest')
+    const finalize = createCullFinalize(resources, { secondStep: depth?.phase === 'rest', fromEnd: fade?.only })
     setWorkgroups(finalize, 1)
     return {
       culls: buckets
-        ? (['count', 'write'] as const).map(phase => createSectionCull(resources, cullUniforms, { buckets, phase }, depth))
-        : [createSectionCull(resources, cullUniforms, undefined, depth)],
+        ? (['count', 'write'] as const).map(phase => createSectionCull(resources, cullUniforms, { sorted: { buckets, phase }, depth, fade }))
+        : [createSectionCull(resources, cullUniforms, { depth, fade })],
       finalize
     }
   }

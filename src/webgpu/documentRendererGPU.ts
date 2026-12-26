@@ -29,6 +29,7 @@ import { OcclusionGrid } from '../lib/occlusionGrid'
 import { SKY_PLANE_RENDER_ORDER } from '../three/skyboxRenderer'
 import { BlockEffectsGPU } from './blockEffectsGPU'
 import { SunShadowsGPU } from './sunShadowsGPU'
+import { SectionFadeGPU } from './sectionFadeGPU'
 
 export type DocumentRendererGPUOptions = {
   canvas: HTMLCanvasElement | OffscreenCanvas
@@ -104,6 +105,10 @@ export class DocumentRendererGPU {
   private readonly legacyPass: WorldPass<GlobalLegacyBufferGPU>
   private readonly blendPass: WorldPass<GlobalLegacyBufferGPU>
   private readonly passes: Array<WorldPass<any>>
+  /** Opaque sections that are still fading in, blended over the rest; only drawn while there are any. */
+  private readonly fadePasses: Array<WorldPass<any>>
+  readonly fade = new SectionFadeGPU()
+  private fading = false
 
   /** Waving plants, colour grading, ...: what the block shaders do beyond lighting. */
   readonly effects: BlockEffectsGPU
@@ -164,22 +169,26 @@ export class DocumentRendererGPU {
     }
     const quadAttributes = (s: GlobalLegacyBufferGPU) => [s.vertices, s.quadMeta]
 
-    const cubeMaterial = (cutout: boolean, casterMatrix?: THREE.Matrix4) => (stream: GlobalBlockBufferGPU, visible: THREE.StorageBufferAttribute) =>
+    type CubeVariant = Pick<NonNullable<Parameters<typeof createCubeBlockNodeMaterial>[2]>, 'casterMatrix' | 'fade'>
+    const cubeMaterial = (cutout: boolean, variant?: CubeVariant) => (stream: GlobalBlockBufferGPU, visible: THREE.StorageBufferAttribute) =>
       createCubeBlockNodeMaterial({ faceWords: stream.faceWords, visibleFaces: visible, atlas: opts.atlas, tintPalette: opts.tintPalette }, this.cubeUniforms, {
         cutout,
         effects,
-        casterMatrix
+        ...variant
       }).material
     const cubeAttributes = (s: GlobalBlockBufferGPU) => [s.faceWords]
     this.depthPyramid = new DepthPyramid(renderer)
     // models may reach into the next block (flowers with an offset, big custom models), full blocks only need room for rounding
     const cubeDepth = { pyramid: this.depthPyramid, margin: 0.02 }
     const quadDepth = { pyramid: this.depthPyramid, margin: 1 }
-    this.cubePass = new WorldPass('worldCubesGPU', this.blocks, shared, cubeMaterial(false), cubeAttributes, { depthCull: cubeDepth })
+    const { fade } = this
+    const shown = { times: fade, only: false }
+    this.cubePass = new WorldPass('worldCubesGPU', this.blocks, shared, cubeMaterial(false), cubeAttributes, { depthCull: cubeDepth, fade: shown })
     // after the opaque cubes: the grass block's side overlay lies on one of their faces
     this.cutoutCubePass = new WorldPass('worldCutoutCubesGPU', this.cutoutBlocks, shared, cubeMaterial(true), cubeAttributes, {
       renderOrder: 1,
-      depthCull: cubeDepth
+      depthCull: cubeDepth,
+      fade: shown
     })
     this.legacyPass = new WorldPass(
       'worldQuadsGPU',
@@ -187,22 +196,44 @@ export class DocumentRendererGPU {
       shared,
       (stream, visible) => createLegacyBlockNodeMaterial(stream, visible, opts.atlas, this.legacyUniforms, { effects }),
       quadAttributes,
-      { renderOrder: 2, depthCull: quadDepth }
+      { renderOrder: 2, depthCull: quadDepth, fade: shown }
     )
     // blended last, over the depth both opaque passes wrote
     this.blendPass = new WorldPass(
       'worldBlendGPU',
       this.blend,
       shared,
-      (stream, visible) => createLegacyBlockNodeMaterial(stream, visible, opts.atlas, this.blendUniforms, { transparent: true, effects }),
+      (stream, visible) => createLegacyBlockNodeMaterial(stream, visible, opts.atlas, this.blendUniforms, { transparent: true, effects, fade }),
       quadAttributes,
       { renderOrder: 10, sorted: true, depthCull: quadDepth }
     )
     this.passes = [this.cubePass, this.cutoutCubePass, this.legacyPass, this.blendPass]
+    const fadeOptions = (renderOrder: number, depthCull: typeof cubeDepth) => ({ renderOrder, sorted: true, depthCull, fade: { times: fade, only: true } })
+    this.fadePasses = [
+      new WorldPass('fadingCubesGPU', this.blocks, shared, cubeMaterial(false, { fade }), cubeAttributes, fadeOptions(5, cubeDepth), this.cubePass),
+      new WorldPass(
+        'fadingCutoutCubesGPU',
+        this.cutoutBlocks,
+        shared,
+        cubeMaterial(true, { fade }),
+        cubeAttributes,
+        fadeOptions(6, cubeDepth),
+        this.cutoutCubePass
+      ),
+      new WorldPass(
+        'fadingQuadsGPU',
+        this.legacy,
+        shared,
+        (stream, visible) => createLegacyBlockNodeMaterial(stream, visible, opts.atlas, this.legacyUniforms, { effects, fade }),
+        quadAttributes,
+        fadeOptions(7, quadDepth),
+        this.legacyPass
+      )
+    ]
     // the light only sees what casts: no water or glass
     this.sunShadows = new SunShadowsGPU(shared, effects, (casterShared, casterMatrix) => [
-      new WorldPass('shadowCubesGPU', this.blocks, casterShared, cubeMaterial(false, casterMatrix), cubeAttributes),
-      new WorldPass('shadowCutoutCubesGPU', this.cutoutBlocks, casterShared, cubeMaterial(true, casterMatrix), cubeAttributes),
+      new WorldPass('shadowCubesGPU', this.blocks, casterShared, cubeMaterial(false, { casterMatrix }), cubeAttributes),
+      new WorldPass('shadowCutoutCubesGPU', this.cutoutBlocks, casterShared, cubeMaterial(true, { casterMatrix }), cubeAttributes),
       new WorldPass(
         'shadowQuadsGPU',
         this.legacy,
@@ -307,6 +338,12 @@ export class DocumentRendererGPU {
     this.occlusionMasks.needsUpdate = true
   }
 
+  /** Once per frame, before it is drawn. */
+  updateFade(...args: Parameters<SectionFadeGPU['sync']>): void {
+    this.fading = this.fade.sync(...args)
+    for (const pass of this.fadePasses) pass.mesh.visible = this.fading
+  }
+
   setFog(color: THREE.Color | null, near = 1, far = 1000): void {
     for (const u of [this.cubeUniforms, this.legacyUniforms, this.blendUniforms]) {
       u.fogEnabled.value = color ? 1 : 0
@@ -327,6 +364,7 @@ export class DocumentRendererGPU {
 
     let uploadsPending = false
     for (const pass of this.passes) uploadsPending = pass.prepare() || uploadsPending
+    for (const pass of this.fadePasses) pass.prepare(false)
 
     // the camera sits in a container (yaw / pitch / roll) inside the scene: parents first
     this.camera.updateWorldMatrix(true, false)
@@ -340,6 +378,7 @@ export class DocumentRendererGPU {
       this.drawInTwoSteps()
     } else {
       for (const pass of this.passes) pass.cullAndFinalize(this.computeList)
+      if (this.fading) for (const pass of this.fadePasses) pass.cullAndFinalize(this.computeList)
       runCompute(this.renderer, this.computeList)
       this.gpuTimer.enter('world')
       this.renderer.render(this.scene, this.camera)
@@ -386,6 +425,7 @@ export class DocumentRendererGPU {
 
     this.depthPyramid.build()
     for (const pass of passes) pass.cullRest(this.computeList)
+    if (this.fading) for (const pass of this.fadePasses) pass.cullRest(this.computeList)
     runCompute(renderer, this.computeList)
 
     for (const object of objects) object.visible = !isSky(object)
@@ -400,6 +440,7 @@ export class DocumentRendererGPU {
     scene.matrixWorldAutoUpdate = matrixWorldAutoUpdate
     for (const object of objects) object.visible = true
   }
+
   /** After everything drawn this frame, the hand included. */
   endFrame(): void {
     this.gpuTimer.endFrame()
@@ -432,6 +473,7 @@ export class DocumentRendererGPU {
   clearWorld(): void {
     for (const pass of this.passes) pass.stream.clear()
     this.occlusion.clear()
+    this.fade.reset()
   }
 
   get stats(): FrameStats {
@@ -442,7 +484,8 @@ export class DocumentRendererGPU {
     if (this.disposed) return
     this.disposed = true
     this.sunShadows.dispose()
-    for (const pass of this.passes) pass.dispose()
+    for (const pass of [...this.fadePasses, ...this.passes]) pass.dispose()
+    this.fade.dispose(this.renderer)
     this.depthPyramid.dispose()
     this.effects.dispose()
     this.renderer.dispose()

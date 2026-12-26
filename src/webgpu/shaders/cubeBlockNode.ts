@@ -51,7 +51,9 @@ import { storageTyped, ivec2n, node } from './tslCompat'
 import { fogDistanceTsl } from './fogNode'
 import { colorGrade, cubeSkyLight, emissionAlpha, facingSun, leafSway, shadowCoord } from './blockEffectsNode'
 import type { BlockEffectsGPU } from '../blockEffectsGPU'
-import { DRAW_CHUNK_QUADS, VISIBLE_SENTINEL } from '../cullCompute'
+import { DRAW_CHUNK_QUADS, VISIBLE_SENTINEL, listPlace } from '../cullCompute'
+import type { SectionFadeGPU } from '../sectionFadeGPU'
+import { blendFading, fadeIn } from './sectionFadeNode'
 import { DEFAULT_LIGHTMAP_PARAMS, type BlockLightmapParams } from '../../lib/blockEntityLighting'
 
 /** Uniforms mirrored from the GLSL material, exposed for the renderer to drive. */
@@ -138,6 +140,8 @@ export type CubeBlockMaterialOptions = {
   effects?: BlockEffectsGPU
   /** Depth only, seen from the sun: positions relative to the camera's section go through this matrix. */
   casterMatrix?: THREE.Matrix4
+  /** Blends in the sections that are still fading (`FadeCull`). */
+  fade?: SectionFadeGPU
 }
 
 export function createCubeBlockNodeMaterial(
@@ -170,13 +174,15 @@ export function createCubeBlockNodeMaterial(
   /** x: facing the sun, y: sideways distance from the camera. */
   const vShadowFacing = shadows ? vec2(0).toVar('vShadowFacing').toVarying() : undefined
 
+  const vFade = opts.fade && vec4(0).toVar('vFade').toVarying()
+
   material.vertexNode = Fn(() => {
     // one instance = one chunk of the visible list, 4 indexed corners per face
     const listIndex = uint(instanceIndex)
       .mul(uint(DRAW_CHUNK_QUADS))
       .add(uint(vertexIndex).shiftRight(uint(2)))
       .toVar()
-    const listed = visibleBuf.element(listIndex).toVar()
+    const listed = visibleBuf.element(listPlace(res.visibleFaces, listIndex, !!opts.fade)).toVar()
     const live = listed.notEqual(uint(VISIBLE_SENTINEL)).toVar()
     const w = faceWordsBuf.element(select(live, listed, uint(0))).toVar()
     const w0 = w.x.toVar()
@@ -264,6 +270,10 @@ export function createCubeBlockNodeMaterial(
     }
 
     vFogDepth.assign(fogDistanceTsl(relativePos, u.fogNear))
+    if (opts.fade && vFade) {
+      const columnCenter = sectionBase.add(u.originDelta).sub(u.cameraOriginFrac).xz.add(8)
+      vFade.assign(vec4(facePos.add(blockLocal), opts.fade.visibility({ x: sX, y: sY, z: sZ }, columnCenter)))
+    }
 
     // sentinel (past this frame's visible count): all corners on one point outside the clip volume
     const clip = (casterMatrix ? casterMatrix.mul(vec4(sectionPos, 1)) : cameraProjectionMatrix.mul(modelViewMatrix.mul(vec4(relativePos, 1)))).toVar()
@@ -303,13 +313,14 @@ export function createCubeBlockNodeMaterial(
       out.rgb.assign(mix(out.rgb, u.fogColor, fogFactor))
     })
 
-    return out
+    return vFade ? fadeIn(out, vFade, !!fx?.switches.futuristicReveal) : out
   })()
 
   material.transparent = false
   material.side = casterMatrix ? THREE.DoubleSide : THREE.FrontSide
   material.depthWrite = true
   material.depthTest = true
+  if (opts.fade) blendFading(material)
 
   return { material, uniforms: u }
 }

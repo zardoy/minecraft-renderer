@@ -16,6 +16,7 @@ export type BlockEffectSwitches = {
   readonly colorGrading: boolean
   readonly blockEmission: boolean
   readonly sunShadows: SunShadowsMode
+  readonly futuristicReveal: boolean
 }
 
 const createUniforms = () => ({
@@ -43,7 +44,7 @@ export type BlockEffectUniforms = ReturnType<typeof createUniforms>
 
 export class BlockEffectsGPU {
   readonly uniforms = createUniforms()
-  switches: BlockEffectSwitches = { wavingFoliage: false, colorGrading: false, blockEmission: false, sunShadows: 'off' }
+  switches: BlockEffectSwitches = { wavingFoliage: false, colorGrading: false, blockEmission: false, sunShadows: 'off', futuristicReveal: false }
   /** Changes when the block materials have to be built again. */
   version = 0
   /** One texel per 16 px atlas tile, see `buildTileFlags`. */
@@ -65,7 +66,8 @@ export class BlockEffectsGPU {
       wavingFoliage: config.wavingGrass,
       colorGrading: colorGrading !== 'off',
       blockEmission: config.bloom && !!this.tileFlags,
-      sunShadows: this.shadowMap ? config.sunShadows : 'off'
+      sunShadows: this.shadowMap ? config.sunShadows : 'off',
+      futuristicReveal: config.futuristicReveal
     })
     const u = this.uniforms
     u.swayTime.value = wrapSwayTime(now)

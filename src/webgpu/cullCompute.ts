@@ -47,6 +47,7 @@ import {
 
 import { SECTION_META_STRIDE, RUN_COUNTS_OFFSET, FACE_DIRECTIONS } from './globalBlockBufferGPU'
 import { storageTyped, workgroupArrayTyped, node } from './shaders/tslCompat'
+import type { SectionFadeGPU } from './sectionFadeGPU'
 import { PYRAMID_LENGTH, PYRAMID_SIZE, type DepthPyramid } from './depthPyramid'
 import { OCCLUSION_GRID_SIZE, OCCLUSION_MASK_WORDS, OCCLUSION_MAX_HEIGHT } from '../lib/occlusionGrid'
 
@@ -79,11 +80,15 @@ export function createDrawArgs(): THREE.IndirectStorageBufferAttribute {
   return new THREE.IndirectStorageBufferAttribute(args, 1)
 }
 
-/** The visible list for a stream of `capacity` items, with room for the sentinel tail. */
-export function createVisibleList(capacity: number): THREE.StorageBufferAttribute {
-  const size = Math.max(1, Math.ceil(capacity / DRAW_CHUNK_QUADS)) * DRAW_CHUNK_QUADS
+/** The visible list for a stream of `capacity` items, with room for the sentinel tail; for two draws (`FadeCull`) with room for two. */
+export function createVisibleList(capacity: number, draws = 1): THREE.StorageBufferAttribute {
+  const size = (Math.max(1, Math.ceil(capacity / DRAW_CHUNK_QUADS)) + draws - 1) * DRAW_CHUNK_QUADS
   return new THREE.StorageBufferAttribute(new Uint32Array(size), 1)
 }
+
+/** Where the item with this index in a draw is in the visible list. */
+export const listPlace = (visible: THREE.StorageBufferAttribute, index: any, fromEnd = false): any =>
+  fromEnd ? node(uint(visible.count - 1)).sub(index) : index
 
 /**
  * Shared index buffer: DRAW_CHUNK_QUADS quads of [0,1,2, 2,1,3].
@@ -268,8 +273,16 @@ function behindPyramid(pyramid: DepthPyramid, toClip: any, boxMin: any, boxMax: 
   return hidden
 }
 
+/**
+ * Sections that are still fading in. The opaque draws leave them out; the draw that blends them in takes only them and fills the same
+ * visible list from its end: a section is in one of the two, so both always fit.
+ */
+export type FadeCull = { times: SectionFadeGPU; only: boolean }
+
+export type CullOptions = { sorted?: SortedCull; depth?: DepthCull; fade?: FadeCull }
+
 /** Cull node: one workgroup per section slot. */
-export function createSectionCull(res: CullResources, u: CullUniforms, sorted?: SortedCull, depth?: DepthCull) {
+export function createSectionCull(res: CullResources, u: CullUniforms, { sorted, depth, fade }: CullOptions = {}) {
   const metaBuf = storageTyped(res.sectionMeta, 'int', res.sectionMeta.count * SECTION_META_STRIDE).toReadOnly()
   const visibleBuf = storageTyped(res.visible, 'uint', res.visible.count)
   const argsBuf = storageTyped(res.args, 'uint', ARGS_LENGTH).toAtomic()
@@ -353,6 +366,15 @@ export function createSectionCull(res: CullResources, u: CullUniforms, sorted?: 
           }
         })
 
+        if (fade) {
+          If(inside.equal(uint(1)), () => {
+            const section = { x: metaBuf.element(m), y: metaBuf.element(m.add(int(1))), z: metaBuf.element(m.add(int(2))) }
+            const there = node(fade.times.visibility(section, boxMin.xz.add(8)))
+            If(fade.only ? there.greaterThanEqual(float(1)) : there.lessThan(float(1)), () => {
+              inside.assign(uint(0))
+            })
+          })
+        }
         if (depth?.phase === 'known') {
           If(seenBuf.element(section).equal(uint(0)), () => {
             inside.assign(uint(0))
@@ -437,7 +459,7 @@ export function createSectionCull(res: CullResources, u: CullUniforms, sorted?: 
         const base = node(runBase.element(uint(d))).toVar()
         const source = node(runSource.element(uint(d))).toVar()
         Loop({ start: lane, end: n, type: 'uint', condition: '<', update: CULL_WORKGROUP_SIZE }, ({ i }: { i: any }) => {
-          visibleBuf.element(base.add(i)).assign(source.add(i))
+          visibleBuf.element(listPlace(res.visible, base.add(i), fade?.only)).assign(source.add(i))
         })
       })
     }
@@ -448,7 +470,7 @@ export function createSectionCull(res: CullResources, u: CullUniforms, sorted?: 
  * Finalize node, one workgroup, after the cull. The second step of a frame (`DepthCull`) uses
  * the same list and arguments again and adds to the first one's visible count.
  */
-export function createCullFinalize(res: Pick<CullResources, 'visible' | 'args'>, secondStep = false) {
+export function createCullFinalize(res: Pick<CullResources, 'visible' | 'args'>, { secondStep = false, fromEnd = false } = {}) {
   const visibleBuf = storageTyped(res.visible, 'uint', res.visible.count)
   const argsBuf = storageTyped(res.args, 'uint', ARGS_LENGTH).toAtomic()
   const shared = workgroupArrayTyped('uint', 2)
@@ -476,7 +498,7 @@ export function createCullFinalize(res: Pick<CullResources, 'visible' | 'args'>,
     const count = node(shared.element(uint(0))).toVar()
     const end = node(shared.element(uint(1))).toVar()
     Loop({ start: count.add(lane), end, type: 'uint', condition: '<', update: FINALIZE_WORKGROUP_SIZE }, ({ i }: { i: any }) => {
-      visibleBuf.element(i).assign(uint(VISIBLE_SENTINEL))
+      visibleBuf.element(listPlace(res.visible, i, fromEnd)).assign(uint(VISIBLE_SENTINEL))
     })
   })().computeKernel([FINALIZE_WORKGROUP_SIZE, 1, 1])
 }

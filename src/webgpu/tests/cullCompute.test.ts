@@ -46,9 +46,9 @@ describe('compute nodes', () => {
     const buckets = createDistanceBuckets()
     const nodes = [
       createSectionCull(resources, createCullUniforms()),
-      createSectionCull(resources, createCullUniforms(), { buckets, phase: 'count' }),
+      createSectionCull(resources, createCullUniforms(), { sorted: { buckets, phase: 'count' } }),
       createBucketStarts(buckets),
-      createSectionCull(resources, createCullUniforms(), { buckets, phase: 'write' }),
+      createSectionCull(resources, createCullUniforms(), { sorted: { buckets, phase: 'write' } }),
       createCullFinalize(resources)
     ]
     for (const node of nodes as any[]) {

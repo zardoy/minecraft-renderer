@@ -532,7 +532,8 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
 
   private installSection(key: string, geometry: MesherGeometryOutput): void {
     const [sx, sy, sz] = sectionIndices(key)
-    const { legacy, blend } = this.documentRenderer
+    const { legacy, blend, fade } = this.documentRenderer
+    const wasOnScreen = this.hasSectionOnScreen(key)
 
     this.documentRenderer.occlusion.setSection(sx, sy, sz, geometry.visibilitySet)
 
@@ -542,7 +543,14 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
 
     feedQuadBuffer(legacy, key, quadGeometry(geometry), sx, sy, sz)
     feedQuadBuffer(blend, key, quadGeometry(geometry.blend), sx, sy, sz)
-    if (this.worldRendererConfig.showChunkBorders) this.sectionBorders.set(key, this.hasSectionOnScreen(key))
+
+    const onScreen = this.hasSectionOnScreen(key)
+    const fromBlockChange = this.blockChangedSections.delete(key)
+    if (!onScreen) fade.sectionForgotten(key)
+    // the stone behind a block that was just broken must not fade in over the sky
+    else if (!wasOnScreen && fromBlockChange) fade.sectionShownWithoutFade(key)
+    else if (!wasOnScreen) fade.sectionShown(key)
+    if (this.worldRendererConfig.showChunkBorders) this.sectionBorders.set(key, onScreen)
   }
 
   removeColumn(x: number, z: number, opts?: { preserveClientLight?: boolean }): void {
@@ -551,8 +559,10 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     const sectionHeight = this.getSectionHeight()
     for (let y = this.worldMinYRender; y < this.worldMaxYRender; y += sectionHeight) {
       this.documentRenderer.removeSection(`${x},${y},${z}`)
+      this.documentRenderer.fade.sectionForgotten(`${x},${y},${z}`)
       this.sectionBorders.set(`${x},${y},${z}`, false)
     }
+    this.documentRenderer.fade.columnForgotten(x, z)
     for (const key of [...this.pendingSectionUpdates.keys()]) {
       if (key.startsWith(`${x},`) && key.endsWith(`,${z}`)) this.dropPendingSection(key)
     }
@@ -700,6 +710,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     const { effects, sunShadows } = this.documentRenderer
     sunShadows.setEnabled(config.sunShadows !== 'off')
     effects.sync(config, now, this._sectionOriginRel)
+    this.documentRenderer.updateFade(config, this.worldSizeParams.minY, now)
     const post = this.postEffects
     post.antialiasing = config.antialiasing
     post.bloom = config.bloom

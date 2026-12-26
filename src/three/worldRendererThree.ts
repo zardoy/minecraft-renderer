@@ -62,11 +62,9 @@ import { installFogDistance } from './fogDistance'
 import { BUILTIN_MODULES } from './modules/index'
 import { formatPerformanceFactorsDebug, PerformanceMonitor } from '../performanceMonitor'
 import { ShaderWarmup } from './shaderWarmup'
+import { FUTURISTIC_REVEAL_SECONDS } from './sectionFade'
 
 type SectionKey = string
-
-/** the futuristic reveal: edges first, then the blocks (longer than the plain fade) */
-const FUTURISTIC_REVEAL_SECONDS = 1.4
 
 export class WorldRendererThree extends WorldRendererCommon {
   outputFormat = 'threeJs' as const
