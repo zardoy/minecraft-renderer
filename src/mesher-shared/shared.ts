@@ -62,7 +62,7 @@ export type MesherGeometryOutput = {
   skyLights: any
   blockLights: any
   uvs: any
-  /** Per-section blend geometry (water, lava, stained glass, ice, etc.). */
+  /** Per-section blend geometry (water, stained glass, ice, etc.). */
   blend?: MesherGeometryBucketData
 
   indices: Uint32Array | Uint16Array | number[]

@@ -79,8 +79,7 @@ function findLiquidBeforeBlockIndexSplit(indices: number[]) {
   return null
 }
 
-test('blend emission order: liquid quads precede ice block quads in the index buffer', () => {
-  const world = buildIceOverWaterWorld()
+function meshSection(world: World) {
   const meta = getBlockMeta(VERSION)
   const column = world.getColumn(0, 0)!
   const conversion = convertChunkToWasm(column, VERSION, 0, 0, WORLD_MIN_Y, WORLD_MAX_Y)
@@ -106,10 +105,15 @@ test('blend emission order: liquid quads precede ice block quads in the index bu
     15
   )
 
-  const section = renderWasmOutputToGeometry(wasmResult, VERSION, `0,${SECTION_Y},0`, { x: 8, y: 8, z: 8 }, world, {
+  return renderWasmOutputToGeometry(wasmResult, VERSION, `0,${SECTION_Y},0`, { x: 8, y: 8, z: 8 }, world, {
     sectionHeight: 16,
     shaderCubes: false
   })
+}
+
+test('blend emission order: liquid quads precede ice block quads in the index buffer', () => {
+  const world = buildIceOverWaterWorld()
+  const section = meshSection(world)
 
   const blend = section.blendGeometry
   expect(blend).toBeDefined()
@@ -119,4 +123,27 @@ test('blend emission order: liquid quads precede ice block quads in the index bu
   expect(split).not.toBeNull()
   expect(split!.split).toBeGreaterThan(0)
   expect(split!.liquidVertexCount).toBeGreaterThan(0)
+})
+
+test('lava is solid geometry, water next to it stays in the blended one', () => {
+  const Chunk = Chunks(VERSION) as any
+  const chunk = new Chunk(undefined as any)
+  chunk.setBlockStateId(new Vec3(4, 4, 4), resolveStateId('lava'))
+  chunk.setBlockStateId(new Vec3(8, 4, 8), resolveStateId('water'))
+  const world = new World(VERSION)
+  world.addColumn(0, 0, chunk.toJson())
+
+  const { geometry, blendGeometry } = meshSection(world)
+  // 6 faces each, seen from both sides; x is relative to the middle of the section
+  const xs = (positions: ArrayLike<number>) =>
+    new Set(
+      Array.from(positions, (_, i) => i)
+        .filter(i => i % 3 === 0)
+        .map(i => Math.round(positions[i]!))
+    )
+  expect(geometry.positions.length / 3 / 4).toBe(12)
+  expect(geometry.indices.length / 6).toBe(12)
+  expect(xs(geometry.positions)).toEqual(new Set([-4, -3]))
+  expect(blendGeometry!.positions.length / 3 / 4).toBe(12)
+  expect(xs(blendGeometry!.positions)).toEqual(new Set([0, 1]))
 })

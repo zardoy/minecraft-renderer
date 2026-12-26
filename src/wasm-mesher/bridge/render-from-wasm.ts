@@ -1066,13 +1066,10 @@ export function renderWasmOutputToGeometry(
         q.biome,
         q.water,
         q.isRealWater,
-        liquidPositions,
-        liquidNormals,
-        liquidColors,
-        liquidSkyLights,
-        liquidBlockLights,
-        liquidUvs,
-        liquidIndices
+        // lava is not see-through: with the water its faces would not hide each other
+        ...(q.water
+          ? ([liquidPositions, liquidNormals, liquidColors, liquidSkyLights, liquidBlockLights, liquidUvs, liquidIndices] as const)
+          : ([positions, normals, colors, skyLights, blockLights, uvs, indices] as const))
       )
     }
   }
