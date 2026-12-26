@@ -72,6 +72,8 @@ describe('client light owner flag', () => {
     expect(shouldSpawnClientLightOwner({ enableClientLight: true }, '1.16.5')).toBe(false)
     expect(shouldSpawnClientLightOwner({ enableClientLight: true }, '1.18.2')).toBe(true)
     expect(shouldSpawnClientLightOwner({ enableClientLight: true }, '1.21.4')).toBe(true)
+    expect(shouldSpawnClientLightOwner({ enableClientLight: true, wasmMesher: true }, '1.17.1')).toBe(true)
+    expect(shouldSpawnClientLightOwner({ enableClientLight: true, wasmMesher: false }, '1.17.1')).toBe(false)
     expect(clientLightOwnerVersionBlockReason('1.17.1')).toBeNull()
     expect(clientLightOwnerVersionBlockReason('1.20.1')).toBeNull()
     expect(clientLightOwnerVersionBlockReason('1.16.5')).toMatch(/1\.17 or newer/)
