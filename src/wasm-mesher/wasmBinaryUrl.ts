@@ -2,7 +2,7 @@ export const WASM_MESHER_BINARY = 'wasm_mesher_bg.wasm'
 
 /**
  * Global a single file build sets in its blob workers: the inlined wasm binary as a `data:` URL
- * (see `singleFileWorkerUrl` in worldrendererCommon.ts), since a blob worker has no URL to resolve
+ * (see lib/inlinedWorkers.ts), since a blob worker has no URL to resolve
  * the binary against.
  */
 export const WASM_MESHER_URL_GLOBAL = '__WASM_MESHER_BINARY_URL__'

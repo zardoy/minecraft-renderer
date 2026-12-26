@@ -2,6 +2,7 @@ import * as THREE from 'three'
 import type { GraphicsBackend, GraphicsBackendLoader, GraphicsInitOptions } from '../graphicsBackend'
 import { useWorkerProxy, deepPrepareForTransfer, findProblemTransfer } from '../lib/workerProxy'
 import { meshersSendMcDataAwait } from '../lib/worldrendererCommon'
+import { handInlinedWorkers } from '../lib/inlinedWorkers'
 import { dynamicMcDataFiles } from '../lib/buildSharedConfig.mjs'
 import { addNewStat, MC_RENDERER_DEBUG_OVERLAY_CLASS, removeStat } from '../lib/ui/newStats'
 import type { MenuBackgroundOptions } from './menuBackground/types'
@@ -65,6 +66,7 @@ export const createOffThreadBackend = (initOptions: GraphicsInitOptions, spec: O
     }
     workerSideChannel.onMessage(data)
   })
+  handInlinedWorkers(worker)
   const proxy = useWorkerProxy<WorkerType>(worker)
   const canvas = addCanvasForWorker()
   canvas.onSizeChanged((w, h) => {
