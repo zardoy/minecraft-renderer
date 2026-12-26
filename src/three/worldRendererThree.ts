@@ -5,11 +5,10 @@ import nbt from 'prismarine-nbt'
 import * as tweenJs from '@tweenjs/tween.js'
 import { Biome } from 'minecraft-data'
 import { DisplayWorldOptions, GraphicsInitOptions } from '../graphicsBackend/types'
-import { AnimatedBlockTextures, createAnimatedBlockTextures } from './blockAnimations'
+import { animateBlocksAtlas, type AnimatedBlockTextures } from './blockAnimations'
 import { BlockEffects } from './blockEffects'
-import { needsBlockEmission, POST_EFFECTS_OFF, PostProcessing, type PostEffectSettings, type PostFrameInfo } from './postProcessing'
-import { sunDirectionFromTime, sunShadowStrength } from './sunShadowMath'
-import { rawLightAtEyes } from './vignetteMath'
+import { needsBlockEmission, PostProcessing } from './postProcessing'
+import { createPostFrameInfo, POST_EFFECTS_OFF, updatePostFrameInfo, type PostEffectSettings, type PostFrameInfo } from './postFrame'
 import { sectionPos } from '../lib/simpleUtils'
 import { WorldRendererCommon } from '../lib/worldrendererCommon'
 import { noteInstalledSignature, sectionTrace } from '../lib/sectionTrace'
@@ -575,7 +574,8 @@ export class WorldRendererThree extends WorldRendererCommon {
     // nearest filtering never samples mipmaps, but three would regenerate them for the whole atlas on every animated texture update
     texture.generateMipmaps = false
     this.material.map = texture
-    this.setupBlockAnimations(texture, resources)
+    this.blockAnimations?.dispose()
+    this.blockAnimations = animateBlocksAtlas(texture, resources)
     this.blockEffects.setTileFlagsFromAtlas(resources.blocksAtlasJson)
     this.chunkMeshManager.syncCubeShaderUniforms()
     this.chunkMeshManager.syncLegacyShaderUniforms()
@@ -599,26 +599,6 @@ export class WorldRendererThree extends WorldRendererCommon {
     if (Object.keys(this.loadedChunks).length > 0) {
       console.log('rerendering chunks because of texture update')
       this.rerenderAllChunks()
-    }
-  }
-
-  private setupBlockAnimations(atlasTexture: THREE.Texture, resources: NonNullable<typeof this.resourcesManager.currentResources>) {
-    this.blockAnimations?.dispose()
-    this.blockAnimations = undefined
-    if (!resources.blockAnimationAssets) return
-    try {
-      const { animations, framesImage } = resources.blockAnimationAssets
-      const replaced = new Set(resources.replacedBlockTextures)
-      this.blockAnimations = createAnimatedBlockTextures({
-        atlasTexture,
-        atlasJson: resources.blocksAtlasJson,
-        version: resources.texturesVersion,
-        animations,
-        framesImage,
-        skip: name => replaced.has(name)
-      })
-    } catch (err) {
-      console.warn('Animated block textures are disabled:', err)
     }
   }
 
@@ -1268,7 +1248,7 @@ export class WorldRendererThree extends WorldRendererCommon {
     this.shaderWarmup.update(this.renderer, this.scene, cam, this.material)
     if (this.postProcessing.begin(this.renderer, postEffects)) {
       this.renderer.render(this.scene, cam)
-      this.postProcessing.afterWorld(this.renderer, this.updatePostFrameInfo(cam))
+      this.postProcessing.afterWorld(this.renderer, updatePostFrameInfo((this.postFrameInfo ??= createPostFrameInfo(cam)), this, cam))
     } else {
       this.renderer.render(this.scene, cam)
     }
@@ -1325,31 +1305,6 @@ export class WorldRendererThree extends WorldRendererCommon {
     s.vignette = cfg.vignette
     s.motionBlur = cfg.motionBlur
     return s
-  }
-
-  private updatePostFrameInfo(camera: THREE.PerspectiveCamera): PostFrameInfo {
-    const cfg = this.worldRendererConfig
-    const info = (this.postFrameInfo ??= {
-      camera,
-      cameraWorldPosition: { x: 0, y: 0, z: 0 },
-      inWater: false,
-      sunDirection: new THREE.Vector3(),
-      sunStrength: 0
-    })
-    info.camera = camera
-    const e = camera.matrixWorld.elements
-    info.cameraWorldPosition.x = this.sceneOrigin.toWorldX(e[12]!)
-    info.cameraWorldPosition.y = this.sceneOrigin.toWorldY(e[13]!)
-    info.cameraWorldPosition.z = this.sceneOrigin.toWorldZ(e[14]!)
-    info.inWater = this.playerStateReactive.inWater
-    sunDirectionFromTime(this.timeOfTheDay, info.sunDirection)
-    const hasSun = cfg.defaultSkybox && cfg.cardinalLight !== 'nether'
-    info.sunStrength = hasSun ? sunShadowStrength(info.sunDirection.y) : 0
-    if (cfg.vignette) {
-      const light = this.getLightingDebugInfo(info.cameraWorldPosition.x, info.cameraWorldPosition.y, info.cameraWorldPosition.z)
-      info.eyeLight = rawLightAtEyes(light.block, light.sky, hasSun ? calculateSkyLightSimple(this.timeOfTheDay) : 15)
-    }
-    return info
   }
 
   /** New sections fade in (vanilla chunk fade) or, with the futuristic reveal, show their edges first. See shaders/sectionFadeGlsl.ts. */

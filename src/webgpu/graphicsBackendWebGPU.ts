@@ -174,6 +174,7 @@ class WebGPUBackend implements GraphicsBackend {
     this.documentRenderer = await DocumentRendererGPU.create({
       canvas,
       atlas,
+      atlasJson: resources.blocksAtlasJson,
       tintPalette,
       cutoutTiles: cutoutTilesOfAtlas(resources.blocksAtlasImage),
       initialCapacityFaces: estimateFaces(viewDistance)
@@ -209,7 +210,7 @@ class WebGPUBackend implements GraphicsBackend {
     const gpu = dr.gpuTimer.request()
     const gpuTime = dr.gpuTimer.supported
       ? gpu
-        ? `${(gpu.cullMs + gpu.worldMs + gpu.overlayMs).toFixed(2)} ms (cull ${gpu.cullMs.toFixed(2)}, world ${gpu.worldMs.toFixed(2)}, hand ${gpu.overlayMs.toFixed(2)})`
+        ? `${(gpu.cullMs + gpu.worldMs + gpu.overlayMs).toFixed(2)} ms (cull ${gpu.cullMs.toFixed(2)}, world ${gpu.worldMs.toFixed(2)}, hand and effects ${gpu.overlayMs.toFixed(2)})`
         : 'measuring...'
       : 'n/a (no timestamp-query)'
     return {

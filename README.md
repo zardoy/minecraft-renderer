@@ -34,11 +34,12 @@ Measured on an Apple M5 Mac in Chrome, render distance 16 (1089 chunks), same wo
 | ---------------------------------------------- | ------- | --------- |
 | Main thread time per frame, turning around     | ~0.5 ms | 6.5-10 ms |
 | FPS while turning around (120 Hz screen)       | 120     | 88-113    |
-| Frames longer than 33 ms while the world loads | 1       | 498       |
-| Longest frame while the world loads            | 34 ms   | 451 ms    |
-| Time until all chunks are on screen            | 78 s    | 114 s     |
+| Frames longer than 33 ms while the world loads | 0-4     | 498       |
+| Longest frame while the world loads            | <131 ms | 451 ms    |
+| Time until all chunks are on screen            | 66 s    | 114 s     |
+| Memory of the block geometry                   | 157 MB  | 409 MB    |
 
-Loading numbers are from one run each. The WebGPU renderer does not draw everything the WebGL one does yet (see below), which makes the comparison slightly kinder to it.
+The WebGPU numbers include its default effects (waving plants, warm colours, sun shadows). Loading: three runs on WebGPU, one on WebGL. The first frame is left out, shaders are compiled there (up to 270 ms on WebGPU).
 
 **Which renderer is used:** `createGraphicsBackendAuto` picks WebGPU when the browser and the graphics card support it, and WebGL otherwise. Browsers on VR headsets get WebGL, because VR is only implemented there. `resolveAutoBackend()` tells you the choice and the reason. To force one, use `createGraphicsBackendWebGPU` or one of the WebGL backends.
 
@@ -46,7 +47,7 @@ Loading numbers are from one run each. The WebGPU renderer does not draw everyth
 
 **Browsers:** Chrome and Edge 113+, Safari 26+ (macOS and iOS). Tested on Chrome (macOS) and Safari (iOS 26).
 
-**Not on WebGPU yet:** fireworks, waypoints, videos and images in the world, animated block textures, waving grass, sun shadows and other post effects, menu background and VR. See-through faces are sorted per 16x16x16 section, not inside one.
+**Not on WebGPU yet:** fireworks, waypoints, videos and images in the world, the fade-in of new chunks, menu background and VR. See-through faces are sorted per 16x16x16 section, not inside one.
 
 ### Browser support
 
@@ -339,6 +340,9 @@ src/
 │   ├── worldRendererWebGPU.ts    # World, camera, hand, entities
 │   ├── documentRendererGPU.ts    # GPU buffers, passes, frame submission
 │   ├── cullCompute.ts            # Visibility on the GPU
+│   ├── blockEffectsGPU.ts        # Waving plants, colour grading and other optional looks of the block shaders
+│   ├── sunShadowsGPU.ts          # Shadow map of the sun
+│   ├── postProcessingGPU.ts      # Bloom, god rays, motion blur, vignette, FXAA
 │   └── shaders/                  # Block materials (TSL)
 └── playground/           # Development environment
     ├── playground.ts     # Main playground entry

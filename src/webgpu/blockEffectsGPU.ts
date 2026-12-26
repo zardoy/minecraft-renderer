@@ -1,0 +1,94 @@
+/**
+ * Optional looks of the WebGPU block shaders, the counterpart of `three/blockEffects.ts`: waving plants, sun shadows, colour
+ * grading and the light emission bloom reads. The uniforms are shared by all block materials. What is off is not in the shader:
+ * switching something on or off changes `version`, and the world passes then build their materials again.
+ */
+
+import * as THREE from 'three/webgpu'
+import { uniform } from 'three/tsl'
+
+import type { WorldRendererConfig } from '../graphicsBackend'
+import { buildTileFlags, swayOriginMod, wrapSwayTime, type SunShadowsMode } from '../three/blockEffects'
+import { COLOR_GRADING_PRESETS } from '../three/colorGrading'
+
+export type BlockEffectSwitches = {
+  readonly wavingFoliage: boolean
+  readonly colorGrading: boolean
+  readonly blockEmission: boolean
+  readonly sunShadows: SunShadowsMode
+}
+
+const createUniforms = () => ({
+  swayTime: uniform(0),
+  /** Camera section origin modulo the wind's period. */
+  swayOriginMod: uniform(new THREE.Vector3()),
+  gradeExposure: uniform(1),
+  gradeContrast: uniform(1),
+  gradeSaturation: uniform(1),
+  gradeFilmic: uniform(0),
+  gradeTint: uniform(new THREE.Vector3(1, 1, 1)),
+  gradeShadowTint: uniform(new THREE.Vector3()),
+  gradeHighlightTint: uniform(new THREE.Vector3(1, 1, 1)),
+  /** Position relative to the camera's section origin -> shadow map uv and depth (0 = nearest to the sun). */
+  shadowMatrix: uniform(new THREE.Matrix4()),
+  /** x: strength (0 at night), y: 1 / map size, z: fade start, w: fade end (blocks from the camera). */
+  shadowParams: uniform(new THREE.Vector4()),
+  /** x: constant depth bias, y: largest slope bias. */
+  shadowBias: uniform(new THREE.Vector2()),
+  shadowNormalOffset: uniform(0),
+  sunDirection: uniform(new THREE.Vector3(0, 1, 0))
+})
+
+export type BlockEffectUniforms = ReturnType<typeof createUniforms>
+
+export class BlockEffectsGPU {
+  readonly uniforms = createUniforms()
+  switches: BlockEffectSwitches = { wavingFoliage: false, colorGrading: false, blockEmission: false, sunShadows: 'off' }
+  /** Changes when the block materials have to be built again. */
+  version = 0
+  /** One texel per 16 px atlas tile, see `buildTileFlags`. */
+  readonly tileFlags: THREE.DataTexture | undefined
+  /** Set by `SunShadowsGPU` while shadows are on. */
+  shadowMap: THREE.DepthTexture | undefined
+
+  constructor(atlas: Parameters<typeof buildTileFlags>[0]) {
+    const flags = buildTileFlags(atlas)
+    if (!flags) return
+    this.tileFlags = new THREE.DataTexture(flags.data as Uint8Array<ArrayBuffer>, flags.width, flags.height)
+    this.tileFlags.needsUpdate = true
+  }
+
+  /** Once per frame, before the world passes are prepared. */
+  sync(config: WorldRendererConfig, now: number, cameraSection: THREE.Vector3): void {
+    const { colorGrading } = config
+    this.setSwitches({
+      wavingFoliage: config.wavingGrass,
+      colorGrading: colorGrading !== 'off',
+      blockEmission: config.bloom && !!this.tileFlags,
+      sunShadows: this.shadowMap ? config.sunShadows : 'off'
+    })
+    const u = this.uniforms
+    u.swayTime.value = wrapSwayTime(now)
+    u.swayOriginMod.value.set(swayOriginMod(cameraSection.x * 16), swayOriginMod(cameraSection.y * 16), swayOriginMod(cameraSection.z * 16))
+    if (colorGrading === 'off') return
+    const preset = COLOR_GRADING_PRESETS[colorGrading]
+    u.gradeExposure.value = preset.exposure
+    u.gradeContrast.value = preset.contrast
+    u.gradeSaturation.value = preset.saturation
+    u.gradeFilmic.value = preset.filmic
+    u.gradeTint.value.set(...preset.tint)
+    u.gradeShadowTint.value.set(...preset.shadowTint)
+    u.gradeHighlightTint.value.set(...preset.highlightTint)
+  }
+
+  private setSwitches(next: BlockEffectSwitches): void {
+    const keys = Object.keys(next) as Array<keyof BlockEffectSwitches>
+    if (keys.every(key => this.switches[key] === next[key])) return
+    this.switches = next
+    this.version++
+  }
+
+  dispose(): void {
+    this.tileFlags?.dispose()
+  }
+}

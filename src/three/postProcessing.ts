@@ -1,7 +1,15 @@
 import * as THREE from 'three'
 import { FXAAShader } from 'three/examples/jsm/shaders/FXAAShader.js'
 import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js'
-import { VIGNETTE_MAX_STRENGTH, easeVignette, vignetteTarget } from './vignetteMath'
+import {
+  BLOOM_INTENSITY,
+  MOTION_BLUR_SHUTTER,
+  POST_EFFECTS_OFF,
+  PostFrameState,
+  usesPostProcessing,
+  type PostEffectSettings,
+  type PostFrameInfo
+} from './postFrame'
 import {
   BLOOM_PREFILTER_FRAGMENT,
   BLUR_FRAGMENT,
@@ -11,40 +19,6 @@ import {
   GOD_RAYS_FRAGMENT,
   WORLD_COMPOSITE_FRAGMENT
 } from './shaders/postEffectsGlsl'
-
-export type AntialiasingMode = 'off' | 'fxaa'
-
-export type PostEffectSettings = {
-  antialiasing: AntialiasingMode
-  /** Glow around light emitting blocks (needs the block shaders to write emission, see BlockEffects.setBlockEmission). */
-  bloom: boolean
-  godRays: boolean
-  vignette: boolean
-  motionBlur: boolean
-}
-
-export const POST_EFFECTS_OFF: PostEffectSettings = {
-  antialiasing: 'off',
-  bloom: false,
-  godRays: false,
-  vignette: false,
-  motionBlur: false
-}
-
-/** What the world effects need to know about the frame. */
-export type PostFrameInfo = {
-  camera: THREE.PerspectiveCamera
-  /** World position of the camera in float64 (scene coordinates are rebased). */
-  cameraWorldPosition: { x: number; y: number; z: number }
-  inWater: boolean
-  /** World direction towards the sun and how strongly it shines (0 at night / no sky). */
-  sunDirection: THREE.Vector3
-  sunStrength: number
-  /** Vanilla's max(block light, sky light - night darkening) at the eyes, 0..15, undefined when not known (see vignetteMath.ts). */
-  eyeLight?: number
-}
-
-export const usesPostProcessing = (s: PostEffectSettings) => s.antialiasing !== 'off' || s.bloom || s.godRays || s.vignette || s.motionBlur
 
 /** Effects of the final pass (whole frame, hand included). */
 const usesFinalPass = (s: PostEffectSettings) => s.vignette
@@ -90,11 +64,6 @@ const colorTarget = (width: number, height: number, depthBuffer = false) =>
     depthBuffer
   })
 
-/** Motion blur feels wrong past this camera move in one frame (teleport, respawn): skip the blur instead. */
-const MAX_BLUR_MOVE = 4
-/** Fraction of the per-frame camera motion that smears (a 180° shutter). */
-const MOTION_BLUR_SHUTTER = 0.5
-
 /**
  * Screen-space post effects.
  *
@@ -123,15 +92,7 @@ export class PostProcessing {
   private active = false
   private worldComposited = false
   private readonly size = new THREE.Vector2()
-  // previous frame camera, for motion blur
-  private prev?: { position: THREE.Vector3; quaternion: THREE.Quaternion; projection: THREE.Matrix4 }
-  private readonly tmp = {
-    quaternion: new THREE.Quaternion(),
-    rotation: new THREE.Matrix4(),
-    prevRelative: new THREE.Matrix4(),
-    vec: new THREE.Vector3(),
-    vec4: new THREE.Vector4()
-  }
+  private readonly frameState = new PostFrameState()
 
   /** True when the frame now renders offscreen: `afterWorld` and `end` must follow. */
   begin(renderer: THREE.WebGLRenderer, settings: PostEffectSettings): boolean {
@@ -153,9 +114,9 @@ export class PostProcessing {
   afterWorld(renderer: THREE.WebGLRenderer, frame: PostFrameInfo): void {
     if (!this.active) return
     const s = this.settings
-    if (s.vignette) this.updateVignette(frame.eyeLight)
-    const rays = s.godRays && !frame.inWater && frame.sunStrength > 0 ? this.sunScreenPosition(frame) : undefined
-    const blur = s.motionBlur ? this.motionBlurMatrix(frame) : undefined
+    if (s.vignette) this.frameState.updateVignette(frame.eyeLight)
+    const rays = s.godRays && !frame.inWater && frame.sunStrength > 0 ? this.frameState.sunOnScreen(frame) : undefined
+    const blur = s.motionBlur ? this.frameState.motionBlurMatrix(frame) : undefined
     if (!s.bloom && !rays && !blur) return
 
     const scene = this.scene!
@@ -172,7 +133,7 @@ export class PostProcessing {
       blurScale: { value: MOTION_BLUR_SHUTTER },
       tBloomHalf: { value: null },
       tBloomQuarter: { value: null },
-      bloomIntensity: { value: 0.75 },
+      bloomIntensity: { value: BLOOM_INTENSITY },
       tRays: { value: null },
       raysColor: { value: new THREE.Color() }
     })
@@ -189,10 +150,8 @@ export class PostProcessing {
       u.logFar!.value = Math.log2(frame.camera.far + 1)
     }
     if (rays) {
-      this.renderRays(renderer, rays.uv)
-      // Warm white high in the sky, orange near the horizon.
-      const low = 1 - THREE.MathUtils.smoothstep(frame.sunDirection.y, 0.05, 0.5)
-      ;(u.raysColor!.value as THREE.Color).setRGB(1, 0.85 - 0.25 * low, 0.65 - 0.35 * low).multiplyScalar(0.55 * rays.strength * frame.sunStrength)
+      this.renderRays(renderer, rays.x * 0.5 + 0.5, rays.y * 0.5 + 0.5)
+      this.frameState.raysColor(frame, rays, u.raysColor!.value)
     }
     if (s.bloom) {
       u.tBloomHalf!.value = this.bloomHalf![0].texture
@@ -239,7 +198,7 @@ export class PostProcessing {
     this.materials.clear()
     this.quad?.dispose()
     this.quad = undefined
-    this.prev = undefined
+    this.frameState.reset()
     this.active = false
   }
 
@@ -305,56 +264,13 @@ export class PostProcessing {
     this.drawPass(renderer, blur, target)
   }
 
-  private renderRays(renderer: THREE.WebGLRenderer, sunUv: THREE.Vector2): void {
+  private renderRays(renderer: THREE.WebGLRenderer, sunU: number, sunV: number): void {
     const scene = this.scene!
     const rays = this.material('godRays', GOD_RAYS_FRAGMENT, { tDepth: { value: null }, sunUv: { value: new THREE.Vector2() }, aspect: { value: 1 } })
     rays.uniforms.tDepth!.value = scene.depthTexture
-    rays.uniforms.sunUv!.value.copy(sunUv)
+    rays.uniforms.sunUv!.value.set(sunU, sunV)
     rays.uniforms.aspect!.value = scene.width / scene.height
     this.drawPass(renderer, rays, this.rays!)
-  }
-
-  /** Sun position on screen, undefined when it is behind the camera or far off screen. */
-  private sunScreenPosition(frame: PostFrameInfo): { uv: THREE.Vector2; strength: number } | undefined {
-    const camera = frame.camera
-    camera.getWorldQuaternion(this.tmp.quaternion)
-    // Direction only: rotate into view space, then project.
-    const view = this.tmp.vec.copy(frame.sunDirection).applyQuaternion(this.tmp.quaternion.invert())
-    if (view.z >= 0) return undefined
-    const clip = this.tmp.vec4.set(view.x, view.y, view.z, 0).applyMatrix4(camera.projectionMatrix)
-    if (clip.w <= 0) return undefined
-    const ndcX = clip.x / clip.w
-    const ndcY = clip.y / clip.w
-    const strength = 1 - THREE.MathUtils.smoothstep(Math.max(Math.abs(ndcX), Math.abs(ndcY)), 1, 1.8)
-    if (strength <= 0) return undefined
-    return { uv: new THREE.Vector2(ndcX * 0.5 + 0.5, ndcY * 0.5 + 0.5), strength }
-  }
-
-  /**
-   * Current view space → previous frame clip space, both relative to the current camera position (float64 world
-   * coordinates subtracted on the CPU). Undefined on the first frame and after a teleport.
-   */
-  private motionBlurMatrix(frame: PostFrameInfo): THREE.Matrix4 | undefined {
-    const camera = frame.camera
-    const position = new THREE.Vector3(frame.cameraWorldPosition.x, frame.cameraWorldPosition.y, frame.cameraWorldPosition.z)
-    const quaternion = camera.getWorldQuaternion(new THREE.Quaternion())
-    const previous = this.prev
-    this.prev = { position, quaternion, projection: camera.projectionMatrix.clone() }
-    if (!previous || previous.position.distanceTo(position) > MAX_BLUR_MOVE) return undefined
-    const rotation = this.tmp.rotation.makeRotationFromQuaternion(quaternion)
-    const prevRelative = this.tmp.prevRelative.compose(previous.position.clone().sub(position), previous.quaternion, new THREE.Vector3(1, 1, 1))
-    return previous.projection.clone().multiply(prevRelative.invert()).multiply(rotation)
-  }
-
-  private vignetteLevel: number | undefined
-  private vignetteAt = 0
-
-  /** Vanilla eases the vignette towards "how dark it is here" over seconds; the first value is taken as it is. */
-  private updateVignette(eyeLight: number | undefined): void {
-    const now = performance.now()
-    const target = vignetteTarget(eyeLight)
-    this.vignetteLevel = this.vignetteLevel === undefined ? target : easeVignette(this.vignetteLevel, target, now - this.vignetteAt)
-    this.vignetteAt = now
   }
 
   private finalMaterial(): PassMaterial {
@@ -364,7 +280,7 @@ export class PostProcessing {
       aspect: { value: 1 },
       vignette: { value: 0 }
     })
-    final.uniforms.vignette!.value = VIGNETTE_MAX_STRENGTH * (this.vignetteLevel ?? 0)
+    final.uniforms.vignette!.value = this.frameState.vignette
     setDefines(final, { VIGNETTE: s.vignette })
     return final
   }

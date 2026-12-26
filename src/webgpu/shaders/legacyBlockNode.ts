@@ -37,9 +37,11 @@ import {
   Discard
 } from 'three/tsl'
 
-import { storageTyped } from './tslCompat'
+import { ivec2n, node, storageTyped } from './tslCompat'
 import { fogDistanceTsl } from './fogNode'
-import { SECTION_INDEX_SHIFT, type GlobalLegacyBufferGPU } from '../globalLegacyBufferGPU'
+import { colorGrade, emissionAlpha, plantSway, quadSkyLight, shadowCoord } from './blockEffectsNode'
+import type { BlockEffectsGPU } from '../blockEffectsGPU'
+import { SECTION_INDEX_MASK, SECTION_INDEX_SHIFT, SWAY_LEVEL_SHIFT, type GlobalLegacyBufferGPU } from '../globalLegacyBufferGPU'
 import { unpackVertexTsl } from '../quadVertexFormat'
 import { SECTION_META_STRIDE } from '../globalBlockBufferGPU'
 import { DRAW_CHUNK_QUADS, VISIBLE_SENTINEL } from '../cullCompute'
@@ -67,6 +69,9 @@ export function createLegacyBlockUniforms() {
 export type LegacyBlockMaterialOptions = {
   /** Blended (water, glass, ice): alpha blending, no depth writes, no cutout. */
   transparent?: boolean
+  effects?: BlockEffectsGPU
+  /** Depth only, seen from the sun: positions relative to the camera's section go through this matrix. */
+  casterMatrix?: THREE.Matrix4
 }
 
 export function createLegacyBlockNodeMaterial(
@@ -91,6 +96,11 @@ export function createLegacyBlockNodeMaterial(
   const vSky = float(0).toVar('vSkyQuad').toVarying()
   const vBlock = float(0).toVar('vBlockQuad').toVarying()
   const vFogDepth = float(0).toVar('vFogDepthQuad').toVarying()
+  const fx = opts.casterMatrix ? undefined : opts.effects
+  const casterMatrix = opts.casterMatrix && node(uniform(opts.casterMatrix))
+  const shadows = !!fx && fx.switches.sunShadows !== 'off' && !!fx.shadowMap
+  const vShadowCoord = shadows ? vec3(0).toVar('vShadowCoordQuad').toVarying() : undefined
+  const vRelativePos = shadows ? vec3(0).toVar('vRelativePosQuad').toVarying() : undefined
 
   material.vertexNode = Fn(() => {
     const listIndex = uint(instanceIndex)
@@ -106,7 +116,7 @@ export function createLegacyBlockNodeMaterial(
     const corner = packed.shiftRight(slot.mul(uint(2))).bitAnd(uint(3))
     const vertex = unpackVertexTsl(verticesBuf.element(quad.mul(uint(4)).add(corner)).toVar())
 
-    const sectionIndex = packed.shiftRight(uint(SECTION_INDEX_SHIFT)).bitAnd(uint(0xf_ff_ff))
+    const sectionIndex = packed.shiftRight(uint(SECTION_INDEX_SHIFT)).bitAnd(uint(SECTION_INDEX_MASK))
     const s = int(sectionIndex).mul(int(SECTION_META_STRIDE)).toVar()
 
     vUv.assign(vertex.uv)
@@ -130,11 +140,19 @@ export function createLegacyBlockNodeMaterial(
           .mul(int(16))
       )
     )
-    const relativePos = sectionBase.add(u.originDelta).add(vertex.position).add(vec3(8)).sub(u.cameraOriginFrac)
+    const sectionPos = sectionBase.add(vertex.position).add(vec3(8)).toVar()
+    if (!opts.transparent && fx?.switches.wavingFoliage) {
+      const level = packed.shiftRight(uint(SWAY_LEVEL_SHIFT).add(corner.mul(uint(2)))).bitAnd(uint(3))
+      sectionPos.addAssign(plantSway(level, sectionPos, fx.uniforms))
+    }
+    const relativePos = sectionPos.add(u.originDelta).sub(u.cameraOriginFrac).toVar()
+    if (fx && vShadowCoord && vRelativePos) {
+      vShadowCoord.assign(shadowCoord(sectionPos, vec3(0), fx.uniforms))
+      vRelativePos.assign(relativePos)
+    }
 
-    const mvPosition = modelViewMatrix.mul(vec4(relativePos, 1))
     vFogDepth.assign(fogDistanceTsl(relativePos, u.fogNear))
-    const clip = cameraProjectionMatrix.mul(mvPosition).toVar()
+    const clip = (casterMatrix ? casterMatrix.mul(vec4(sectionPos, 1)) : cameraProjectionMatrix.mul(modelViewMatrix.mul(vec4(relativePos, 1)))).toVar()
     If(live.not(), () => {
       clip.assign(vec4(2, 2, 2, 1))
     })
@@ -148,13 +166,22 @@ export function createLegacyBlockNodeMaterial(
       Discard()
     })
 
-    const L = max(vBlock, min(vSky, u.skyLevel))
+    if (casterMatrix) return vec4(1)
+
+    let sky: any = min(vSky, u.skyLevel)
+    if (fx && vShadowCoord && vRelativePos) sky = quadSkyLight(sky, vShadowCoord, vRelativePos, fx)
+    const L = max(vBlock, sky)
     const curved = L.div(float(4).sub(L.mul(3)))
     const shaped = mix(L, curved, u.lightCurve)
     const lifted = mix(u.minBrightness, float(1), shaped)
     const brightness = clamp(pow(lifted, u.lightGamma), 0, 1)
 
-    const out = vec4(baseColor.rgb.mul(vColor).mul(brightness), baseColor.a).toVar()
+    const lit = baseColor.rgb.mul(vColor).mul(brightness)
+    // with bloom on, the alpha of opaque pixels carries how much they glow
+    const glows = !opts.transparent && fx?.switches.blockEmission
+    const { width, height } = atlas.image as { width: number; height: number }
+    const alpha = glows ? emissionAlpha(ivec2n(vUv.mul(vec2(width / 16, height / 16))), baseColor.rgb.mul(vColor), fx) : baseColor.a
+    const out = vec4(fx?.switches.colorGrading ? colorGrade(lit, fx.uniforms) : lit, alpha).toVar()
 
     If(u.fogEnabled.greaterThan(0.5), () => {
       out.rgb.assign(mix(out.rgb, u.fogColor, smoothstep(u.fogNear, u.fogFar, vFogDepth)))
@@ -165,7 +192,7 @@ export function createLegacyBlockNodeMaterial(
 
   // the mesher emits both sides of whatever is seen from both (water, plants, panes): two-sided would draw those twice,
   // which made water 91% opaque instead of 70%
-  material.side = THREE.FrontSide
+  material.side = casterMatrix ? THREE.DoubleSide : THREE.FrontSide
   material.depthTest = true
   if (opts.transparent) {
     material.transparent = true

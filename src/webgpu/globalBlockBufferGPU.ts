@@ -93,6 +93,8 @@ export class GlobalBlockBufferGPU {
 
   /** Bumped whenever `faceWords` is replaced (growth): bindings must be rebuilt. */
   generation = 0
+  /** Bumped whenever geometry changes (the sun shadow map has to be drawn again). */
+  changes = 0
 
   private capacityFaces = 0
   private readonly maxCapacityFaces: number
@@ -207,6 +209,7 @@ export class GlobalBlockBufferGPU {
     this.meta[o + 4] = faceCount
     for (let d = 0; d < FACE_DIRECTIONS; d++) this.meta[o + RUN_COUNTS_OFFSET + d] = runCounts?.[d] ?? 0
     this.dirtyMeta.add(metaIndex, metaIndex + 1)
+    this.changes++
   }
 
   private allocate(count: number): number | undefined {

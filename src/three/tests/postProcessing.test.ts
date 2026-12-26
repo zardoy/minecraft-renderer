@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { describe, expect, it } from 'vitest'
-import { needsBlockEmission, POST_EFFECTS_OFF, PostProcessing, usesPostProcessing, type PostEffectSettings, type PostFrameInfo } from '../postProcessing'
+import { needsBlockEmission, PostProcessing } from '../postProcessing'
+import { POST_EFFECTS_OFF, usesPostProcessing, type PostEffectSettings, type PostFrameInfo } from '../postFrame'
 import { RENDERER_DEFAULT_OPTIONS } from '../../graphicsBackend/rendererDefaultOptions'
 
 function fakeRenderer(width = 800, height = 600) {

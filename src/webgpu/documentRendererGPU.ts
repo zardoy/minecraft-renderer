@@ -23,10 +23,14 @@ import { WorldPass } from './worldPass'
 import { GpuTimer } from './gpuTimer'
 import { splitCutoutFaces } from './cutoutTiles'
 import { OcclusionGrid } from '../lib/occlusionGrid'
+import { BlockEffectsGPU } from './blockEffectsGPU'
+import { SunShadowsGPU } from './sunShadowsGPU'
 
 export type DocumentRendererGPUOptions = {
   canvas: HTMLCanvasElement | OffscreenCanvas
   atlas: THREE.Texture
+  /** Where the textures are in the atlas: which tiles are leaves or light sources. */
+  atlasJson: ConstructorParameters<typeof BlockEffectsGPU>[0]
   tintPalette: THREE.Texture
   /** 1 for every atlas tile with holes, see `cutoutTiles.ts`. */
   cutoutTiles: Uint8Array
@@ -47,6 +51,22 @@ export type FrameStats = {
   usedBlendQuads: number
   sectionCount: number
   uploadsPending: boolean
+}
+
+/**
+ * The shared modules (the hand in portrait) set viewports the WebGL way: y counts from the bottom, and it applies to whatever is bound.
+ * three's WebGPU renderer counts from the top and only means the canvas.
+ */
+function useWebGLViewports(renderer: THREE.WebGPURenderer): void {
+  const setCanvasViewport = renderer.setViewport.bind(renderer) as (x: number, y: number, width: number, height: number) => void
+  const size = new THREE.Vector2()
+  renderer.setViewport = (x: any, y = 0, width = 0, height = 0) => {
+    const top = renderer.getSize(size).height - y - height
+    const target = renderer.getRenderTarget()
+    const ratio = renderer.getPixelRatio()
+    if (target) target.viewport.set(x * ratio, top * ratio, width * ratio, height * ratio)
+    else setCanvasViewport(x, top, width, height)
+  }
 }
 
 export class DocumentRendererGPU {
@@ -76,6 +96,11 @@ export class DocumentRendererGPU {
   private readonly blendPass: WorldPass<GlobalLegacyBufferGPU>
   private readonly passes: Array<WorldPass<any>>
 
+  /** Waving plants, colour grading, ...: what the block shaders do beyond lighting. */
+  readonly effects: BlockEffectsGPU
+  readonly sunShadows: SunShadowsGPU
+  readonly atlas: THREE.Texture
+
   /** GPU time per pass, measured only while something reads it (F3). */
   readonly gpuTimer: GpuTimer
 
@@ -103,12 +128,15 @@ export class DocumentRendererGPU {
     opts: DocumentRendererGPUOptions
   ) {
     this.gpuTimer = new GpuTimer(renderer)
+    this.effects = new BlockEffectsGPU(opts.atlasJson)
     const { limits } = support
     this.cutoutTiles = opts.cutoutTiles
+    this.atlas = opts.atlas
+    const { effects } = this
     this.blocks = new GlobalBlockBufferGPU({ initialCapacityFaces: opts.initialCapacityFaces, maxCapacityFaces: maxFacesForLimits(limits) })
     this.cutoutBlocks = new GlobalBlockBufferGPU({ initialCapacityFaces: 128_000, maxCapacityFaces: maxFacesForLimits(limits) })
     const maxQuads = Math.floor(Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize) / 16 / 4)
-    this.legacy = new GlobalLegacyBufferGPU({ maxCapacityQuads: maxQuads })
+    this.legacy = new GlobalLegacyBufferGPU({ maxCapacityQuads: maxQuads, swayAtlas: opts.atlasJson })
     this.blend = new GlobalLegacyBufferGPU({ initialCapacityQuads: 32_000, maxCapacityQuads: maxQuads })
 
     const shared = {
@@ -117,22 +145,26 @@ export class DocumentRendererGPU {
       chunkIndex: createChunkIndex(),
       frustumPlanes: this.frustumPlanes,
       occlusion: this.occlusionMasks,
-      cullUniforms: this.cullUniforms
+      cullUniforms: this.cullUniforms,
+      effects
     }
     const quadAttributes = (s: GlobalLegacyBufferGPU) => [s.vertices, s.quadMeta]
 
-    const cubeMaterial = (cutout: boolean) => (stream: GlobalBlockBufferGPU, visible: THREE.StorageBufferAttribute) =>
+    const cubeMaterial = (cutout: boolean, casterMatrix?: THREE.Matrix4) => (stream: GlobalBlockBufferGPU, visible: THREE.StorageBufferAttribute) =>
       createCubeBlockNodeMaterial({ faceWords: stream.faceWords, visibleFaces: visible, atlas: opts.atlas, tintPalette: opts.tintPalette }, this.cubeUniforms, {
-        cutout
+        cutout,
+        effects,
+        casterMatrix
       }).material
-    this.cubePass = new WorldPass('worldCubesGPU', this.blocks, shared, cubeMaterial(false), stream => [stream.faceWords])
+    const cubeAttributes = (s: GlobalBlockBufferGPU) => [s.faceWords]
+    this.cubePass = new WorldPass('worldCubesGPU', this.blocks, shared, cubeMaterial(false), cubeAttributes)
     // after the opaque cubes: the grass block's side overlay lies on one of their faces
-    this.cutoutCubePass = new WorldPass('worldCutoutCubesGPU', this.cutoutBlocks, shared, cubeMaterial(true), stream => [stream.faceWords], 1)
+    this.cutoutCubePass = new WorldPass('worldCutoutCubesGPU', this.cutoutBlocks, shared, cubeMaterial(true), cubeAttributes, 1)
     this.legacyPass = new WorldPass(
       'worldQuadsGPU',
       this.legacy,
       shared,
-      (stream, visible) => createLegacyBlockNodeMaterial(stream, visible, opts.atlas, this.legacyUniforms),
+      (stream, visible) => createLegacyBlockNodeMaterial(stream, visible, opts.atlas, this.legacyUniforms, { effects }),
       quadAttributes,
       2
     )
@@ -141,12 +173,24 @@ export class DocumentRendererGPU {
       'worldBlendGPU',
       this.blend,
       shared,
-      (stream, visible) => createLegacyBlockNodeMaterial(stream, visible, opts.atlas, this.blendUniforms, { transparent: true }),
+      (stream, visible) => createLegacyBlockNodeMaterial(stream, visible, opts.atlas, this.blendUniforms, { transparent: true, effects }),
       quadAttributes,
       10,
       true
     )
     this.passes = [this.cubePass, this.cutoutCubePass, this.legacyPass, this.blendPass]
+    // the light only sees what casts: no water or glass
+    this.sunShadows = new SunShadowsGPU(shared, effects, (casterShared, casterMatrix) => [
+      new WorldPass('shadowCubesGPU', this.blocks, casterShared, cubeMaterial(false, casterMatrix), cubeAttributes),
+      new WorldPass('shadowCutoutCubesGPU', this.cutoutBlocks, casterShared, cubeMaterial(true, casterMatrix), cubeAttributes),
+      new WorldPass(
+        'shadowQuadsGPU',
+        this.legacy,
+        casterShared,
+        (stream, visible) => createLegacyBlockNodeMaterial(stream, visible, opts.atlas, this.legacyUniforms, { casterMatrix }),
+        quadAttributes
+      )
+    ])
   }
 
   static async create(opts: DocumentRendererGPUOptions): Promise<DocumentRendererGPU> {
@@ -168,6 +212,7 @@ export class DocumentRendererGPU {
     await renderer.init()
     // shaders output display values already (same as the WebGL path)
     renderer.outputColorSpace = THREE.LinearSRGBColorSpace
+    useWebGLViewports(renderer)
 
     return new DocumentRendererGPU(renderer, support, opts)
   }
@@ -252,8 +297,11 @@ export class DocumentRendererGPU {
     }
   }
 
-  /** Renders one frame. Synchronous: three queues the GPU work, nothing here awaits it. */
-  renderFrame(): FrameStats {
+  /**
+   * Renders one frame into the canvas or the bound render target. Synchronous: three queues the GPU work, nothing here awaits it.
+   * `beforeWorld` runs once the frame's geometry is queued for upload.
+   */
+  renderFrame(beforeWorld?: () => void): FrameStats {
     if (this.disposed) return this.lastStats
     const t0 = performance.now()
 
@@ -265,6 +313,7 @@ export class DocumentRendererGPU {
     updateFrustumPlanes(this.frustumPlanes, this.camera, (this.camera as any).reversedDepth === true)
     this.cullUniforms.cameraOffset.value.setFromMatrixPosition(this.camera.matrixWorld)
     this.gpuTimer.beginFrame()
+    beforeWorld?.()
     for (const pass of this.passes) pass.cullAndFinalize()
     // the hand pass after the world turns autoClear off; the world always starts from a cleared frame
     this.renderer.autoClear = true
@@ -326,7 +375,9 @@ export class DocumentRendererGPU {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.sunShadows.dispose()
     for (const pass of this.passes) pass.dispose()
+    this.effects.dispose()
     this.renderer.dispose()
   }
 }

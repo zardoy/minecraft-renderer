@@ -83,7 +83,8 @@ export function webgpuBackendModule(options: WebGpuBackendOptions = {}): Playgro
         canvas,
         atlas: options.atlas ?? placeholderAtlas(),
         tintPalette: options.tintPalette ?? placeholderTintPalette(),
-        // the placeholder atlas has no holes
+        // the placeholder atlas has no holes, leaves or lights
+        atlasJson: { width: 256, height: 256, textures: {} },
         cutoutTiles: options.cutoutTiles ?? new Uint8Array(4096)
       })
       if (options.disableCulling) renderer.setCulling(false, false)

@@ -3,10 +3,13 @@ import {
   GlobalLegacyBufferGPU,
   VERTS_PER_QUAD,
   DRAW_VERTS_PER_QUAD,
+  SECTION_INDEX_MASK,
   SECTION_INDEX_SHIFT,
+  SWAY_LEVEL_SHIFT,
   quadCornerPermutation,
   type LegacySectionGeometry
 } from '../globalLegacyBufferGPU'
+import { tagFoliageUv } from '../../mesher-shared/foliageSway'
 import { VERTEX_WORDS, unpackVertex } from '../quadVertexFormat'
 import { SECTION_META_STRIDE } from '../globalBlockBufferGPU'
 
@@ -50,7 +53,7 @@ const verticesOf = (b: GlobalLegacyBufferGPU) => b.vertices.array as Uint32Array
 
 /** Mirrors the vertex shader: corner of draw-pattern slot s = (packed >> 2s) & 3. */
 const cornerOf = (packed: number, slot: number) => (packed >>> (slot * 2)) & 0x3
-const unpackSectionIndex = (packed: number) => (packed >>> SECTION_INDEX_SHIFT) & 0xf_ff_ff
+const unpackSectionIndex = (packed: number) => (packed >>> SECTION_INDEX_SHIFT) & SECTION_INDEX_MASK
 
 /** Triangles as drawn, each rotated to start at its smallest corner (keeps the winding). */
 function canonicalTriangles(indices: number[]): string[] {
@@ -112,6 +115,34 @@ describe('GlobalLegacyBufferGPU', () => {
     expect(drawnTriangles(packed)).toEqual(canonicalTriangles(QUAD_TEMPLATE))
     const o = index * SECTION_META_STRIDE
     expect([...metaOf(buffer).slice(o, o + 3)]).toEqual([-7, 2, 19])
+  })
+
+  it('keeps how far each corner of a plant sways, next to the permutation and the section index', () => {
+    const swayAtlas = { width: 1024, height: 512 }
+    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64, swayAtlas })
+    buffer.addSection('pad', geometry(1), 0, 0, 0)
+    const geo = geometry(1)
+    const levels = [0, 1, 2, 1]
+    for (const [corner, level] of levels.entries()) {
+      // a 16 px tile somewhere in the atlas, corners as the mesher writes them
+      const [u, v] = tagFoliageUv(corner & 1, corner >> 1, level)
+      geo.uvs[corner * 2] = (48 + u * 16) / swayAtlas.width
+      geo.uvs[corner * 2 + 1] = (32 + v * 16) / swayAtlas.height
+    }
+    buffer.addSection('a', geo, 4, 5, 6)
+
+    const packed = quadMetaOf(buffer)[1]!
+    expect([0, 1, 2, 3].map(corner => (packed >>> (SWAY_LEVEL_SHIFT + corner * 2)) & 3)).toEqual(levels)
+    expect(unpackSectionIndex(packed)).toBe(1)
+    expect(drawnTriangles(packed)).toEqual(canonicalTriangles(QUAD_TEMPLATE))
+  })
+
+  it('nothing sways in a stream without the atlas size (water, glass)', () => {
+    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
+    const geo = geometry(1)
+    geo.uvs.fill((32 + 16 / 2048) / 512)
+    buffer.addSection('a', geo, 0, 0, 0)
+    expect((quadMetaOf(buffer)[0]! >>> SWAY_LEVEL_SHIFT) & 0xff).toBe(0)
   })
 
   it('packs vertices to 16 bytes without visible loss', () => {

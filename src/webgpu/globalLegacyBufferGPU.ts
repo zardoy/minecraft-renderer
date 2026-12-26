@@ -16,6 +16,7 @@ import * as THREE from 'three/webgpu'
 import { SECTION_META_STRIDE } from './globalBlockBufferGPU'
 import { DirtyRanges } from './dirtyRanges'
 import { VERTEX_WORDS, packVertices } from './quadVertexFormat'
+import { decodeFoliageSwayLevel } from '../mesher-shared/foliageSway'
 
 export const VERTS_PER_QUAD = 4
 export const DRAW_VERTS_PER_QUAD = 6
@@ -24,8 +25,11 @@ const WORDS_PER_QUAD = VERTS_PER_QUAD * VERTEX_WORDS
 /** 4 vertices and the quad's own word. */
 export const BYTES_PER_QUAD = WORDS_PER_QUAD * 4 + 4
 
+/** Bit position of the sway levels inside a quad's word: 2 bits for each of the 4 stored corners (see `mesher-shared/foliageSway.ts`). */
+export const SWAY_LEVEL_SHIFT = 8
 /** Bit position of the section-metadata index inside a quad's word. */
-export const SECTION_INDEX_SHIFT = 12
+export const SECTION_INDEX_SHIFT = 16
+export const SECTION_INDEX_MASK = 0xff_ff
 
 const INITIAL_CAPACITY_QUADS = 128_000
 const MIN_GROWTH_QUADS = 128_000
@@ -68,21 +72,26 @@ export type GlobalLegacyBufferGPUOptions = {
   initialCapacityQuads?: number
   maxSections?: number
   maxCapacityQuads?: number
+  /** Size of the atlas in pixels, for a stream with plants: the mesher marks what sways in the atlas coordinates. */
+  swayAtlas?: { width: number; height: number }
 }
 
 export class GlobalLegacyBufferGPU {
   /** uvec4 per vertex, see `quadVertexFormat.ts`. */
   vertices!: THREE.StorageBufferAttribute
-  /** Per quad: the corner permutation in bits 0..7 (see `quadCornerPermutation`), the owning section's metadata index in bits 12..31. */
+  /** Per quad: corner permutation in bits 0..7 (see `quadCornerPermutation`), sway levels in 8..15, the section's metadata index in 16..31. */
   quadMeta!: THREE.StorageBufferAttribute
   /** Same layout as the cube path's sectionMeta, so cullCompute can consume it. */
   readonly sectionMeta: THREE.StorageBufferAttribute
   /** Bumped whenever the storage attributes are replaced (growth): bindings must be rebuilt. */
   generation = 0
+  /** Bumped whenever geometry changes (the sun shadow map has to be drawn again). */
+  changes = 0
 
   private capacityQuads: number
   private readonly maxCapacityQuads: number
   private readonly maxSections: number
+  private readonly swayAtlas: { width: number; height: number } | undefined
 
   private verticesCpu!: Uint32Array
   private quadMetaCpu!: Uint32Array
@@ -115,7 +124,8 @@ export class GlobalLegacyBufferGPU {
   constructor(opts: GlobalLegacyBufferGPUOptions = {}) {
     this.capacityQuads = opts.initialCapacityQuads ?? INITIAL_CAPACITY_QUADS
     this.maxCapacityQuads = opts.maxCapacityQuads ?? Number.POSITIVE_INFINITY
-    this.maxSections = opts.maxSections ?? 32_768
+    this.maxSections = Math.min(opts.maxSections ?? 32_768, SECTION_INDEX_MASK + 1)
+    this.swayAtlas = opts.swayAtlas
     this.meta = new Int32Array(this.maxSections * SECTION_META_STRIDE)
     this.sectionMeta = new THREE.StorageBufferAttribute(this.meta, SECTION_META_STRIDE)
     this.allocateStorage(this.capacityQuads)
@@ -135,9 +145,15 @@ export class GlobalLegacyBufferGPU {
     this.generation++
   }
 
-  /** Corner permutation (see `quadCornerPermutation`) plus the section index above it. */
-  private static packQuad(indices: Uint32Array | Uint16Array, indexBase: number, localVertBase: number, sectionMetaIndex: number): number {
-    return (quadCornerPermutation(indices, indexBase, localVertBase) | ((sectionMetaIndex & 0xf_ff_ff) << SECTION_INDEX_SHIFT)) >>> 0
+  /** Sway levels of a quad's 4 corners. Read here because the packed 16 bit coordinates cannot hold the mesher's tiny marks. */
+  private swayLevels(uvs: Float32Array, vertex: number): number {
+    if (!this.swayAtlas) return 0
+    const { width, height } = this.swayAtlas
+    let levels = 0
+    for (let c = 0; c < VERTS_PER_QUAD; c++) {
+      levels |= decodeFoliageSwayLevel(uvs[(vertex + c) * 2]!, uvs[(vertex + c) * 2 + 1]!, width, height) << (c * 2)
+    }
+    return levels
   }
 
   addSection(sectionKey: string, geo: LegacySectionGeometry, sx: number, sy: number, sz: number): boolean {
@@ -179,7 +195,12 @@ export class GlobalLegacyBufferGPU {
   private writeGeometry(slot: Slot, geo: LegacySectionGeometry, quadCount: number): void {
     packVertices(geo, quadCount * VERTS_PER_QUAD, this.verticesCpu, slot.quadStart * VERTS_PER_QUAD)
     for (let q = 0; q < quadCount; q++) {
-      this.quadMetaCpu[slot.quadStart + q] = GlobalLegacyBufferGPU.packQuad(geo.indices, q * DRAW_VERTS_PER_QUAD, q * VERTS_PER_QUAD, slot.metaIndex)
+      const vertex = q * VERTS_PER_QUAD
+      this.quadMetaCpu[slot.quadStart + q] =
+        (quadCornerPermutation(geo.indices, q * DRAW_VERTS_PER_QUAD, vertex) |
+          (this.swayLevels(geo.uvs, vertex) << SWAY_LEVEL_SHIFT) |
+          (slot.metaIndex << SECTION_INDEX_SHIFT)) >>>
+        0
     }
     this.dirtyQuads.add(slot.quadStart, slot.quadStart + quadCount)
   }
@@ -203,6 +224,7 @@ export class GlobalLegacyBufferGPU {
     this.meta[o + 3] = quadStart
     this.meta[o + 4] = quadCount
     this.dirtyMeta.add(metaIndex, metaIndex + 1)
+    this.changes++
   }
 
   private allocate(count: number): { quadStart: number } | null {

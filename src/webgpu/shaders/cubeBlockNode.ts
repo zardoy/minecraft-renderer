@@ -39,6 +39,7 @@ import {
   min,
   abs,
   clamp,
+  length,
   pow,
   smoothstep
 } from 'three/tsl'
@@ -46,8 +47,10 @@ import {
 import { WORD0, WORD1, WORD2, WORD3 } from '../../three/shaders/cubeBlockShader'
 import { FACE_BASE, FACE_DU, FACE_DV, FACE_NORMAL } from './faceTables'
 import { faceUvTsl } from './faceUvTsl'
-import { storageTyped, ivec2n } from './tslCompat'
+import { storageTyped, ivec2n, node } from './tslCompat'
 import { fogDistanceTsl } from './fogNode'
+import { colorGrade, cubeSkyLight, emissionAlpha, facingSun, leafSway, shadowCoord } from './blockEffectsNode'
+import type { BlockEffectsGPU } from '../blockEffectsGPU'
 import { DRAW_CHUNK_QUADS, VISIBLE_SENTINEL } from '../cullCompute'
 import { DEFAULT_LIGHTMAP_PARAMS, type BlockLightmapParams } from '../../lib/blockEntityLighting'
 
@@ -76,11 +79,11 @@ export function createCubeBlockUniforms() {
 
 /** Indexes a constant table by a dynamic node value without a loop (6 entries). */
 function selectVec3(table: readonly (readonly [number, number, number])[], idx: any) {
-  let node: any = vec3(...table[table.length - 1])
+  let result: any = vec3(...table[table.length - 1])
   for (let i = table.length - 2; i >= 0; i--) {
-    node = select(idx.equal(int(i)), vec3(...table[i]), node)
+    result = select(idx.equal(int(i)), vec3(...table[i]), result)
   }
-  return node
+  return result
 }
 
 /** Mirrors `applyLightmap` in blockEntityLighting.ts / APPLY_LIGHTMAP_GLSL. */
@@ -132,6 +135,9 @@ export type CubeBlockMaterialOptions = {
    * of their own: 7-20% less GPU time per frame on an M-series Mac at render distance 16.
    */
   cutout?: boolean
+  effects?: BlockEffectsGPU
+  /** Depth only, seen from the sun: positions relative to the camera's section go through this matrix. */
+  casterMatrix?: THREE.Matrix4
 }
 
 export function createCubeBlockNodeMaterial(
@@ -144,6 +150,9 @@ export function createCubeBlockNodeMaterial(
   material.fog = false
   material.name = opts.cutout ? 'cutoutCubeBlockNodeMaterial' : 'cubeBlockNodeMaterial'
   const tilesPerRow = Math.max(1, Math.round((res.atlas.image as { width: number }).width / 16))
+  const fx = opts.casterMatrix ? undefined : opts.effects
+  const casterMatrix = opts.casterMatrix && node(uniform(opts.casterMatrix))
+  const shadows = !!fx && fx.switches.sunShadows !== 'off' && !!fx.shadowMap
 
   const faceWordsBuf = storageTyped(res.faceWords, 'uvec4', res.faceWords.count).toReadOnly()
   const visibleBuf = storageTyped(res.visibleFaces, 'uint', res.visibleFaces.count).toReadOnly()
@@ -157,6 +166,9 @@ export function createCubeBlockNodeMaterial(
   // the same at all 4 corners: worked out here once per vertex instead of per pixel
   const vTileOrigin = ivec2n(0, 0).toVar('vTileOrigin').toVarying()
   const vTintShade = vec3(1).toVar('vTintShade').toVarying()
+  const vShadowCoord = shadows ? vec3(0).toVar('vShadowCoord').toVarying() : undefined
+  /** x: facing the sun, y: sideways distance from the camera. */
+  const vShadowFacing = shadows ? vec2(0).toVar('vShadowFacing').toVarying() : undefined
 
   material.vertexNode = Fn(() => {
     // one instance = one chunk of the visible list, 4 indexed corners per face
@@ -241,13 +253,20 @@ export function createCubeBlockNodeMaterial(
 
     const facePos = selectVec3(FACE_BASE, faceIdI).add(selectVec3(FACE_DU, faceIdI).mul(u01)).add(selectVec3(FACE_DV, faceIdI).mul(v01))
     const blockLocal = vec3(float(lx), float(ly), float(lz))
-    const relativePos = sectionBase.add(u.originDelta).add(facePos).add(blockLocal).sub(u.cameraOriginFrac)
+    const sectionPos = sectionBase.add(facePos).add(blockLocal).toVar()
+    // leaves have holes in their texture, so they are all in this pass
+    if (opts.cutout && fx?.switches.wavingFoliage) sectionPos.addAssign(leafSway(texIndex, sectionPos, fx))
+    const relativePos = sectionPos.add(u.originDelta).sub(u.cameraOriginFrac).toVar()
+    if (fx && vShadowCoord && vShadowFacing) {
+      const normal = selectVec3(FACE_NORMAL, faceIdI).toVar()
+      vShadowCoord.assign(shadowCoord(sectionPos, normal, fx.uniforms))
+      vShadowFacing.assign(vec2(facingSun(normal, fx.uniforms), length(relativePos.xz)))
+    }
 
-    const mvPosition = modelViewMatrix.mul(vec4(relativePos, 1))
     vFogDepth.assign(fogDistanceTsl(relativePos, u.fogNear))
 
     // sentinel (past this frame's visible count): all corners on one point outside the clip volume
-    const clip = cameraProjectionMatrix.mul(mvPosition).toVar()
+    const clip = (casterMatrix ? casterMatrix.mul(vec4(sectionPos, 1)) : cameraProjectionMatrix.mul(modelViewMatrix.mul(vec4(relativePos, 1)))).toVar()
     If(live.not(), () => {
       clip.assign(vec4(2, 2, 2, 1))
     })
@@ -256,6 +275,7 @@ export function createCubeBlockNodeMaterial(
 
   material.fragmentNode = Fn(() => {
     // Pixelated atlas sample (texelFetch equivalent, no filtering).
+    if (casterMatrix && !opts.cutout) return vec4(1)
     const texel = vTileOrigin.add(clamp(ivec2n(vUv.mul(16)), ivec2n(0), ivec2n(15)))
     const baseColor = texture(res.atlas).load(texel).toVar()
 
@@ -265,12 +285,18 @@ export function createCubeBlockNodeMaterial(
       })
     }
 
-    const L = max(vBlockLight, min(vSkyLight, u.skyLevel))
+    if (casterMatrix) return vec4(1)
+
+    let sky: any = min(vSkyLight, u.skyLevel)
+    if (fx && vShadowCoord && vShadowFacing) sky = cubeSkyLight(sky, vShadowCoord, vShadowFacing.y, vShadowFacing.x, fx)
+    const L = max(vBlockLight, sky)
     const Lm = applyLightmapTsl(L, u)
     const aoFactor = mix(vAo.mul(0.8).add(0.2), vAo, u.shadingTheme)
 
-    // Full cubes are always alpha 1.
-    const out = vec4(baseColor.rgb.mul(vTintShade).mul(Lm.mul(aoFactor)), 1).toVar()
+    // full cubes are opaque; with bloom on, alpha carries how much they glow
+    const alpha = fx?.switches.blockEmission ? emissionAlpha(vTileOrigin.div(int(16)), baseColor.rgb.mul(vTintShade), fx) : float(1)
+    const lit = baseColor.rgb.mul(vTintShade).mul(Lm.mul(aoFactor))
+    const out = vec4(fx?.switches.colorGrading ? colorGrade(lit, fx.uniforms) : lit, alpha).toVar()
 
     If(u.fogEnabled.greaterThan(0.5), () => {
       const fogFactor = smoothstep(u.fogNear, u.fogFar, vFogDepth)
@@ -281,7 +307,7 @@ export function createCubeBlockNodeMaterial(
   })()
 
   material.transparent = false
-  material.side = THREE.FrontSide
+  material.side = casterMatrix ? THREE.DoubleSide : THREE.FrontSide
   material.depthWrite = true
   material.depthTest = true
 

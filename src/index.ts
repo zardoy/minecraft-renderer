@@ -78,7 +78,6 @@ export type { FrameStats as WebGpuFrameStats } from './webgpu/documentRendererGP
 export { WorldRendererWebGPU } from './webgpu/worldRendererWebGPU'
 export { GlobalBlockBufferGPU } from './webgpu/globalBlockBufferGPU'
 export { GlobalLegacyBufferGPU } from './webgpu/globalLegacyBufferGPU'
-export { createGodRaysPostProcessing, godRaysNode, updateSunScreenPos } from './webgpu/effects/godRays'
 
 export { DocumentRenderer, addCanvasForWorker, isWebWorker } from './three/documentRenderer'
 export { MC_RENDERER_DEBUG_OVERLAY_CLASS } from './lib/ui/newStats'

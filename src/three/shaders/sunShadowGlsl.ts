@@ -11,7 +11,7 @@
 /** Sky light that still reaches a fully shadowed surface (sky ambient), as a factor of the unshadowed sky light. */
 export const SHADOWED_SKY_LIGHT = 0.6
 
-const SOFT_DISK = [
+export const SOFT_DISK = [
   [-0.358, -0.704],
   [0.207, 0.546],
   [-0.33, 0.352],

@@ -48,6 +48,10 @@ import { createHoldingBlock } from '../three/holdingBlockFactory'
 import type { IHoldingBlock } from '../three/holdingBlockTypes'
 import { getItemUv } from '../three/appShared'
 import { loadThreeJsTextureFromBitmap } from '../three/threeJsUtils'
+import { animateBlocksAtlas, type AnimatedBlockTextures } from '../three/blockAnimations'
+import { createPostFrameInfo, POST_EFFECTS_OFF, updatePostFrameInfo, type PostEffectSettings, type PostFrameInfo } from '../three/postFrame'
+import { createAtlasFrameWriter } from './atlasFrameWriter'
+import { PostProcessingGPU } from './postProcessingGPU'
 import type { ItemSpecificContextProperties } from '../playerState/types'
 import { DocumentRendererGPU, type FrameStats } from './documentRendererGPU'
 import type { GlobalLegacyBufferGPU, LegacySectionGeometry } from './globalLegacyBufferGPU'
@@ -148,6 +152,11 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   private skyLevel = 1
   private lastRenderTime = 0
   private readonly smoothFov = new SmoothFov()
+  private blockAnimations: AnimatedBlockTextures | undefined
+  private readonly atlasFrames: ReturnType<typeof createAtlasFrameWriter>
+  private readonly postProcessing: PostProcessingGPU
+  private readonly postEffects: PostEffectSettings = { ...POST_EFFECTS_OFF }
+  private readonly postFrameInfo: PostFrameInfo
   private readonly _cameraPos = new THREE.Vector3()
   private readonly _cameraOffset = new THREE.Vector3()
 
@@ -164,6 +173,9 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
       : 'WebGPU'
 
     this.scene = this.documentRenderer.scene
+    this.atlasFrames = createAtlasFrameWriter(this.documentRenderer.renderer)
+    this.postProcessing = new PostProcessingGPU(this.documentRenderer.renderer)
+    this.postFrameInfo = createPostFrameInfo(this.documentRenderer.camera)
     this.scene.background = new THREE.Color(this.initOptions.config.sceneBackground)
     this.sceneOrigin = new SceneOrigin(this.scene)
     this.cameraContainer.add(this.documentRenderer.camera)
@@ -299,18 +311,24 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     occlusion.addColumn(Math.floor(x / 16), Math.floor(z / 16))
   }
 
-  /** Atlases for entity item / block models; the world shaders keep sampling the backend's own atlas copy. */
+  /** Atlases for entity item / block models. The world shaders keep sampling the atlas the backend started with, shared while it is the same. */
   override async updateAssetsData(): Promise<void> {
     const resources = this.resourcesManager.currentResources
     if (resources?.blocksAtlasImage) {
+      const worldAtlas = this.documentRenderer.atlas
       const previous = this.material.map
-      const blocks = loadThreeJsTextureFromBitmap(resources.blocksAtlasImage)
-      blocks.flipY = false
-      blocks.generateMipmaps = false
-      blocks.needsUpdate = true
+      let blocks = worldAtlas
+      if (worldAtlas.image !== resources.blocksAtlasImage) {
+        blocks = loadThreeJsTextureFromBitmap(resources.blocksAtlasImage)
+        blocks.flipY = false
+        blocks.generateMipmaps = false
+        blocks.needsUpdate = true
+      }
       this.material.map = blocks
       this.material.needsUpdate = true
-      previous?.dispose()
+      if (previous !== worldAtlas) previous?.dispose()
+      this.blockAnimations?.dispose()
+      this.blockAnimations = animateBlocksAtlas(blocks, resources)
     }
     if (resources?.itemsAtlasImage) {
       const previous = this.itemsTexture as THREE.Texture | undefined
@@ -619,6 +637,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   timeUpdated(newTime: number): void {
     this.modules.updateTimeOfDay(newTime)
     this.skyboxRenderer.updateTime(newTime)
+    this.documentRenderer.sunShadows.updateTime(newTime)
     this.syncSkyLevelFromTime(newTime)
   }
 
@@ -657,14 +676,35 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     // from where the third-person camera is, not the player: it can see sections around a corner that the player cannot
     if (this.playerStateUtils.isThirdPerson()) from.add(camera.getWorldPosition(this._cameraOffset))
     this.documentRenderer.updateOcclusion(this.isSmartCullEnabled(), Math.floor(from.x / 16), Math.floor(from.y / 16), Math.floor(from.z / 16))
-    this.documentRenderer.renderFrame()
+    this.blockAnimations?.update(this.atlasFrames, start, this.worldRendererConfig.animatedTextures)
+    this.syncEffects(start)
+    const post = this.postProcessing.begin(this.postEffects)
+    this.documentRenderer.renderFrame(() => {
+      this.documentRenderer.sunShadows.update(this.worldRendererConfig, start, this.cameraWorldPos, this._sectionOriginRel, this._cameraOriginFrac)
+    })
+    if (post) this.postProcessing.afterWorld(updatePostFrameInfo(this.postFrameInfo, this, camera))
     this.renderHands()
+    if (post) this.postProcessing.end()
     this.documentRenderer.endFrame()
 
     const totalTime = performance.now() - start
     this.renderTimeAvgCount++
     this.renderTimeAvg = (this.renderTimeAvg * (this.renderTimeAvgCount - 1) + totalTime) / this.renderTimeAvgCount
     this.renderTimeMax = Math.max(this.renderTimeMax, totalTime)
+  }
+
+  /** Effect settings of this frame, for the block shaders and the post effects. */
+  private syncEffects(now: number): void {
+    const config = this.worldRendererConfig
+    const { effects, sunShadows } = this.documentRenderer
+    sunShadows.setEnabled(config.sunShadows !== 'off')
+    effects.sync(config, now, this._sectionOriginRel)
+    const post = this.postEffects
+    post.antialiasing = config.antialiasing
+    post.bloom = config.bloom
+    post.godRays = config.godRays
+    post.vignette = config.vignette
+    post.motionBlur = config.motionBlur
   }
 
   changeBackgroundColor(color: [number, number, number]): void {
@@ -702,6 +742,8 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.clearPendingSectionUpdates()
     this.holdingBlock.dispose()
     this.holdingBlockLeft.dispose()
+    this.blockAnimations?.dispose()
+    this.postProcessing.dispose()
     super.destroy()
     this.documentRenderer.clearWorld()
   }

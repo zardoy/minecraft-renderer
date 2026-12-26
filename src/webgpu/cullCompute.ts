@@ -365,8 +365,17 @@ const _frustum = new THREE.Frustum()
 const _viewProj = new THREE.Matrix4()
 
 export function updateFrustumPlanes(planes: THREE.StorageBufferAttribute, camera: THREE.Camera, reversedDepth = false): void {
-  _viewProj.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
-  _frustum.setFromProjectionMatrix(_viewProj, camera.coordinateSystem, reversedDepth)
+  setFrustumPlanes(planes, _viewProj.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse), camera.coordinateSystem, reversedDepth)
+}
+
+/** The same from any matrix to clip space. */
+export function setFrustumPlanes(
+  planes: THREE.StorageBufferAttribute,
+  toClip: THREE.Matrix4,
+  coordinateSystem: THREE.CoordinateSystem,
+  reversedDepth: boolean
+): void {
+  _frustum.setFromProjectionMatrix(toClip, coordinateSystem, reversedDepth)
   const arr = planes.array as Float32Array
   for (const [i, p] of _frustum.planes.entries()) {
     arr[i * 4] = p.normal.x

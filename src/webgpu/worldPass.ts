@@ -26,6 +26,8 @@ export interface WorldStream {
   readonly sectionMeta: THREE.StorageBufferAttribute
   /** Changes whenever the stream's storage attributes are replaced. */
   readonly generation: number
+  /** Changes with every change of the geometry. */
+  readonly changes: number
   /** Items (faces or quads) the storage can hold; sizes the visible list. */
   readonly capacity: number
   /** Section slots the cull must cover. */
@@ -44,6 +46,8 @@ export type WorldPassShared = {
   /** `OcclusionGrid.hidden`, shared by all passes. */
   occlusion: THREE.StorageBufferAttribute
   cullUniforms: CullUniforms
+  /** The materials are built again when its `version` changes. */
+  effects: { readonly version: number }
 }
 
 /** Storage attributes of a stream (its own plus the visible list), released when replaced. */
@@ -60,6 +64,7 @@ export class WorldPass<S extends WorldStream> {
   private readonly bucketStarts: THREE.ComputeNode | undefined
   private finalize: THREE.ComputeNode | undefined
   private builtGeneration = -1
+  private builtEffects = -1
   private bound: BoundAttributes = new Set()
 
   constructor(
@@ -93,12 +98,12 @@ export class WorldPass<S extends WorldStream> {
 
   private rebuild(): void {
     const visible = createVisibleList(this.stream.capacity)
-    const previousMaterial = this.mesh.material as THREE.Material | THREE.Material[] | undefined
     const previousCulls = this.culls
     const previousFinalize = this.finalize
     const previousBound = this.bound
 
-    this.mesh.material = this.createMaterial(this.stream, visible)
+    this.visible = visible
+    this.rebuildMaterial(visible)
     const resources = {
       sectionMeta: this.stream.sectionMeta,
       visible,
@@ -111,11 +116,9 @@ export class WorldPass<S extends WorldStream> {
       ? (['count', 'write'] as const).map(phase => createSectionCull(resources, this.shared.cullUniforms, { buckets, phase }))
       : [createSectionCull(resources, this.shared.cullUniforms)]
     this.finalize = createCullFinalize(resources)
-    this.visible = visible
     this.builtGeneration = this.stream.generation
     this.bound = new Set([visible, ...this.streamAttributes(this.stream)])
 
-    if (previousMaterial && !Array.isArray(previousMaterial)) previousMaterial.dispose()
     for (const cull of previousCulls) cull.dispose()
     previousFinalize?.dispose()
     // GPU buffers of replaced attributes; WebGPU defers the free until in-flight work is done
@@ -125,10 +128,18 @@ export class WorldPass<S extends WorldStream> {
     }
   }
 
-  /** Before the frame: queue uploads, rebind after growth. */
-  prepare(): boolean {
-    const pending = this.stream.flushUploads()
+  private rebuildMaterial(visible: THREE.StorageBufferAttribute): void {
+    const previous = this.mesh.material as THREE.Material | THREE.Material[] | undefined
+    this.builtEffects = this.shared.effects.version
+    this.mesh.material = this.createMaterial(this.stream, visible)
+    if (previous && !Array.isArray(previous)) previous.dispose()
+  }
+
+  /** Before the frame: queue uploads (unless another pass of the same stream did), rebind after growth, follow switched effects. */
+  prepare(upload = true): boolean {
+    const pending = upload && this.stream.flushUploads()
     if (this.stream.generation !== this.builtGeneration) this.rebuild()
+    else if (this.shared.effects.version !== this.builtEffects) this.rebuildMaterial(this.visible!)
     return pending
   }
 
