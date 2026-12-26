@@ -58,7 +58,13 @@ export const createCanvas = (width: number, height: number): OffscreenCanvas => 
 export async function loadImageFromUrl(imageUrl: string): Promise<ImageBitmap> {
   const response = await fetch(imageUrl)
   const blob = await response.blob()
-  return createImageBitmap(blob)
+  try {
+    return await createImageBitmap(blob)
+  } catch (err) {
+    // the browser's own message ("Cannot create an ImageBitmap from an empty buffer") does not say which image. data: urls are long
+    const shortUrl = imageUrl.length > 200 ? `${imageUrl.slice(0, 200)}...` : imageUrl
+    throw new Error(`Could not load image ${shortUrl} (HTTP ${response.status}, ${blob.size} bytes)`, { cause: err })
+  }
 }
 
 export const versionToNumber = (ver: string) => {
