@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { BlockBreakParticlesModule } from '../modules/blockBreakParticles'
 import { ParticleQuads } from '../modules/particleQuads'
 import { SceneOrigin } from '../sceneOrigin'
@@ -18,7 +18,10 @@ const setup = () => {
     itemsTexture: new THREE.Texture(),
     resourcesManager: {
       currentResources: {
-        blocksAtlasJson: { suSv: 0.25, textures: { stone: { u: 0.5, v: 0.25 } } },
+        blocksAtlasJson: {
+          suSv: 0.25,
+          textures: Object.fromEntries(['stone', 'oak_leaves', 'spruce_leaves', 'cherry_leaves'].map(name => [name, { u: 0.5, v: 0.25 }]))
+        },
         itemsAtlasJson: { suSv: 0.25, textures: { bread: { u: 0, v: 0 } } }
       }
     }
@@ -91,4 +94,22 @@ test('squares face the eye like a mesh turned with lookAt', () => {
     const actual = new THREE.Vector3().fromBufferAttribute(quads.mesh.geometry.getAttribute('position'), i)
     expect(actual.distanceTo(expected)).toBeLessThan(1e-5)
   }
+})
+
+test('leaves have the colour of the block, also when the game data has no tints for them', () => {
+  vi.stubGlobal('loadedData', { tints: { foliage: { data: [] }, constant: { data: [] } } })
+  const colorOf = (blockName: string, biomeName?: string) => {
+    const { module, scene } = setup()
+    module.spawnBlockBreakParticles(100_002, 70, -200_000, blockName, floor, biomeName)
+    module.render(0)
+    const color = visibleMeshes(scene)[0]!.geometry.getAttribute('color')
+    // particles are the block's colour at 60 %
+    return [color.getX(0), color.getY(0), color.getZ(0)].map(v => Math.round((v / 0.6) * 255))
+  }
+  expect(colorOf('stone')).toEqual([255, 255, 255])
+  expect(colorOf('spruce_leaves')).toEqual([0x61, 0x99, 0x61])
+  expect(colorOf('oak_leaves', 'swamp')).toEqual([0x6a, 0x70, 0x39])
+  expect(colorOf('oak_leaves', 'a_biome_of_a_newer_version')).toEqual([0x59, 0xae, 0x30])
+  expect(colorOf('cherry_leaves')).toEqual([255, 255, 255])
+  vi.unstubAllGlobals()
 })

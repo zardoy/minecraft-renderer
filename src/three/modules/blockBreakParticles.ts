@@ -1,58 +1,31 @@
 import * as THREE from 'three'
+import tintsJson from '../../mesher-shared/blockTints.json'
 import type { ModuleHost, RendererModuleController, RendererModuleManifest } from '../rendererModuleSystem'
 import { ParticleQuads } from './particleQuads'
 
-// --- Tint data (lazy-loaded from globalThis.loadedData.tints at runtime) ---
-const tints: Record<string, Record<string, [number, number, number]>> = {}
-let tintsInitialized = false
+type Tint = [number, number, number]
 
-function ensureTintsLoaded(): void {
-  if (tintsInitialized) return
-  const tintsData = (globalThis as any).loadedData?.tints
-  if (!tintsData) return
-  for (const key of Object.keys(tintsData)) {
-    tints[key] = prepareTints(tintsData[key])
-  }
-  tintsInitialized = true
+const tintToGl = (tint: number): Tint => [((tint >> 16) & 0xff) / 255, ((tint >> 8) & 0xff) / 255, (tint & 0xff) / 255]
+
+/** From the table the blocks are tinted with; the game data of newer versions has no defaults and no spruce, birch and lily pad colours. */
+function lookUpTint(table: { default: number; data: Array<{ keys: Array<string | number>; color: number }> }, key: string): Tint {
+  return tintToGl(table.data.find(entry => entry.keys.includes(key))?.color ?? table.default)
 }
 
-function prepareTints(data: any): Record<string, [number, number, number]> {
-  const result: Record<string, [number, number, number]> = {}
-  const defaultColor = tintToGl(data.default ?? 0xffffff)
-  if (data.data) {
-    for (const entry of data.data) {
-      const color = tintToGl(entry.color)
-      for (const key of entry.keys) {
-        result[key] = color
-      }
-    }
-  }
-  return new Proxy(result, {
-    get(target, prop: string) {
-      return target[prop] ?? defaultColor
-    }
-  })
-}
+const NO_TINT: Tint = [1, 1, 1]
+const CONSTANT_TINTED = new Set(['birch_leaves', 'spruce_leaves', 'lily_pad'])
+/** Coloured in their texture. */
+const UNTINTED_LEAVES = new Set(['cherry_leaves', 'pale_oak_leaves', 'azalea_leaves', 'flowering_azalea_leaves'])
+const GRASS_TINTED = new Set(['short_grass', 'tall_grass', 'fern', 'large_fern', 'potted_fern', 'sugar_cane', 'grass', 'bush', 'leaf_litter'])
 
-function tintToGl(tint: number): [number, number, number] {
-  return [((tint >> 16) & 0xff) / 255, ((tint >> 8) & 0xff) / 255, (tint & 0xff) / 255]
-}
-
-function resolveTintColor(blockName: string, biomeName: string): [number, number, number] {
-  ensureTintsLoaded()
-  if (blockName === 'grass_block') return [1, 1, 1]
-  if (blockName === 'redstone_wire') return [1, 1, 1]
-  if (blockName === 'birch_leaves' || blockName === 'spruce_leaves' || blockName === 'lily_pad') {
-    return tints.constant?.[blockName] ?? [1, 1, 1]
-  }
-  if (blockName.includes('leaves') || blockName === 'vine') {
-    return tints.foliage?.[biomeName] ?? [1, 1, 1]
-  }
-  const grassTintedBlocks = ['short_grass', 'tall_grass', 'fern', 'large_fern', 'sugar_cane', 'grass']
-  if (grassTintedBlocks.includes(blockName)) {
-    return tints.grass?.[biomeName] ?? [1, 1, 1]
-  }
-  return [1, 1, 1]
+function resolveTintColor(blockName: string, biomeName: string): Tint {
+  // grass_block is not here: its particles are the dirt of its side
+  if (CONSTANT_TINTED.has(blockName)) return lookUpTint(tintsJson.constant, blockName)
+  if ((blockName.endsWith('leaves') && !UNTINTED_LEAVES.has(blockName)) || blockName === 'vine') return lookUpTint(tintsJson.foliage, biomeName)
+  if (GRASS_TINTED.has(blockName)) return lookUpTint(tintsJson.grass, biomeName)
+  // the power is not known here: unpowered
+  if (blockName === 'redstone_wire') return tintToGl(tintsJson.redstone.default)
+  return NO_TINT
 }
 
 interface BreakParticle {
