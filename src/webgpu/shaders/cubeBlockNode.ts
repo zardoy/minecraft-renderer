@@ -47,6 +47,7 @@ import { WORD0, WORD1, WORD2, WORD3 } from '../../three/shaders/cubeBlockShader'
 import { FACE_BASE, FACE_DU, FACE_DV, FACE_NORMAL } from './faceTables'
 import { faceUvTsl } from './faceUvTsl'
 import { storageTyped, ivec2n } from './tslCompat'
+import { fogDistanceTsl } from './fogNode'
 import { DRAW_CHUNK_QUADS, VISIBLE_SENTINEL } from '../cullCompute'
 import { DEFAULT_LIGHTMAP_PARAMS, type BlockLightmapParams } from '../../lib/blockEntityLighting'
 
@@ -243,7 +244,7 @@ export function createCubeBlockNodeMaterial(
     const relativePos = sectionBase.add(u.originDelta).add(facePos).add(blockLocal).sub(u.cameraOriginFrac)
 
     const mvPosition = modelViewMatrix.mul(vec4(relativePos, 1))
-    vFogDepth.assign(mvPosition.z.negate())
+    vFogDepth.assign(fogDistanceTsl(relativePos, u.fogNear))
 
     // sentinel (past this frame's visible count): all corners on one point outside the clip volume
     const clip = cameraProjectionMatrix.mul(mvPosition).toVar()

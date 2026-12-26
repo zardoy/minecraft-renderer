@@ -38,6 +38,7 @@ import {
 } from 'three/tsl'
 
 import { storageTyped } from './tslCompat'
+import { fogDistanceTsl } from './fogNode'
 import { SECTION_INDEX_SHIFT, type GlobalLegacyBufferGPU } from '../globalLegacyBufferGPU'
 import { unpackVertexTsl } from '../quadVertexFormat'
 import { SECTION_META_STRIDE } from '../globalBlockBufferGPU'
@@ -132,7 +133,7 @@ export function createLegacyBlockNodeMaterial(
     const relativePos = sectionBase.add(u.originDelta).add(vertex.position).add(vec3(8)).sub(u.cameraOriginFrac)
 
     const mvPosition = modelViewMatrix.mul(vec4(relativePos, 1))
-    vFogDepth.assign(mvPosition.z.negate())
+    vFogDepth.assign(fogDistanceTsl(relativePos, u.fogNear))
     const clip = cameraProjectionMatrix.mul(mvPosition).toVar()
     If(live.not(), () => {
       clip.assign(vec4(2, 2, 2, 1))

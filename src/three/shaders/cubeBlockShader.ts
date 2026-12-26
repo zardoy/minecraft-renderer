@@ -1,3 +1,4 @@
+import { BLOCK_FOG_PARS_VERTEX_GLSL, BLOCK_FOG_VERTEX_GLSL } from '../fogDistance'
 import * as THREE from 'three'
 import { APPLY_LIGHTMAP_GLSL, DEFAULT_LIGHTMAP_PARAMS, type BlockLightmapParams } from '../../lib/blockEntityLighting'
 import { FOLIAGE_SWAY_GLSL } from './foliageSwayGlsl'
@@ -82,9 +83,7 @@ out float vFragDepth;
 // why our blocks looked unaffected by distance haze while neighbouring legacy meshes
 // faded into the fog. createCubeBlockMaterial sets fog: true and merges
 // UniformsLib.fog so Three.js can auto-refresh the fog uniforms each frame.
-#ifdef USE_FOG
-out float vFogDepth;
-#endif
+${BLOCK_FOG_PARS_VERTEX_GLSL}
 
 // projectionMatrix / modelViewMatrix: injected by Three.js ShaderMaterial (do not redeclare)
 
@@ -214,10 +213,7 @@ ${faceUvGlsl}
     vFragDepth = 1.0 + gl_Position.w;
 #endif
 
-#ifdef USE_FOG
-    // Mirrors three.js fog_vertex chunk: view-space depth (positive in front of camera).
-    vFogDepth = -mvPosition.z;
-#endif
+${BLOCK_FOG_VERTEX_GLSL}
 }
 `
 

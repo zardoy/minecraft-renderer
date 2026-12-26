@@ -33,6 +33,7 @@ import { EntityLightController } from '../lighting/entity/entityLightController'
 import { SceneOrigin } from '../three/sceneOrigin'
 import { CameraShake } from '../three/cameraShake'
 import { SmoothFov } from '../three/smoothFov'
+import { createSceneFogNode } from './shaders/fogNode'
 import { placeThirdPersonCamera, resetThirdPersonCamera, thirdPersonDistance } from '../three/thirdPersonCamera'
 import { CursorBlock } from '../three/world/cursorBlock'
 import { SectionBorders } from '../three/world/sectionBorder'
@@ -648,6 +649,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
 
     this.skyboxRenderer.update(this.getCameraPosition(), this.viewDistance, deltaTime)
     const fog = this.scene.fog as THREE.Fog | null
+    if (fog) this.scene.fogNode ??= createSceneFogNode(fog)
     this.documentRenderer.setFog(fog?.color ?? null, fog?.near, fog?.far)
 
     this.applyPendingSectionUpdates()

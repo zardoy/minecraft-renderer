@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { DebugGui } from '../lib/DebugGui'
 import { loadThreeJsTextureFromUrlSync } from './threeJsUtils'
+import { AIR_FOG_NEAR, WATER_FOG_NEAR } from './fogDistance'
 import { DEFAULT_WATER_FOG_COLOR, getWaterFogEnd, waterFogColorToRgb } from './waterFog'
 
 export const DEFAULT_TEMPERATURE = 0.75
@@ -10,6 +11,15 @@ export const DEFAULT_TEMPERATURE = 0.75
  * i.e. by who was created first: without an order of their own they covered the block outline.
  */
 const SKY_PLANE_RENDER_ORDER = -100
+
+/** Average of the middle rows of an equirectangular image, which are the ones at eye level. */
+function averageHorizonColor(image: OffscreenCanvas): THREE.Color {
+  const pixel = new OffscreenCanvas(1, 1).getContext('2d')!
+  pixel.imageSmoothingQuality = 'high'
+  pixel.drawImage(image, 0, image.height * 0.45, image.width, image.height * 0.1, 0, 0, 1, 1)
+  const [r = 0, g = 0, b = 0] = pixel.getImageData(0, 0, 1, 1).data
+  return new THREE.Color(r / 255, g / 255, b / 255)
+}
 
 export class SkyboxRenderer {
   private texture: THREE.Texture | null = null
@@ -38,6 +48,8 @@ export class SkyboxRenderer {
   private readonly fog = new THREE.Fog(0x00_00_00, 0, 1)
   private readonly backgroundColor = new THREE.Color()
   private readonly tempColor = new THREE.Color()
+  /** Of the skybox image where the terrain ends: the fog fades into it. */
+  private readonly imageHorizonColor = new THREE.Color()
 
   private readonly brightnessAtPosition = 1
   debugGui: DebugGui
@@ -60,9 +72,7 @@ export class SkyboxRenderer {
       }
     )
 
-    if (!initialImage) {
-      this.createGradientSky()
-    }
+    this.createGradientSky()
     // this.debugGui.activate()
   }
 
@@ -77,13 +87,13 @@ export class SkyboxRenderer {
     const { texture, promise } = loadThreeJsTextureFromUrlSync(imageUrl)
     await promise
     texture.mapping = THREE.EquirectangularReflectionMapping
-    texture.colorSpace = THREE.SRGBColorSpace
     // Keep pixelated look
     texture.minFilter = THREE.NearestFilter
     texture.magFilter = THREE.NearestFilter
     texture.needsUpdate = true
     this.texture?.dispose()
     this.texture = texture
+    this.imageHorizonColor.copy(averageHorizonColor(texture.image as OffscreenCanvas))
 
     // Create or update the skybox
     if (this.mesh) {
@@ -99,31 +109,26 @@ export class SkyboxRenderer {
       // Create material using the loaded texture
       const material = new THREE.MeshBasicMaterial({
         map: this.texture,
-        side: THREE.FrontSide // Changed to FrontSide since we're flipping the geometry
+        side: THREE.FrontSide, // Changed to FrontSide since we're flipping the geometry
+        fog: false, // the image is the sky: it is farther than any fog reaches and would only show the fog's colour
+        depthTest: false,
+        depthWrite: false
       })
 
       // Create and add the skybox mesh
       this.mesh = new THREE.Mesh(geometry, material)
+      this.mesh.renderOrder = SKY_PLANE_RENDER_ORDER
       this.scene.add(this.mesh)
     }
+    this.updateSkyColors()
   }
 
   update(cameraPosition: THREE.Vector3, newViewDistance: number, deltaSeconds = 0) {
     if (this.inWater) this.underwaterSeconds += deltaSeconds
     if (newViewDistance !== this.viewDistance) {
       this.viewDistance = newViewDistance
-      this.updateSkyColors()
     }
-
-    if (this.mesh) {
-      // Update skybox position
-      this.mesh.position.set(0, 0, 0)
-    } else if (this.skyMesh) {
-      // Update gradient sky position
-      this.skyMesh.position.set(0, 0, 0)
-      this.voidMesh?.position.set(0, 0, 0)
-      this.updateSkyColors() // Update colors based on time of day
-    }
+    this.updateSkyColors()
   }
 
   // Update world time
@@ -344,12 +349,11 @@ export class SkyboxRenderer {
       return
     }
 
-    // Show skybox meshes when default skybox is enabled
-    this.skyMesh.visible = true
-    this.voidMesh.visible = true
-    if (this.mesh) {
-      this.mesh.visible = true
-    }
+    // The image replaces the gradient; under water the planes take over, in the colour of the water fog
+    const showImage = !!this.mesh && !this.inWater
+    if (this.mesh) this.mesh.visible = showImage
+    this.skyMesh.visible = !showImage
+    this.voidMesh.visible = !showImage
 
     // Update fog brightness with smooth transition
     this.prevFogBrightness = this.fogBrightness
@@ -361,7 +365,7 @@ export class SkyboxRenderer {
     if (this.inWater) {
       const fogColor = this.tempColor.setRGB(...waterFogColorToRgb(this.waterFogColor))
       const fogEnd = Math.min(getWaterFogEnd(this.underwaterSeconds, this.waterBreathing), this.viewDistance * 16 * this.distanceFactor)
-      this.applyFog(fogColor, 0, fogEnd)
+      this.applyFog(fogColor, WATER_FOG_NEAR, fogEnd)
 
       // Looking at the sky or void from below the surface shows the water fog colour.
       ;(this.skyMesh.material as THREE.MeshBasicMaterial).color.copy(fogColor)
@@ -387,7 +391,9 @@ export class SkyboxRenderer {
     const green = (fogColor.y + (skyColor.y - fogColor.y) * viewFactor) * clampedBrightness * interpolatedBrightness
     const blue = (fogColor.z + (skyColor.z - fogColor.z) * viewFactor) * clampedBrightness * interpolatedBrightness
 
-    this.applyFog(this.tempColor.setRGB(red, green, blue), 0.0025, viewDistance * this.distanceFactor)
+    if (showImage) this.tempColor.copy(this.imageHorizonColor)
+    else this.tempColor.setRGB(red, green, blue)
+    this.applyFog(this.tempColor, AIR_FOG_NEAR, viewDistance * this.distanceFactor)
     ;(this.skyMesh.material as THREE.MeshBasicMaterial).color.setRGB(skyColor.x, skyColor.y, skyColor.z)
     ;(this.voidMesh.material as THREE.MeshBasicMaterial).color.setRGB(skyColor.x * 0.2 + 0.04, skyColor.y * 0.2 + 0.04, skyColor.z * 0.6 + 0.1)
   }

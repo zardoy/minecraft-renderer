@@ -59,6 +59,7 @@ import {
   THIRD_PERSON_DISTANCE
 } from './thirdPersonCamera'
 import { SmoothFov } from './smoothFov'
+import { installFogDistance } from './fogDistance'
 import { BUILTIN_MODULES } from './modules/index'
 import { formatPerformanceFactorsDebug, PerformanceMonitor } from '../performanceMonitor'
 import { ShaderWarmup } from './shaderWarmup'
@@ -266,6 +267,7 @@ export class WorldRendererThree extends WorldRendererCommon {
     this.modules = new RendererModules<WorldRendererThree>(this, this.onRender, BUILTIN_MODULES)
 
     // Initialize skybox renderer
+    installFogDistance()
     this.skyboxRenderer = new SkyboxRenderer(this.realScene, false, null)
     void this.skyboxRenderer.init()
 
