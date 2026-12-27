@@ -27,9 +27,9 @@ export type TunnelBackground = {
 }
 
 export const TUNNEL_LOOKS = {
-  full: { patterns: undefined, speed: 110, brightness: 1 },
+  full: { patterns: undefined, speed: 73, brightness: 1 },
   /** rainbow rings, neon corners, crystal cave */
-  calm: { patterns: [0, 1, 3], speed: 32, brightness: 0.65 }
+  calm: { patterns: [0, 1, 3], speed: 21, brightness: 0.65 }
 }
 const START = 64
 const FIRST_SLABS = 6
