@@ -15,7 +15,8 @@
 import * as THREE from 'three/webgpu'
 
 import { GlobalBlockBufferGPU } from './globalBlockBufferGPU'
-import { GlobalLegacyBufferGPU, BYTES_PER_QUAD } from './globalLegacyBufferGPU'
+import { GlobalLegacyBufferGPU } from './globalLegacyBufferGPU'
+import { gpuStorageHost } from './gpuStorage'
 import { createChunkIndex, createCullUniforms, updateFrustumPlanes } from './cullCompute'
 import { createCubeBlockNodeMaterial, createCubeBlockUniforms } from './shaders/cubeBlockNode'
 import { createLegacyBlockNodeMaterial, createLegacyBlockUniforms } from './shaders/legacyBlockNode'
@@ -55,7 +56,6 @@ export type FrameStats = {
   usedQuads: number
   usedBlendQuads: number
   sectionCount: number
-  uploadsPending: boolean
 }
 
 /**
@@ -137,8 +137,7 @@ export class DocumentRendererGPU {
     capacityFaces: 0,
     usedQuads: 0,
     usedBlendQuads: 0,
-    sectionCount: 0,
-    uploadsPending: false
+    sectionCount: 0
   }
 
   private constructor(
@@ -152,14 +151,16 @@ export class DocumentRendererGPU {
     this.cutoutTiles = opts.cutoutTiles
     this.atlas = opts.atlas
     const { effects } = this
-    this.blocks = new GlobalBlockBufferGPU({ initialCapacityFaces: opts.initialCapacityFaces, maxCapacityFaces: maxFacesForLimits(limits) })
-    this.cutoutBlocks = new GlobalBlockBufferGPU({ initialCapacityFaces: 128_000, maxCapacityFaces: maxFacesForLimits(limits) })
+    const storage = gpuStorageHost(renderer)
+    this.blocks = new GlobalBlockBufferGPU(storage, { initialCapacityFaces: opts.initialCapacityFaces, maxCapacityFaces: maxFacesForLimits(limits) })
+    this.cutoutBlocks = new GlobalBlockBufferGPU(storage, { initialCapacityFaces: 128_000, maxCapacityFaces: maxFacesForLimits(limits) })
     const maxQuads = Math.floor(Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize) / 16 / 4)
-    this.legacy = new GlobalLegacyBufferGPU({ maxCapacityQuads: maxQuads, swayAtlas: opts.atlasJson })
-    this.blend = new GlobalLegacyBufferGPU({ initialCapacityQuads: 32_000, maxCapacityQuads: maxQuads })
+    this.legacy = new GlobalLegacyBufferGPU(storage, { maxCapacityQuads: maxQuads, swayAtlas: opts.atlasJson })
+    this.blend = new GlobalLegacyBufferGPU(storage, { initialCapacityQuads: 32_000, maxCapacityQuads: maxQuads })
 
     const shared = {
       renderer,
+      storage,
       scene: this.scene,
       chunkIndex: createChunkIndex(),
       frustumPlanes: this.frustumPlanes,
@@ -167,8 +168,6 @@ export class DocumentRendererGPU {
       cullUniforms: this.cullUniforms,
       effects
     }
-    const quadAttributes = (s: GlobalLegacyBufferGPU) => [s.vertices, s.quadMeta]
-
     type CubeVariant = Pick<NonNullable<Parameters<typeof createCubeBlockNodeMaterial>[2]>, 'casterMatrix' | 'fade'>
     const cubeMaterial = (cutout: boolean, variant?: CubeVariant) => (stream: GlobalBlockBufferGPU, visible: THREE.StorageBufferAttribute) =>
       createCubeBlockNodeMaterial({ faceWords: stream.faceWords, visibleFaces: visible, atlas: opts.atlas, tintPalette: opts.tintPalette }, this.cubeUniforms, {
@@ -176,16 +175,15 @@ export class DocumentRendererGPU {
         effects,
         ...variant
       }).material
-    const cubeAttributes = (s: GlobalBlockBufferGPU) => [s.faceWords]
     this.depthPyramid = new DepthPyramid(renderer)
     // models may reach into the next block (flowers with an offset, big custom models), full blocks only need room for rounding
     const cubeDepth = { pyramid: this.depthPyramid, margin: 0.02 }
     const quadDepth = { pyramid: this.depthPyramid, margin: 1 }
     const { fade } = this
     const shown = { times: fade, only: false }
-    this.cubePass = new WorldPass('worldCubesGPU', this.blocks, shared, cubeMaterial(false), cubeAttributes, { depthCull: cubeDepth, fade: shown })
+    this.cubePass = new WorldPass('worldCubesGPU', this.blocks, shared, cubeMaterial(false), { depthCull: cubeDepth, fade: shown })
     // after the opaque cubes: the grass block's side overlay lies on one of their faces
-    this.cutoutCubePass = new WorldPass('worldCutoutCubesGPU', this.cutoutBlocks, shared, cubeMaterial(true), cubeAttributes, {
+    this.cutoutCubePass = new WorldPass('worldCutoutCubesGPU', this.cutoutBlocks, shared, cubeMaterial(true), {
       renderOrder: 1,
       depthCull: cubeDepth,
       fade: shown
@@ -195,7 +193,6 @@ export class DocumentRendererGPU {
       this.legacy,
       shared,
       (stream, visible) => createLegacyBlockNodeMaterial(stream, visible, opts.atlas, this.legacyUniforms, { effects }),
-      quadAttributes,
       { renderOrder: 2, depthCull: quadDepth, fade: shown }
     )
     // blended last, over the depth both opaque passes wrote
@@ -204,19 +201,18 @@ export class DocumentRendererGPU {
       this.blend,
       shared,
       (stream, visible) => createLegacyBlockNodeMaterial(stream, visible, opts.atlas, this.blendUniforms, { transparent: true, effects, fade }),
-      quadAttributes,
       { renderOrder: 10, sorted: true, depthCull: quadDepth }
     )
     this.passes = [this.cubePass, this.cutoutCubePass, this.legacyPass, this.blendPass]
     const fadeOptions = (renderOrder: number, depthCull: typeof cubeDepth) => ({ renderOrder, sorted: true, depthCull, fade: { times: fade, only: true } })
     this.fadePasses = [
-      new WorldPass('fadingCubesGPU', this.blocks, shared, cubeMaterial(false, { fade }), cubeAttributes, fadeOptions(5, cubeDepth), this.cubePass),
+      new WorldPass('fadingCubesGPU', this.blocks, shared, cubeMaterial(false, { fade }), fadeOptions(5, cubeDepth), this.cubePass),
       new WorldPass(
         'fadingCutoutCubesGPU',
         this.cutoutBlocks,
         shared,
         cubeMaterial(true, { fade }),
-        cubeAttributes,
+
         fadeOptions(6, cubeDepth),
         this.cutoutCubePass
       ),
@@ -225,21 +221,16 @@ export class DocumentRendererGPU {
         this.legacy,
         shared,
         (stream, visible) => createLegacyBlockNodeMaterial(stream, visible, opts.atlas, this.legacyUniforms, { effects, fade }),
-        quadAttributes,
         fadeOptions(7, quadDepth),
         this.legacyPass
       )
     ]
     // the light only sees what casts: no water or glass
     this.sunShadows = new SunShadowsGPU(shared, effects, (casterShared, casterMatrix) => [
-      new WorldPass('shadowCubesGPU', this.blocks, casterShared, cubeMaterial(false, { casterMatrix }), cubeAttributes),
-      new WorldPass('shadowCutoutCubesGPU', this.cutoutBlocks, casterShared, cubeMaterial(true, { casterMatrix }), cubeAttributes),
-      new WorldPass(
-        'shadowQuadsGPU',
-        this.legacy,
-        casterShared,
-        (stream, visible) => createLegacyBlockNodeMaterial(stream, visible, opts.atlas, this.legacyUniforms, { casterMatrix }),
-        quadAttributes
+      new WorldPass('shadowCubesGPU', this.blocks, casterShared, cubeMaterial(false, { casterMatrix })),
+      new WorldPass('shadowCutoutCubesGPU', this.cutoutBlocks, casterShared, cubeMaterial(true, { casterMatrix })),
+      new WorldPass('shadowQuadsGPU', this.legacy, casterShared, (stream, visible) =>
+        createLegacyBlockNodeMaterial(stream, visible, opts.atlas, this.legacyUniforms, { casterMatrix })
       )
     ])
   }
@@ -362,8 +353,7 @@ export class DocumentRendererGPU {
     if (this.disposed) return this.lastStats
     const t0 = performance.now()
 
-    let uploadsPending = false
-    for (const pass of this.passes) uploadsPending = pass.prepare() || uploadsPending
+    for (const pass of this.passes) pass.prepare()
     for (const pass of this.fadePasses) pass.prepare(false)
 
     // the camera sits in a container (yaw / pitch / roll) inside the scene: parents first
@@ -397,8 +387,7 @@ export class DocumentRendererGPU {
       capacityFaces: this.blocks.capacity + this.cutoutBlocks.capacity,
       usedQuads: this.legacy.usedQuads,
       usedBlendQuads: this.blend.usedQuads,
-      sectionCount: this.blocks.sectionCount,
-      uploadsPending
+      sectionCount: this.blocks.sectionCount
     }
     return this.lastStats
   }
@@ -464,9 +453,13 @@ export class DocumentRendererGPU {
     }
   }
 
-  /** Estimated GPU bytes held by the world streams. */
+  private get streams() {
+    return [this.blocks, this.cutoutBlocks, this.legacy, this.blend]
+  }
+
+  /** GPU bytes held by the world streams. */
   get gpuBytes(): number {
-    return this.blocks.cpuBytes + this.cutoutBlocks.cpuBytes + (this.legacy.capacity + this.blend.capacity) * BYTES_PER_QUAD
+    return this.streams.reduce((sum, stream) => sum + stream.gpuBytes, 0)
   }
 
   /** Drops all world geometry (world switch, reconnect). */
@@ -485,6 +478,7 @@ export class DocumentRendererGPU {
     this.disposed = true
     this.sunShadows.dispose()
     for (const pass of [...this.fadePasses, ...this.passes]) pass.dispose()
+    for (const stream of this.streams) stream.dispose()
     this.fade.dispose(this.renderer)
     this.depthPyramid.dispose()
     this.effects.dispose()

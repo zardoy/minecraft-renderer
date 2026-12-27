@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { GlobalBlockBufferGPU, WORDS_PER_FACE, SECTION_META_STRIDE, RUN_COUNTS_OFFSET, FACE_DIRECTIONS, sortFacesByDirection } from '../globalBlockBufferGPU'
 import { WORD0 } from '../../three/shaders/cubeBlockShader'
+import { createFakeGpu } from './fakeGpu'
+
+const gpu = createFakeGpu()
 
 /** Builds face words with a given direction per face, tagging word1 so we can track order. */
 function facesWithDirections(directions: number[]): Uint32Array {
@@ -27,21 +30,50 @@ function words(faceCount: number, seed: number): Uint32Array {
   return out
 }
 
-const faceWordsOf = (buffer: GlobalBlockBufferGPU) => buffer.faceWords.array as Uint32Array
+const faceWordsOf = (buffer: GlobalBlockBufferGPU) => gpu.read(buffer.faceWords)
 const metaOf = (buffer: GlobalBlockBufferGPU) => buffer.sectionMeta.array as Int32Array
 
 describe('GlobalBlockBufferGPU', () => {
   it('stores interleaved words verbatim, without de-interleaving', () => {
-    const buffer = new GlobalBlockBufferGPU({ initialCapacityFaces: 1024 })
+    const buffer = new GlobalBlockBufferGPU(gpu.host, { initialCapacityFaces: 1024 })
     const input = words(4, 7)
     expect(buffer.addSection('a', input, 4, 1, 2, 3)).toBe(true)
 
-    // The mesher layout must survive untouched — this is the CPU copy we removed.
     expect(faceWordsOf(buffer).slice(0, 4 * WORDS_PER_FACE)).toEqual(input)
   })
 
+  it('keeps no copy of the faces outside the GPU', () => {
+    const buffer = new GlobalBlockBufferGPU(gpu.host, { initialCapacityFaces: 1024 })
+    buffer.addSection('a', words(4, 7), 4, 1, 2, 3)
+    expect(buffer.faceWords.array.length).toBe(0)
+    // the shaders are built from the count
+    expect(buffer.faceWords.count).toBe(1024)
+  })
+
+  it('grows on the GPU: old faces stay, the replaced buffer lives until it is released', () => {
+    const own = createFakeGpu()
+    const buffer = new GlobalBlockBufferGPU(own.host, { initialCapacityFaces: 16 })
+    buffer.addSection('a', words(12, 1), 12, 0, 0, 0)
+    const { generation, faceWords: before } = buffer
+    buffer.addSection('b', words(12, 2), 12, 1, 0, 0)
+
+    expect(buffer.generation).toBe(generation + 1)
+    expect(buffer.faceWords).not.toBe(before)
+    expect(buffer.faceWords.count).toBe(buffer.capacity)
+    const stored = own.read(buffer.faceWords)
+    expect(stored.slice(0, 12 * WORDS_PER_FACE)).toEqual(words(12, 1))
+    expect(stored.slice(12 * WORDS_PER_FACE, 24 * WORDS_PER_FACE)).toEqual(words(12, 2))
+
+    // still bound by passes that have not been built again
+    expect(own.liveBuffers).toBe(2)
+    buffer.releaseReplaced()
+    expect(own.liveBuffers).toBe(1)
+    buffer.dispose()
+    expect(own.liveBuffers).toBe(0)
+  })
+
   it('publishes section metadata for the cull pass', () => {
-    const buffer = new GlobalBlockBufferGPU({ initialCapacityFaces: 1024 })
+    const buffer = new GlobalBlockBufferGPU(gpu.host, { initialCapacityFaces: 1024 })
     buffer.addSection('a', words(10, 1), 10, -5, 3, 42)
 
     const meta = metaOf(buffer)
@@ -51,7 +83,7 @@ describe('GlobalBlockBufferGPU', () => {
   })
 
   it('overwrites in place when a section is re-added at the same size', () => {
-    const buffer = new GlobalBlockBufferGPU({ initialCapacityFaces: 1024 })
+    const buffer = new GlobalBlockBufferGPU(gpu.host, { initialCapacityFaces: 1024 })
     buffer.addSection('a', words(8, 1), 8, 0, 0, 0)
     buffer.addSection('b', words(8, 2), 8, 1, 0, 0)
 
@@ -65,7 +97,7 @@ describe('GlobalBlockBufferGPU', () => {
   })
 
   it('reuses a freed range for a later same-size section', () => {
-    const buffer = new GlobalBlockBufferGPU({ initialCapacityFaces: 1024 })
+    const buffer = new GlobalBlockBufferGPU(gpu.host, { initialCapacityFaces: 1024 })
     buffer.addSection('a', words(16, 1), 16, 0, 0, 0)
     buffer.addSection('b', words(16, 2), 16, 1, 0, 0)
 
@@ -78,7 +110,7 @@ describe('GlobalBlockBufferGPU', () => {
   })
 
   it('reclaims the trailing block instead of fragmenting', () => {
-    const buffer = new GlobalBlockBufferGPU({ initialCapacityFaces: 1024 })
+    const buffer = new GlobalBlockBufferGPU(gpu.host, { initialCapacityFaces: 1024 })
     buffer.addSection('a', words(16, 1), 16, 0, 0, 0)
     buffer.addSection('b', words(16, 2), 16, 1, 0, 0)
     expect(buffer.usedFaces).toBe(32)
@@ -89,7 +121,7 @@ describe('GlobalBlockBufferGPU', () => {
   })
 
   it('marks removed sections empty so the cull pass skips them', () => {
-    const buffer = new GlobalBlockBufferGPU({ initialCapacityFaces: 1024 })
+    const buffer = new GlobalBlockBufferGPU(gpu.host, { initialCapacityFaces: 1024 })
     buffer.addSection('a', words(4, 1), 4, 1, 1, 1)
     buffer.removeSection('a')
 
@@ -101,13 +133,13 @@ describe('GlobalBlockBufferGPU', () => {
   it('refuses to grow past the adapter capacity ceiling', () => {
     // maxCapacityFaces below the growth increment means the first overflow must fail
     // rather than allocate a buffer the device cannot bind.
-    const buffer = new GlobalBlockBufferGPU({ initialCapacityFaces: 64, maxCapacityFaces: 64 })
+    const buffer = new GlobalBlockBufferGPU(gpu.host, { initialCapacityFaces: 64, maxCapacityFaces: 64 })
     expect(buffer.addSection('a', words(64, 1), 64, 0, 0, 0)).toBe(true)
     expect(buffer.addSection('b', words(1, 2), 1, 1, 0, 0)).toBe(false)
   })
 
   it('reports fragmentation from interior holes', () => {
-    const buffer = new GlobalBlockBufferGPU({ initialCapacityFaces: 1024 })
+    const buffer = new GlobalBlockBufferGPU(gpu.host, { initialCapacityFaces: 1024 })
     buffer.addSection('a', words(16, 1), 16, 0, 0, 0)
     buffer.addSection('b', words(16, 2), 16, 1, 0, 0)
     buffer.addSection('c', words(16, 3), 16, 2, 0, 0)
@@ -117,7 +149,7 @@ describe('GlobalBlockBufferGPU', () => {
   })
 
   it('recycles metadata slots so the cull dispatch does not grow unbounded', () => {
-    const buffer = new GlobalBlockBufferGPU({ initialCapacityFaces: 4096 })
+    const buffer = new GlobalBlockBufferGPU(gpu.host, { initialCapacityFaces: 4096 })
     for (let i = 0; i < 10; i++) buffer.addSection(`s${i}`, words(8, i), 8, i, 0, 0)
     const peak = buffer.sectionDispatchCount
 
@@ -152,7 +184,7 @@ describe('GlobalBlockBufferGPU', () => {
   })
 
   it('publishes per-direction run counts the cull pass reserves from', () => {
-    const buffer = new GlobalBlockBufferGPU({ initialCapacityFaces: 1024 })
+    const buffer = new GlobalBlockBufferGPU(gpu.host, { initialCapacityFaces: 1024 })
     buffer.addSection('a', facesWithDirections([0, 0, 3, 5]), 4, 0, 0, 0)
 
     const meta = metaOf(buffer)
@@ -163,7 +195,7 @@ describe('GlobalBlockBufferGPU', () => {
   })
 
   it('stores faces in sorted order so run offsets address the right faces', () => {
-    const buffer = new GlobalBlockBufferGPU({ initialCapacityFaces: 1024 })
+    const buffer = new GlobalBlockBufferGPU(gpu.host, { initialCapacityFaces: 1024 })
     buffer.addSection('a', facesWithDirections([2, 0, 2, 1]), 4, 0, 0, 0)
 
     const stored = faceWordsOf(buffer)
@@ -171,7 +203,7 @@ describe('GlobalBlockBufferGPU', () => {
   })
 
   it('clears run counts when a section is removed', () => {
-    const buffer = new GlobalBlockBufferGPU({ initialCapacityFaces: 1024 })
+    const buffer = new GlobalBlockBufferGPU(gpu.host, { initialCapacityFaces: 1024 })
     buffer.addSection('a', facesWithDirections([0, 1, 2]), 3, 0, 0, 0)
     buffer.removeSection('a')
 
@@ -181,7 +213,7 @@ describe('GlobalBlockBufferGPU', () => {
   })
 
   it('sizes the metadata buffer to the stride', () => {
-    const buffer = new GlobalBlockBufferGPU({ initialCapacityFaces: 64, maxSections: 4 })
+    const buffer = new GlobalBlockBufferGPU(gpu.host, { initialCapacityFaces: 64, maxSections: 4 })
     expect(metaOf(buffer).length).toBe(4 * SECTION_META_STRIDE)
   })
 })

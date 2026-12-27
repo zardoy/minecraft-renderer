@@ -9,12 +9,13 @@
  * storage through the cull pass's visible list, one indexed indirect draw per buffer.
  *
  * A quad is 4 vertices of 16 bytes (see `quadVertexFormat.ts`), stored at 4 x its index, plus one word:
- * 68 bytes.
+ * 68 bytes. Like the faces of the cube path they only exist on the GPU.
  */
 
 import * as THREE from 'three/webgpu'
 import { SECTION_META_STRIDE } from './globalBlockBufferGPU'
 import { DirtyRanges } from './dirtyRanges'
+import { GpuStorage, type GpuStorageHost } from './gpuStorage'
 import { VERTEX_WORDS, packVertices } from './quadVertexFormat'
 import { decodeFoliageSwayLevel } from '../mesher-shared/foliageSway'
 
@@ -77,10 +78,6 @@ export type GlobalLegacyBufferGPUOptions = {
 }
 
 export class GlobalLegacyBufferGPU {
-  /** uvec4 per vertex, see `quadVertexFormat.ts`. */
-  vertices!: THREE.StorageBufferAttribute
-  /** Per quad: corner permutation in bits 0..7 (see `quadCornerPermutation`), sway levels in 8..15, the section's metadata index in 16..31. */
-  quadMeta!: THREE.StorageBufferAttribute
   /** Same layout as the cube path's sectionMeta, so cullCompute can consume it. */
   readonly sectionMeta: THREE.StorageBufferAttribute
   /** Bumped whenever the storage attributes are replaced (growth): bindings must be rebuilt. */
@@ -93,8 +90,11 @@ export class GlobalLegacyBufferGPU {
   private readonly maxSections: number
   private readonly swayAtlas: { width: number; height: number } | undefined
 
-  private verticesCpu!: Uint32Array
-  private quadMetaCpu!: Uint32Array
+  private readonly vertexStorage: GpuStorage
+  private readonly quadStorage: GpuStorage
+  /** The section being added, reused so that adding allocates nothing. */
+  private vertexScratch = new Uint32Array(0)
+  private quadScratch = new Uint32Array(0)
   private readonly meta: Int32Array
 
   private readonly sectionSlots = new Map<string, Slot>()
@@ -102,7 +102,6 @@ export class GlobalLegacyBufferGPU {
   private freeMetaIndices: number[] = []
   private metaHighWatermark = 0
   private quadHighWatermark = 0
-  private readonly dirtyQuads = new DirtyRanges(1024)
   private readonly dirtyMeta = new DirtyRanges(64)
 
   get sectionDispatchCount(): number {
@@ -121,28 +120,25 @@ export class GlobalLegacyBufferGPU {
     return this.sectionSlots.size
   }
 
-  constructor(opts: GlobalLegacyBufferGPUOptions = {}) {
+  /** uvec4 per vertex, see `quadVertexFormat.ts`. */
+  get vertices(): THREE.StorageBufferAttribute {
+    return this.vertexStorage.attribute
+  }
+
+  /** Per quad: corner permutation in bits 0..7 (see `quadCornerPermutation`), sway levels in 8..15, the section's metadata index in 16..31. */
+  get quadMeta(): THREE.StorageBufferAttribute {
+    return this.quadStorage.attribute
+  }
+
+  constructor(host: GpuStorageHost, opts: GlobalLegacyBufferGPUOptions = {}) {
     this.capacityQuads = opts.initialCapacityQuads ?? INITIAL_CAPACITY_QUADS
     this.maxCapacityQuads = opts.maxCapacityQuads ?? Number.POSITIVE_INFINITY
     this.maxSections = Math.min(opts.maxSections ?? 32_768, SECTION_INDEX_MASK + 1)
     this.swayAtlas = opts.swayAtlas
     this.meta = new Int32Array(this.maxSections * SECTION_META_STRIDE)
     this.sectionMeta = new THREE.StorageBufferAttribute(this.meta, SECTION_META_STRIDE)
-    this.allocateStorage(this.capacityQuads)
-  }
-
-  private allocateStorage(quads: number, copyFrom?: GlobalLegacyBufferGPU): void {
-    const vertices = new Uint32Array(quads * WORDS_PER_QUAD)
-    const quadMeta = new Uint32Array(quads)
-    if (copyFrom) {
-      vertices.set(this.verticesCpu)
-      quadMeta.set(this.quadMetaCpu)
-    }
-    this.verticesCpu = vertices
-    this.quadMetaCpu = quadMeta
-    this.vertices = new THREE.StorageBufferAttribute(vertices, VERTEX_WORDS)
-    this.quadMeta = new THREE.StorageBufferAttribute(quadMeta, 1)
-    this.generation++
+    this.vertexStorage = new GpuStorage(host, this.capacityQuads, WORDS_PER_QUAD, VERTEX_WORDS)
+    this.quadStorage = new GpuStorage(host, this.capacityQuads, 1, 1)
   }
 
   /** Sway levels of a quad's 4 corners. Read here because the packed 16 bit coordinates cannot hold the mesher's tiny marks. */
@@ -193,16 +189,21 @@ export class GlobalLegacyBufferGPU {
   }
 
   private writeGeometry(slot: Slot, geo: LegacySectionGeometry, quadCount: number): void {
-    packVertices(geo, quadCount * VERTS_PER_QUAD, this.verticesCpu, slot.quadStart * VERTS_PER_QUAD)
+    if (this.quadScratch.length < quadCount) {
+      this.vertexScratch = new Uint32Array(quadCount * WORDS_PER_QUAD)
+      this.quadScratch = new Uint32Array(quadCount)
+    }
+    packVertices(geo, quadCount * VERTS_PER_QUAD, this.vertexScratch, 0)
     for (let q = 0; q < quadCount; q++) {
       const vertex = q * VERTS_PER_QUAD
-      this.quadMetaCpu[slot.quadStart + q] =
+      this.quadScratch[q] =
         (quadCornerPermutation(geo.indices, q * DRAW_VERTS_PER_QUAD, vertex) |
           (this.swayLevels(geo.uvs, vertex) << SWAY_LEVEL_SHIFT) |
           (slot.metaIndex << SECTION_INDEX_SHIFT)) >>>
         0
     }
-    this.dirtyQuads.add(slot.quadStart, slot.quadStart + quadCount)
+    this.vertexStorage.write(slot.quadStart, this.vertexScratch, quadCount)
+    this.quadStorage.write(slot.quadStart, this.quadScratch, quadCount)
   }
 
   removeSection(sectionKey: string): void {
@@ -275,26 +276,25 @@ export class GlobalLegacyBufferGPU {
     }
   }
 
-  /** Geometric growth (x1.5), clamped to the device ceiling: few replacements, each costs a full upload and a rebind. */
+  /** Geometric growth (x1.5), clamped to the device ceiling: few replacements, each costs a copy on the GPU and a rebind. */
   private grow(needed: number): boolean {
     const target = this.quadHighWatermark + needed
     if (target > this.maxCapacityQuads) return false
     const next = Math.min(this.maxCapacityQuads, Math.max(target, Math.ceil(this.capacityQuads * 1.5), this.capacityQuads + MIN_GROWTH_QUADS))
-    this.allocateStorage(next, this)
+    for (const storage of [this.vertexStorage, this.quadStorage]) storage.grow(next, this.quadHighWatermark)
     this.capacityQuads = next
-    // new GPU buffers: everything in use has to be uploaded again
-    this.dirtyQuads.clear()
-    this.dirtyQuads.add(0, this.quadHighWatermark)
+    this.generation++
     return true
   }
 
-  /** Queues uploads of every changed quad and section record (all of them; see the cube buffer). */
-  flushUploads(): boolean {
+  /** Queues uploads of the changed section records (see the cube buffer). */
+  flushUploads(): void {
     this.dirtyMeta.flush([[this.sectionMeta, SECTION_META_STRIDE]])
-    return this.dirtyQuads.flush([
-      [this.vertices, WORDS_PER_QUAD],
-      [this.quadMeta, 1]
-    ])
+  }
+
+  releaseReplaced(): void {
+    this.vertexStorage.releaseReplaced()
+    this.quadStorage.releaseReplaced()
   }
 
   hasSection(sectionKey: string): boolean {
@@ -306,9 +306,8 @@ export class GlobalLegacyBufferGPU {
     return this.freeList.reduce((sum, b) => sum + b.quadCount, 0) / this.quadHighWatermark
   }
 
-  /** CPU-side bytes, surfaced to the memory harness. */
-  get cpuBytes(): number {
-    return this.verticesCpu.byteLength + this.quadMetaCpu.byteLength + this.meta.byteLength
+  get gpuBytes(): number {
+    return this.vertexStorage.byteLength + this.quadStorage.byteLength + this.meta.byteLength
   }
 
   /** Drops every section (world switch, reconnect). Storage is kept for reuse. */
@@ -322,10 +321,11 @@ export class GlobalLegacyBufferGPU {
     this.freeMetaIndices = []
     this.quadHighWatermark = 0
     this.metaHighWatermark = 0
-    this.dirtyQuads.clear()
   }
 
   dispose(): void {
     this.clear()
+    this.vertexStorage.dispose()
+    this.quadStorage.dispose()
   }
 }

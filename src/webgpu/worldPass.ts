@@ -26,6 +26,7 @@ import {
   type FadeCull
 } from './cullCompute'
 import type { DepthPyramid } from './depthPyramid'
+import type { GpuStorageHost } from './gpuStorage'
 
 export interface WorldStream {
   readonly sectionMeta: THREE.StorageBufferAttribute
@@ -37,13 +38,16 @@ export interface WorldStream {
   readonly capacity: number
   /** Section slots the cull must cover. */
   readonly sectionDispatchCount: number
-  /** Queues this frame's uploads; true when some remain for later frames. */
-  flushUploads(): boolean
+  /** Queues this frame's uploads. */
+  flushUploads(): void
+  /** Frees what growing replaced; called once a pass has bound the new attributes. The others follow before they draw again. */
+  releaseReplaced(): void
   clear(): void
 }
 
 export type WorldPassShared = {
   renderer: THREE.WebGPURenderer
+  storage: GpuStorageHost
   scene: THREE.Scene
   /** Shared [0,1,2, 2,1,3] index buffer of one draw chunk. */
   chunkIndex: THREE.BufferAttribute
@@ -83,9 +87,6 @@ export function runCompute(renderer: THREE.WebGPURenderer, list: THREE.ComputeNo
   list.length = 0
 }
 
-/** Storage attributes of a stream (its own plus the visible list), released when replaced. */
-type BoundAttributes = Set<THREE.BufferAttribute>
-
 export class WorldPass<S extends WorldStream> {
   readonly mesh: THREE.Mesh
   readonly args = createDrawArgs()
@@ -101,15 +102,12 @@ export class WorldPass<S extends WorldStream> {
   private readonly bucketStarts: THREE.ComputeNode | undefined
   private builtGeneration = -1
   private builtEffects = -1
-  private bound: BoundAttributes = new Set()
 
   constructor(
     readonly name: string,
     readonly stream: S,
     private readonly shared: WorldPassShared,
     private readonly createMaterial: (stream: S, visible: THREE.StorageBufferAttribute) => THREE.NodeMaterial,
-    /** The stream's own storage attributes, for release after growth. */
-    private readonly streamAttributes: (stream: S) => THREE.BufferAttribute[],
     private readonly options: WorldPassOptions = {},
     /** The pass of the same stream that draws what this one leaves out (`FadeCull`); prepared before this one, its visible list serves both. */
     private readonly other?: WorldPass<S>
@@ -135,9 +133,9 @@ export class WorldPass<S extends WorldStream> {
   }
 
   private rebuild(): void {
-    const visible = this.other?.visible ?? createVisibleList(this.stream.capacity, this.options.fade ? 2 : 1)
+    const previousVisible = this.visible
+    const visible = this.other?.visible ?? createVisibleList(this.shared.storage, this.stream.capacity, this.options.fade ? 2 : 1)
     const previousSteps = [this.whole, this.known, this.rest]
-    const previousBound = this.bound
 
     this.visible = visible
     this.rebuildMaterial(visible)
@@ -155,14 +153,11 @@ export class WorldPass<S extends WorldStream> {
       this.rest = this.createStep(resources, { ...depth, phase: this.seen ? 'rest' : 'all' })
     }
     this.builtGeneration = this.stream.generation
-    this.bound = new Set([visible, ...this.streamAttributes(this.stream)])
 
     for (const step of previousSteps) this.disposeStep(step)
-    // GPU buffers of replaced attributes; WebGPU defers the free until in-flight work is done
-    const attributes = (this.shared.renderer as any)._attributes
-    for (const attribute of previousBound) {
-      if (!this.bound.has(attribute)) attributes?.delete(attribute)
-    }
+    // WebGPU defers the free until in-flight work is done
+    if (previousVisible && !this.other) this.shared.storage.release(previousVisible)
+    this.stream.releaseReplaced()
   }
 
   private createStep(resources: CullResources, depth?: DepthCull): CullStep {
@@ -193,11 +188,10 @@ export class WorldPass<S extends WorldStream> {
   }
 
   /** Before the frame: queue uploads (unless another pass of the same stream did), rebind after growth, follow switched effects. */
-  prepare(upload = true): boolean {
-    const pending = upload && this.stream.flushUploads()
+  prepare(upload = true): void {
+    if (upload) this.stream.flushUploads()
     if (this.stream.generation !== this.builtGeneration) this.rebuild()
     else if (this.shared.effects.version !== this.builtEffects) this.rebuildMaterial(this.visible!)
-    return pending
   }
 
   /** Adds the steps that cull every section slot into the visible list and derive the draw args; `runCompute` runs them. */
@@ -237,8 +231,9 @@ export class WorldPass<S extends WorldStream> {
     ;(this.mesh.material as THREE.Material).dispose()
     for (const step of [this.whole, this.known, this.rest]) this.disposeStep(step)
     this.bucketStarts?.dispose()
+    // the stream's own buffers stay: other passes draw it too
+    if (this.visible && !this.other) this.shared.storage.release(this.visible)
     const attributes = (this.shared.renderer as any)._attributes
-    for (const attribute of this.bound) attributes?.delete(attribute)
     attributes?.delete(this.args)
     if (this.buckets) attributes?.delete(this.buckets)
     if (this.seen) attributes?.delete(this.seen)

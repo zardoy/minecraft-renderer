@@ -139,7 +139,7 @@ export function gpuStressModule(options: GpuStressOptions = {}): PlaygroundModul
             sections: index,
             capacity: blocks.capacity,
             used: blocks.usedFaces,
-            cpuMB: blocks.cpuBytes / 1_048_576
+            gpuMB: blocks.gpuBytes / 1_048_576
           })
           console.warn(`[gpuStress] ${message}`)
           return

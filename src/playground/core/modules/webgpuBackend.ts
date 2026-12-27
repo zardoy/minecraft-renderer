@@ -128,8 +128,7 @@ export function gpuMemoryProbe(ctx: PlaygroundContext) {
   if (!renderer) return {}
   const stats = renderer.stats
   return {
-    // Includes the legacy buffers when enabled — they dominate memory when they are.
-    bufferMB: (renderer.blocks.cpuBytes + (renderer.legacy?.cpuBytes ?? 0)) / 1_048_576,
+    bufferMB: renderer.gpuBytes / 1_048_576,
     faces: stats.usedFaces,
     capacity: stats.capacityFaces,
     sections: stats.sectionCount,

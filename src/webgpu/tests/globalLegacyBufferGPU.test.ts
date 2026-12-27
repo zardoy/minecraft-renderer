@@ -12,6 +12,7 @@ import {
 import { tagFoliageUv } from '../../mesher-shared/foliageSway'
 import { VERTEX_WORDS, unpackVertex } from '../quadVertexFormat'
 import { SECTION_META_STRIDE } from '../globalBlockBufferGPU'
+import { createFakeGpu } from './fakeGpu'
 
 /** Standard two-triangle quad winding, matching the WebGL quadIndexTemplate. */
 const QUAD_TEMPLATE = [0, 1, 2, 2, 1, 3]
@@ -47,9 +48,10 @@ function geometry(quadCount: number, seed = 1, template = QUAD_TEMPLATE): Legacy
   return { positions, colors, uvs, skyLights, blockLights, indices }
 }
 
-const quadMetaOf = (b: GlobalLegacyBufferGPU) => b.quadMeta.array as Uint32Array
+const gpu = createFakeGpu()
+const quadMetaOf = (b: GlobalLegacyBufferGPU) => gpu.read(b.quadMeta)
 const metaOf = (b: GlobalLegacyBufferGPU) => b.sectionMeta.array as Int32Array
-const verticesOf = (b: GlobalLegacyBufferGPU) => b.vertices.array as Uint32Array
+const verticesOf = (b: GlobalLegacyBufferGPU) => gpu.read(b.vertices)
 
 /** Mirrors the vertex shader: corner of draw-pattern slot s = (packed >> 2s) & 3. */
 const cornerOf = (packed: number, slot: number) => (packed >>> (slot * 2)) & 0x3
@@ -92,7 +94,7 @@ describe('quadCornerPermutation', () => {
 
 describe('GlobalLegacyBufferGPU', () => {
   it('packs each quad its own corner permutation', () => {
-    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
+    const buffer = new GlobalLegacyBufferGPU(gpu.host, { initialCapacityQuads: 64 })
     const geo = geometry(2)
     geo.indices.set(
       FLIPPED_TEMPLATE.map(c => c + VERTS_PER_QUAD),
@@ -105,7 +107,7 @@ describe('GlobalLegacyBufferGPU', () => {
   })
 
   it('packs the section index next to the permutation and resolves the section origin', () => {
-    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
+    const buffer = new GlobalLegacyBufferGPU(gpu.host, { initialCapacityQuads: 64 })
     buffer.addSection('a', geometry(1), 1, 2, 3)
     buffer.addSection('b', geometry(1, 2), -7, 2, 19)
 
@@ -119,7 +121,7 @@ describe('GlobalLegacyBufferGPU', () => {
 
   it('keeps how far each corner of a plant sways, next to the permutation and the section index', () => {
     const swayAtlas = { width: 1024, height: 512 }
-    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64, swayAtlas })
+    const buffer = new GlobalLegacyBufferGPU(gpu.host, { initialCapacityQuads: 64, swayAtlas })
     buffer.addSection('pad', geometry(1), 0, 0, 0)
     const geo = geometry(1)
     const levels = [0, 1, 2, 1]
@@ -138,7 +140,7 @@ describe('GlobalLegacyBufferGPU', () => {
   })
 
   it('nothing sways in a stream without the atlas size (water, glass)', () => {
-    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
+    const buffer = new GlobalLegacyBufferGPU(gpu.host, { initialCapacityQuads: 64 })
     const geo = geometry(1)
     geo.uvs.fill((32 + 16 / 2048) / 512)
     buffer.addSection('a', geo, 0, 0, 0)
@@ -146,7 +148,7 @@ describe('GlobalLegacyBufferGPU', () => {
   })
 
   it('packs vertices to 16 bytes without visible loss', () => {
-    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
+    const buffer = new GlobalLegacyBufferGPU(gpu.host, { initialCapacityQuads: 64 })
     const geo = geometry(12, 3)
     // smooth light: the average of four levels
     for (let v = 0; v < geo.skyLights.length; v++) geo.skyLights[v] = v / 60
@@ -170,7 +172,7 @@ describe('GlobalLegacyBufferGPU', () => {
   })
 
   it('rejects non-quad topology instead of corrupting the buffer', () => {
-    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
+    const buffer = new GlobalLegacyBufferGPU(gpu.host, { initialCapacityQuads: 64 })
     const geo = geometry(1)
     geo.indices = new Uint32Array([0, 1, 2])
     expect(buffer.addSection('a', geo, 0, 0, 0)).toBe(false)
@@ -178,7 +180,7 @@ describe('GlobalLegacyBufferGPU', () => {
   })
 
   it('publishes quad ranges for the cull pass', () => {
-    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
+    const buffer = new GlobalLegacyBufferGPU(gpu.host, { initialCapacityQuads: 64 })
     buffer.addSection('a', geometry(4), 0, 0, 0)
     buffer.addSection('b', geometry(2), 0, 0, 0)
     const meta = metaOf(buffer)
@@ -188,7 +190,7 @@ describe('GlobalLegacyBufferGPU', () => {
   })
 
   it('zeroes the section record on removal so the cull pass skips it', () => {
-    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
+    const buffer = new GlobalLegacyBufferGPU(gpu.host, { initialCapacityQuads: 64 })
     buffer.addSection('a', geometry(4), 5, 6, 7)
     buffer.removeSection('a')
     expect(metaOf(buffer)[4]).toBe(0)
@@ -196,7 +198,7 @@ describe('GlobalLegacyBufferGPU', () => {
   })
 
   it('reuses a freed range for a later same-size section', () => {
-    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
+    const buffer = new GlobalLegacyBufferGPU(gpu.host, { initialCapacityQuads: 64 })
     buffer.addSection('a', geometry(4), 0, 0, 0)
     buffer.addSection('b', geometry(4), 0, 0, 0)
     buffer.removeSection('a')
@@ -208,7 +210,7 @@ describe('GlobalLegacyBufferGPU', () => {
   })
 
   it('grows when full, keeps the contents and bumps the generation', () => {
-    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 4 })
+    const buffer = new GlobalLegacyBufferGPU(gpu.host, { initialCapacityQuads: 4 })
     buffer.addSection('a', geometry(4, 1), 0, 0, 0)
     const generation = buffer.generation
     const before = [...verticesOf(buffer).slice(0, 16 * VERTEX_WORDS)]
@@ -220,14 +222,14 @@ describe('GlobalLegacyBufferGPU', () => {
   })
 
   it('refuses to grow past the capacity ceiling', () => {
-    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 4, maxCapacityQuads: 6 })
+    const buffer = new GlobalLegacyBufferGPU(gpu.host, { initialCapacityQuads: 4, maxCapacityQuads: 6 })
     expect(buffer.addSection('a', geometry(4), 0, 0, 0)).toBe(true)
     expect(buffer.addSection('b', geometry(4), 0, 0, 0)).toBe(false)
     expect(buffer.sectionCount).toBe(1)
   })
 
   it('overwrites in place when re-added at the same size', () => {
-    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
+    const buffer = new GlobalLegacyBufferGPU(gpu.host, { initialCapacityQuads: 64 })
     buffer.addSection('a', geometry(2, 1), 0, 0, 0)
     buffer.addSection('a', geometry(2, 9), 0, 0, 0)
     expect(buffer.usedQuads).toBe(2)
@@ -235,7 +237,7 @@ describe('GlobalLegacyBufferGPU', () => {
   })
 
   it('clear() drops every section and zeroes the records', () => {
-    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
+    const buffer = new GlobalLegacyBufferGPU(gpu.host, { initialCapacityQuads: 64 })
     buffer.addSection('a', geometry(2), 1, 2, 3)
     buffer.addSection('b', geometry(2), 4, 5, 6)
     buffer.clear()
@@ -244,14 +246,16 @@ describe('GlobalLegacyBufferGPU', () => {
     expect([...metaOf(buffer).slice(0, SECTION_META_STRIDE * 2)].every(v => v === 0)).toBe(true)
   })
 
-  it('uploads only the changed quads', () => {
-    const buffer = new GlobalLegacyBufferGPU({ initialCapacityQuads: 64 })
+  it('writes only the added quads', () => {
+    const own = createFakeGpu()
+    const buffer = new GlobalLegacyBufferGPU(own.host, { initialCapacityQuads: 64 })
     buffer.addSection('a', geometry(2), 0, 0, 0)
-    buffer.flushUploads()
-    buffer.vertices.clearUpdateRanges()
+    own.writes.length = 0
     buffer.addSection('b', geometry(3), 0, 0, 0)
-    buffer.flushUploads()
-    // b sits at quads 2..4: 3 quads x 4 vertices x 4 words from word 32
-    expect(buffer.vertices.updateRanges).toEqual([{ start: 2 * VERTS_PER_QUAD * 4, count: 3 * VERTS_PER_QUAD * 4 }])
+    // b sits at quads 2..4: 4 vertices of 16 bytes each, and one word each
+    expect(own.writes).toEqual([
+      { start: 2 * VERTS_PER_QUAD * 16, bytes: 3 * VERTS_PER_QUAD * 16 },
+      { start: 2 * 4, bytes: 3 * 4 }
+    ])
   })
 })

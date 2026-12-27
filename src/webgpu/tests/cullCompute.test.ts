@@ -13,6 +13,7 @@ import {
   DRAW_CHUNK_QUADS
 } from '../cullCompute'
 import { SECTION_META_STRIDE } from '../globalBlockBufferGPU'
+import { createFakeGpu } from './fakeGpu'
 
 describe('createChunkIndex', () => {
   it('is 32-bit, so three.js uploads it unchanged (it rewrites 0xFFFF in 16-bit indices to the primitive-restart value)', () => {
@@ -38,7 +39,7 @@ describe('compute nodes', () => {
     const storage = (n: number, itemSize = 1) => new THREE.StorageBufferAttribute(new Float32Array(n * itemSize), itemSize)
     const resources = {
       sectionMeta: new THREE.StorageBufferAttribute(new Int32Array(SECTION_META_STRIDE), SECTION_META_STRIDE),
-      visible: createVisibleList(16),
+      visible: createVisibleList(createFakeGpu().host, 16),
       args: new THREE.IndirectStorageBufferAttribute(new Uint32Array(8), 1),
       frustumPlanes: storage(6, 4),
       occlusion: new THREE.StorageBufferAttribute(new Uint32Array(4), 1)

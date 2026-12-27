@@ -10,13 +10,15 @@
  *     (sx, sy, sz, faceStart, faceCount, faces per direction) so the cull compute pass tests
  *     sections and compacts visible faces on the GPU. The CPU never walks sections per frame.
  *
- * Only changed ranges are uploaded. The storage attributes are replaced when the buffer grows;
- * `generation` changes then, and whoever binds them (materials, cull passes) must rebuild.
+ * The faces only exist on the GPU: a section is written when it is added, and growing copies on the GPU. The section records are
+ * uploaded with the next frame. `faceWords` is replaced when the buffer grows; `generation` changes then, and whoever binds it
+ * (materials, cull passes) must rebuild.
  */
 
 import * as THREE from 'three/webgpu'
 import { WORD0 } from '../three/shaders/cubeBlockShader'
 import { DirtyRanges } from './dirtyRanges'
+import { GpuStorage, type GpuStorageHost } from './gpuStorage'
 
 export const WORDS_PER_FACE = 4
 export const BYTES_PER_FACE = WORDS_PER_FACE * 4
@@ -87,8 +89,6 @@ export type GlobalBlockBufferGPUOptions = {
 }
 
 export class GlobalBlockBufferGPU {
-  /** Interleaved uvec4 face words, bound read-only in the cube shader. */
-  faceWords!: THREE.StorageBufferAttribute
   readonly sectionMeta: THREE.StorageBufferAttribute
 
   /** Bumped whenever `faceWords` is replaced (growth): bindings must be rebuilt. */
@@ -96,11 +96,11 @@ export class GlobalBlockBufferGPU {
   /** Bumped whenever geometry changes (the sun shadow map has to be drawn again). */
   changes = 0
 
-  private capacityFaces = 0
+  private capacityFaces: number
   private readonly maxCapacityFaces: number
   private readonly maxSections: number
 
-  private words!: Uint32Array
+  private readonly faces: GpuStorage
   private readonly meta: Int32Array
 
   private readonly sectionSlots = new Map<string, Slot>()
@@ -109,17 +109,22 @@ export class GlobalBlockBufferGPU {
   private metaHighWatermark = 0
   private highWatermark = 0
 
-  private readonly dirtyFaces = new DirtyRanges(4096)
   private readonly dirtyMeta = new DirtyRanges(64)
   /** Reused destination for the direction sort, so uploads don't allocate per section. */
   private sortScratch: Uint32Array = new Uint32Array(0)
 
-  constructor(opts: GlobalBlockBufferGPUOptions = {}) {
+  constructor(host: GpuStorageHost, opts: GlobalBlockBufferGPUOptions = {}) {
     this.maxCapacityFaces = opts.maxCapacityFaces ?? Number.POSITIVE_INFINITY
     this.maxSections = opts.maxSections ?? 32_768
     this.meta = new Int32Array(this.maxSections * SECTION_META_STRIDE)
     this.sectionMeta = new THREE.StorageBufferAttribute(this.meta, SECTION_META_STRIDE)
-    this.allocateStorage(Math.min(opts.initialCapacityFaces ?? DEFAULT_INITIAL_CAPACITY_FACES, this.maxCapacityFaces))
+    this.capacityFaces = Math.min(opts.initialCapacityFaces ?? DEFAULT_INITIAL_CAPACITY_FACES, this.maxCapacityFaces)
+    this.faces = new GpuStorage(host, this.capacityFaces, WORDS_PER_FACE, WORDS_PER_FACE)
+  }
+
+  /** Interleaved uvec4 face words, bound read-only in the cube shader. */
+  get faceWords(): THREE.StorageBufferAttribute {
+    return this.faces.attribute
   }
 
   /** Section slots the cull pass has to dispatch over. */
@@ -139,15 +144,6 @@ export class GlobalBlockBufferGPU {
     return this.sectionSlots.size
   }
 
-  private allocateStorage(faces: number): void {
-    const words = new Uint32Array(faces * WORDS_PER_FACE)
-    if (this.words) words.set(this.words.subarray(0, Math.min(this.words.length, words.length)))
-    this.words = words
-    this.capacityFaces = faces
-    this.faceWords = new THREE.StorageBufferAttribute(words, WORDS_PER_FACE)
-    this.generation++
-  }
-
   /**
    * Inserts or replaces a section's faces.
    *
@@ -162,12 +158,10 @@ export class GlobalBlockBufferGPU {
     }
     const { words: sorted, runCounts } = sortFacesByDirection(words, faceCount, this.sortScratch)
     if (sorted.length > this.sortScratch.length) this.sortScratch = sorted
-    const faceWords = sorted.subarray(0, faceCount * WORDS_PER_FACE)
 
     const existing = this.sectionSlots.get(sectionKey)
     if (existing?.count === faceCount) {
-      this.words.set(faceWords, existing.start * WORDS_PER_FACE)
-      this.dirtyFaces.add(existing.start, existing.start + faceCount)
+      this.faces.write(existing.start, sorted, faceCount)
       this.writeMeta(existing.metaIndex, sx, sy, sz, existing.start, faceCount, runCounts)
       return true
     }
@@ -183,8 +177,7 @@ export class GlobalBlockBufferGPU {
       return false
     }
 
-    this.words.set(faceWords, start * WORDS_PER_FACE)
-    this.dirtyFaces.add(start, start + faceCount)
+    this.faces.write(start, sorted, faceCount)
     this.sectionSlots.set(sectionKey, { start, count: faceCount, metaIndex })
     this.writeMeta(metaIndex, sx, sy, sz, start, faceCount, runCounts)
     return true
@@ -262,14 +255,14 @@ export class GlobalBlockBufferGPU {
     }
   }
 
-  /** Geometric growth (x1.5): few replacements, each costs a full upload and a rebind. */
+  /** Geometric growth (x1.5): few replacements, each costs a copy on the GPU and a rebind. */
   private grow(needed: number): boolean {
     const target = this.highWatermark + needed
     if (target > this.maxCapacityFaces) return false
     const next = Math.min(this.maxCapacityFaces, Math.max(target, Math.ceil(this.capacityFaces * 1.5), this.capacityFaces + MIN_GROWTH_FACES))
-    this.allocateStorage(next)
-    this.dirtyFaces.clear()
-    this.dirtyFaces.add(0, this.highWatermark)
+    this.faces.grow(next, this.highWatermark)
+    this.capacityFaces = next
+    this.generation++
     return true
   }
 
@@ -278,13 +271,13 @@ export class GlobalBlockBufferGPU {
     return this.freeList.reduce((sum, b) => sum + b.count, 0) / this.highWatermark
   }
 
-  /**
-   * Queues uploads of every changed face and section record. All of them, every frame: a section
-   * record must never go live before its faces, or the slot's previous contents get drawn.
-   */
-  flushUploads(): boolean {
+  /** Before a frame: queues uploads of the changed section records. Their faces are on the GPU already, so a record never goes live before them. */
+  flushUploads(): void {
     this.dirtyMeta.flush([[this.sectionMeta, SECTION_META_STRIDE]])
-    return this.dirtyFaces.flush([[this.faceWords, WORDS_PER_FACE]])
+  }
+
+  releaseReplaced(): void {
+    this.faces.releaseReplaced()
   }
 
   hasSection(sectionKey: string): boolean {
@@ -302,15 +295,14 @@ export class GlobalBlockBufferGPU {
     this.freeMetaIndices = []
     this.highWatermark = 0
     this.metaHighWatermark = 0
-    this.dirtyFaces.clear()
   }
 
   dispose(): void {
     this.clear()
+    this.faces.dispose()
   }
 
-  /** Bytes of CPU-side backing store, surfaced to the memory harness. */
-  get cpuBytes(): number {
-    return this.words.byteLength + this.meta.byteLength
+  get gpuBytes(): number {
+    return this.faces.byteLength + this.meta.byteLength
   }
 }

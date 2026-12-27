@@ -259,7 +259,7 @@ class WebGPUBackend implements GraphicsBackend {
         Renderer: `WebGPU ${dr.support.adapterInfo.vendor} ${dr.support.adapterInfo.architecture}`,
         'GPU faces': `${(s.visibleFaces / 1e6).toFixed(2)}M visible / ${(s.usedFaces / 1e6).toFixed(2)}M (cap ${(s.capacityFaces / 1e6).toFixed(1)}M)`,
         'GPU quads': `${(s.visibleQuads / 1e3).toFixed(0)}k / ${(s.usedQuads / 1e3).toFixed(0)}k, blend ${(s.visibleBlendQuads / 1e3).toFixed(0)}k / ${(s.usedBlendQuads / 1e3).toFixed(0)}k`,
-        'GPU frame CPU': `${s.cpuFrameMs.toFixed(2)} ms${s.uploadsPending ? ' (uploading)' : ''}`,
+        'GPU frame CPU': `${s.cpuFrameMs.toFixed(2)} ms`,
         'GPU time': gpuTime,
         Auto: this.tuningStatus(),
         'Smart Cull': this.worldRenderer?.isSmartCullEnabled()

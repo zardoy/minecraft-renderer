@@ -48,6 +48,7 @@ import {
 import { SECTION_META_STRIDE, RUN_COUNTS_OFFSET, FACE_DIRECTIONS } from './globalBlockBufferGPU'
 import { storageTyped, workgroupArrayTyped, node } from './shaders/tslCompat'
 import type { SectionFadeGPU } from './sectionFadeGPU'
+import { createGpuAttribute, type GpuStorageHost } from './gpuStorage'
 import { PYRAMID_LENGTH, PYRAMID_SIZE, type DepthPyramid } from './depthPyramid'
 import { OCCLUSION_GRID_SIZE, OCCLUSION_MASK_WORDS, OCCLUSION_MAX_HEIGHT } from '../lib/occlusionGrid'
 
@@ -81,9 +82,9 @@ export function createDrawArgs(): THREE.IndirectStorageBufferAttribute {
 }
 
 /** The visible list for a stream of `capacity` items, with room for the sentinel tail; for two draws (`FadeCull`) with room for two. */
-export function createVisibleList(capacity: number, draws = 1): THREE.StorageBufferAttribute {
+export function createVisibleList(host: GpuStorageHost, capacity: number, draws = 1): THREE.StorageBufferAttribute {
   const size = (Math.max(1, Math.ceil(capacity / DRAW_CHUNK_QUADS)) + draws - 1) * DRAW_CHUNK_QUADS
-  return new THREE.StorageBufferAttribute(new Uint32Array(size), 1)
+  return createGpuAttribute(host, size, 1).attribute
 }
 
 /** Where the item with this index in a draw is in the visible list. */

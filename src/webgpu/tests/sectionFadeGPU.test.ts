@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import { SECTION_FADE_RING, SECTION_FADE_Y } from '../../three/shaders/sectionFadeGlsl'
 import { createVisibleList, DRAW_CHUNK_QUADS } from '../cullCompute'
+import { createFakeGpu } from './fakeGpu'
 import { SectionFadeGPU } from '../sectionFadeGPU'
 
 const plain = { futuristicReveal: false, chunkFadeMs: 750 }
@@ -60,7 +61,7 @@ describe('SectionFadeGPU', () => {
 
   it('has room for both draws in one visible list, whatever the split', () => {
     const capacity = 100_000
-    const { count } = createVisibleList(capacity, 2)
+    const { count } = createVisibleList(createFakeGpu().host, capacity, 2)
     const chunks = (items: number) => Math.ceil(items / DRAW_CHUNK_QUADS) * DRAW_CHUNK_QUADS
     for (const fading of [0, 1, DRAW_CHUNK_QUADS, 50_000, capacity - 1, capacity]) {
       expect(chunks(fading) + chunks(capacity - fading)).toBeLessThanOrEqual(count)
