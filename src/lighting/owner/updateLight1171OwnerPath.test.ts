@@ -43,9 +43,9 @@ describe('1.17.1 fixture owner path (scenario б)', () => {
 
     const merged = mergeUpdateLight(seed, parsed)
     expect(isLightSectionPresent(merged.blockPresent, worldSectionMaskBit(6))).toBe(true)
-    expect(merged.blockLight[6 * 4096]).toBe(7)
+    expect(merged.blockLight.get(6 * 4096)).toBe(7)
     expect(isLightSectionPresent(merged.blockPresent, worldSectionMaskBit(0))).toBe(true)
-    expect(merged.blockLight[0]).toBe(0)
+    expect(merged.blockLight.get(0)).toBe(0)
 
     const cache = new RendererLightCache('1.17.1')
     cache.setWorldBounds(0, 256)
