@@ -25,6 +25,7 @@ import {
   worldSectionMaskBit,
   type UpdateLightColumnCache
 } from './mesherWasmLightMerge'
+import { LIGHT_BLOCKS_PER_SECTION, shareLightWithPrismarineSection, type LightSection } from './lightColumn'
 import {
   CONVERSION_CACHE_LIMIT,
   clearConversionCache,
@@ -395,52 +396,48 @@ function resolveUpdateLightV17Entry(
   return { blockLight: result.blockLight, skyLight: result.skyLight }
 }
 
-/** Write cached 1.17 `update_light` arrays into the worker prismarine column. */
+/** Give the worker prismarine column the cached light. The column reads the cached arrays, it does not hold a second copy. */
 function syncV17LightToColumn(x: number, z: number, onlySectionWorldYs?: number[]): boolean {
   if (!world) return false
   const col = world.getColumn(x, z)
   const entry = updateLightV17Cache.get(rawCacheKey(x, z))
   if (!col || !entry) return false
 
-  const CHUNK_SIZE = 16
   const minY = config?.worldMinY ?? 0
   const maxY = config?.worldMaxY ?? 256
-  const { blockLight, skyLight, blockPresent, skyPresent } = entry
-  const onlyYs = onlySectionWorldYs && onlySectionWorldYs.length ? new Set(onlySectionWorldYs) : null
+  const numSections = Math.min(entry.numSections, Math.ceil((maxY - minY) / 16))
+  const onlyYs = onlySectionWorldYs?.length ? new Set(onlySectionWorldYs) : null
 
-  for (let y = minY; y < maxY; y++) {
-    const sectionOriginY = Math.floor((y - minY) / CHUNK_SIZE) * CHUNK_SIZE + minY
-    if (onlyYs && !onlyYs.has(sectionOriginY)) continue
-    const sectionIndex = Math.floor((y - minY) / CHUNK_SIZE)
-    const skyAuthoritative = isLightSectionPresent(skyPresent, worldSectionMaskBit(sectionIndex))
-    const blockAuthoritative = isLightSectionPresent(blockPresent, worldSectionMaskBit(sectionIndex))
-    if (!skyAuthoritative && !blockAuthoritative) continue
-    // Prismarine skips zero writes into null sections. Allocate through its
-    // setters so masks remain correct; the normal loop restores the true value.
-    const lightSectionIndex = sectionIndex + 1
-    const lightSections = col as typeof col & {
-      blockLightSections?: Array<unknown | null>
-      skyLightSections?: Array<unknown | null>
-    }
-    _syncLightPos.set(0, y, 0)
-    if (blockAuthoritative && lightSections.blockLightSections?.[lightSectionIndex] === null) {
-      col.setBlockLight(_syncLightPos, 1)
-    }
-    if (skyAuthoritative && lightSections.skyLightSections?.[lightSectionIndex] === null) {
-      col.setSkyLight(_syncLightPos, 1)
-    }
-    for (let lz = 0; lz < CHUNK_SIZE; lz++) {
-      for (let lx = 0; lx < CHUNK_SIZE; lx++) {
-        const idx = lx + lz * CHUNK_SIZE + (y - minY) * CHUNK_SIZE * CHUNK_SIZE
-        if (idx >= blockLight.length && idx >= skyLight.length) continue
-        _syncLightPos.set(lx, y, lz)
-        if (blockAuthoritative && idx < blockLight.length) col.setBlockLight(_syncLightPos, blockLight[idx]!)
-        if (skyAuthoritative && idx < skyLight.length) col.setSkyLight(_syncLightPos, skyLight[idx]!)
-      }
-    }
+  for (let sectionIndex = 0; sectionIndex < numSections; sectionIndex++) {
+    const sectionY = minY + sectionIndex * 16
+    if (onlyYs && !onlyYs.has(sectionY)) continue
+    const maskBit = worldSectionMaskBit(sectionIndex)
+    if (isLightSectionPresent(entry.blockPresent, maskBit)) syncLightSectionToColumn(col, 'block', sectionY, entry.blockLight.getSection(sectionIndex))
+    if (isLightSectionPresent(entry.skyPresent, maskBit)) syncLightSectionToColumn(col, 'sky', sectionY, entry.skyLight.getSection(sectionIndex))
   }
 
   return true
+}
+
+function syncLightSectionToColumn(col: any, channel: 'sky' | 'block', sectionY: number, light: LightSection): void {
+  const setLight = (value: number) => {
+    if (channel === 'sky') col.setSkyLight(_syncLightPos, value)
+    else col.setBlockLight(_syncLightPos, value)
+  }
+  const sections: unknown[] | undefined = channel === 'sky' ? col.skyLightSections : col.blockLightSections
+  const lightSectionIndex = Math.floor((sectionY - (col.minY ?? 0)) / 16) + 1
+  // Prismarine skips zero writes into null sections. Allocate through its
+  // setters so masks remain correct; the real values follow below.
+  if (sections?.[lightSectionIndex] === null) {
+    _syncLightPos.set(0, sectionY, 0)
+    setLight(1)
+  }
+  if (shareLightWithPrismarineSection(sections?.[lightSectionIndex], light)) return
+  // light is stored inside the block sections (1.13 and older)
+  for (let i = 0; i < LIGHT_BLOCKS_PER_SECTION; i++) {
+    _syncLightPos.set(i & 15, sectionY + (i >> 8), (i >> 4) & 15)
+    setLight((light[i >> 3]! >>> ((i & 7) * 4)) & 15)
+  }
 }
 
 // 1.16 path: pre-extracted section bytes + bit mask. Bit mask in 1.16
