@@ -32,7 +32,8 @@
 
 use std::io;
 
-use crate::chunk_parser_common as common;
+use crate::chunk_parser_common::{self as common, Container, LightField};
+use crate::column_store::{Biomes, Blocks, Light, SectionData};
 
 /// 1.17 ChunkColumn's `maxBitsPerBlock` — the bpv used for direct (global)
 /// palette sections. Source: prismarine-chunk
@@ -71,68 +72,95 @@ pub fn parse_chunk_sections_v16_v17(
     biomes_cells: Option<&[i32]>,
     default_biome: u8,
 ) -> io::Result<ChunkSectionsResult> {
-    let mut r = common::PacketReader::new(chunk_data);
-    let total = num_sections * common::BLOCK_SECTION_VOLUME;
-    let mut block_states = vec![0u16; total];
+    let (sections, bytes_read) = read_chunk_sections(chunk_data, bit_map, num_sections, max_bits_per_block)?;
+    let mut block_states = Vec::with_capacity(num_sections * common::BLOCK_SECTION_VOLUME);
+    for section in &sections {
+        block_states.extend((0..common::BLOCK_SECTION_VOLUME).map(|index| section.get(index) as u16));
+    }
+    Ok(ChunkSectionsResult {
+        block_states,
+        biomes: expand_biomes_v17(biomes_cells, num_sections, default_biome),
+        bytes_read,
+        bytes_total: chunk_data.len(),
+    })
+}
 
+/// Same payload as `parse_chunk_sections_v16_v17`, straight into compact sections for the `ColumnStore`.
+/// The light comes in its own packet, see `parse_update_light_v17_sections`.
+pub fn parse_chunk_sections_v16_v17_sections(
+    chunk_data: &[u8],
+    bit_map: &[u32],
+    num_sections: usize,
+    max_bits_per_block: u8,
+    biomes_cells: Option<&[i32]>,
+    default_biome: u8,
+) -> io::Result<Vec<SectionData>> {
+    let (blocks, _) = read_chunk_sections(chunk_data, bit_map, num_sections, max_bits_per_block)?;
+    // A biome array of an unexpected length is ignored, as in `expand_biomes_v17`.
+    let cells = biomes_cells.filter(|cells| cells.len() == num_sections * common::BIOME_SECTION_VOLUME);
+    Ok(blocks
+        .iter()
+        .enumerate()
+        .map(|(index, blocks)| SectionData {
+            blocks: Blocks::from_container(blocks),
+            biomes: match cells {
+                Some(cells) => {
+                    let start = index * common::BIOME_SECTION_VOLUME;
+                    let section: Vec<u16> = cells[start..start + common::BIOME_SECTION_VOLUME].iter().map(|&biome| biome as u16).collect();
+                    Biomes::from_cells(&section)
+                }
+                None => Biomes::Uniform(default_biome as u16),
+            },
+            block_light: None,
+            sky_light: None,
+        })
+        .collect())
+}
+
+/// The block containers of all sections (air for those not in `bit_map`) and the bytes read.
+fn read_chunk_sections(
+    chunk_data: &[u8],
+    bit_map: &[u32],
+    num_sections: usize,
+    max_bits_per_block: u8,
+) -> io::Result<(Vec<Container>, usize)> {
+    let mut r = common::PacketReader::new(chunk_data);
+    let mut sections = Vec::with_capacity(num_sections);
     for s in 0..num_sections {
         if !common::mask_bit_get(bit_map, s) {
+            sections.push(Container::Single(0));
             continue;
         }
 
         let _solid_block_count = r.read_i16_be()?;
         let bits_per_block = r.read_u8()?;
-
-        let (palette, bpv_for_data) = if bits_per_block <= common::MAX_BITS_PER_BLOCK {
+        let palette = if bits_per_block <= common::MAX_BITS_PER_BLOCK {
             let palette_len = r.read_varint()? as usize;
             let mut palette = Vec::with_capacity(palette_len);
             for _ in 0..palette_len {
                 palette.push(r.read_varint()? as u32);
             }
-            // For bits_per_block == 0 the upstream loader still treats it as
-            // an indirect palette; the data array will then have 0 longs and
-            // every cell decodes to palette[0]. Snap bpv to at least 1 so
-            // values_per_long doesn't divide by zero. (Not observed in our
-            // fixtures since the fork snaps to >=4, but be safe.)
-            let bpv = if bits_per_block == 0 { 1 } else { bits_per_block };
-            (Some(palette), bpv)
+            Some(palette)
         } else {
-            (None, max_bits_per_block)
+            None
         };
-
         let data_len = r.read_varint()? as usize;
         let data = common::read_bit_array_longs_no_span(&mut r, data_len)?;
-        let value_mask = if bpv_for_data >= 32 {
-            u32::MAX
-        } else {
-            (1u32 << bpv_for_data) - 1
-        };
-        let values_per_long = (64 / bpv_for_data as usize).max(1);
-
-        let base = s * common::BLOCK_SECTION_VOLUME;
-        if let Some(pal) = &palette {
-            for i in 0..common::BLOCK_SECTION_VOLUME {
-                let idx = common::bit_array_no_span_get(
-                    &data, bpv_for_data, values_per_long, value_mask, i,
-                ) as usize;
-                block_states[base + i] = pal.get(idx).copied().unwrap_or(0) as u16;
-            }
-        } else {
-            for i in 0..common::BLOCK_SECTION_VOLUME {
-                let v = common::bit_array_no_span_get(
-                    &data, bpv_for_data, values_per_long, value_mask, i,
-                );
-                block_states[base + i] = v as u16;
-            }
+        let bits_per_value = if palette.is_some() { bits_per_block } else { max_bits_per_block };
+        if bits_per_value == 0 {
+            // No data array: every block is the first palette entry. (Not seen in recorded packets.)
+            sections.push(Container::Single(palette.and_then(|palette| palette.first().copied()).unwrap_or(0)));
+            continue;
         }
+        if data_len < common::BLOCK_SECTION_VOLUME.div_ceil(64 / bits_per_value as usize) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("section {s}: {data_len} longs are too few for {bits_per_value} bits per block")));
+        }
+        sections.push(match palette {
+            Some(palette) => Container::Indirect { palette, data, bits_per_value },
+            None => Container::Direct { data, bits_per_value },
+        });
     }
-
-    Ok(ChunkSectionsResult {
-        block_states,
-        biomes: expand_biomes_v17(biomes_cells, num_sections, default_biome),
-        bytes_read: r.position(),
-        bytes_total: chunk_data.len(),
-    })
+    Ok((sections, r.position()))
 }
 
 /// Expand 1.17 wire `biomes` (varint[num_sections * 64] of cell ids, 4×4×4 per
@@ -231,6 +259,57 @@ pub fn parse_update_light_v17(
     packet: &[u8],
     num_sections: usize,
 ) -> io::Result<UpdateLightV17Result> {
+    let packet = read_update_light(packet)?;
+    let sky = packet.sky_light.expand_with_padding(num_sections)?;
+    let block = packet.block_light.expand_with_padding(num_sections)?;
+    Ok(UpdateLightV17Result {
+        x: packet.x,
+        z: packet.z,
+        trust_edges: packet.trust_edges,
+        sky_light: sky.world,
+        block_light: block.world,
+        sky_light_mask: common::i64_mask_to_u32_pairs(&packet.sky_light.mask),
+        empty_sky_light_mask: common::i64_mask_to_u32_pairs(&packet.sky_light.empty_mask),
+        block_light_mask: common::i64_mask_to_u32_pairs(&packet.block_light.mask),
+        empty_block_light_mask: common::i64_mask_to_u32_pairs(&packet.block_light.empty_mask),
+        sky_below: sky.below,
+        sky_above: sky.above,
+        block_below: block.below,
+        block_above: block.above,
+        bytes_read: packet.bytes_read,
+    })
+}
+
+/// Light of a column, per section from the bottom. `None`: the packet says nothing about it.
+#[derive(Debug)]
+pub struct ColumnLight {
+    pub x: i32,
+    pub z: i32,
+    pub block_light: Vec<Option<Light>>,
+    pub sky_light: Vec<Option<Light>>,
+}
+
+/// Same packet as `parse_update_light_v17`, without unpacking it.
+pub fn parse_update_light_v17_sections(packet: &[u8], num_sections: usize) -> io::Result<ColumnLight> {
+    let packet = read_update_light(packet)?;
+    Ok(ColumnLight {
+        x: packet.x,
+        z: packet.z,
+        block_light: packet.block_light.sections(num_sections)?,
+        sky_light: packet.sky_light.sections(num_sections)?,
+    })
+}
+
+struct UpdateLightPacket {
+    x: i32,
+    z: i32,
+    trust_edges: bool,
+    sky_light: LightField,
+    block_light: LightField,
+    bytes_read: usize,
+}
+
+fn read_update_light(packet: &[u8]) -> io::Result<UpdateLightPacket> {
     let mut r = common::PacketReader::new(packet);
 
     // Skip leading packet-id varint (raw.* listeners include it).
@@ -240,46 +319,20 @@ pub fn parse_update_light_v17(
     let z = r.read_varint()?;
     let trust_edges = r.read_u8()? != 0;
 
-    let sky_light_mask = common::read_i64_array(&mut r)?;
-    let block_light_mask = common::read_i64_array(&mut r)?;
-    let empty_sky_light_mask = common::read_i64_array(&mut r)?;
-    let empty_block_light_mask = common::read_i64_array(&mut r)?;
+    let sky_mask = common::read_i64_array(&mut r)?;
+    let block_mask = common::read_i64_array(&mut r)?;
+    let empty_sky_mask = common::read_i64_array(&mut r)?;
+    let empty_block_mask = common::read_i64_array(&mut r)?;
+    let sky_arrays = common::read_light_arrays(&mut r)?;
+    let block_arrays = common::read_light_arrays(&mut r)?;
 
-    let sky_light_sections = common::read_light_arrays(&mut r)?;
-    let block_light_sections = common::read_light_arrays(&mut r)?;
-
-    let bytes_read = r.position();
-
-    let sky_assembled = common::build_light_with_padding(
-        &sky_light_sections,
-        &sky_light_mask,
-        &empty_sky_light_mask,
-        num_sections,
-        false,
-    )?;
-    let block_assembled = common::build_light_with_padding(
-        &block_light_sections,
-        &block_light_mask,
-        &empty_block_light_mask,
-        num_sections,
-        false,
-    )?;
-
-    Ok(UpdateLightV17Result {
+    Ok(UpdateLightPacket {
         x,
         z,
         trust_edges,
-        sky_light: sky_assembled.world,
-        block_light: block_assembled.world,
-        sky_light_mask: common::i64_mask_to_u32_pairs(&sky_light_mask),
-        empty_sky_light_mask: common::i64_mask_to_u32_pairs(&empty_sky_light_mask),
-        block_light_mask: common::i64_mask_to_u32_pairs(&block_light_mask),
-        empty_block_light_mask: common::i64_mask_to_u32_pairs(&empty_block_light_mask),
-        sky_below: sky_assembled.below,
-        sky_above: sky_assembled.above,
-        block_below: block_assembled.below,
-        block_above: block_assembled.above,
-        bytes_read,
+        sky_light: LightField { mask: sky_mask, empty_mask: empty_sky_mask, arrays: sky_arrays },
+        block_light: LightField { mask: block_mask, empty_mask: empty_block_mask, arrays: block_arrays },
+        bytes_read: r.position(),
     })
 }
 
@@ -368,6 +421,21 @@ mod tests {
         out
     }
 
+    /// The compact sections hold exactly what the flat arrays do.
+    fn assert_same_sections(name: &str, chunk_data: &[u8], bit_map: &[u32], meta: &Meta, cells: &[i32], flat: &ChunkSectionsResult) {
+        let sections = parse_chunk_sections_v16_v17_sections(chunk_data, bit_map, meta.num_sections, meta.max_bits_per_block, Some(cells), 1).unwrap();
+        assert_eq!(sections.len(), meta.num_sections);
+        for (s, section) in sections.iter().enumerate() {
+            for index in 0..common::BLOCK_SECTION_VOLUME {
+                let at = s * common::BLOCK_SECTION_VOLUME + index;
+                let (x, z, y) = (index & 15, (index >> 4) & 15, index >> 8);
+                let biome = section.biomes.get(x >> 2 | (z >> 2) << 2 | (y >> 2) << 4);
+                assert_eq!((section.blocks.get(index), biome as u8), (flat.block_states[at], flat.biomes[at]), "{name}: section {s} cell {index}");
+            }
+            assert!(section.block_light.is_none() && section.sky_light.is_none(), "this packet has no light");
+        }
+    }
+
     fn run_one(path: &Path) {
         let bytes = fs::read(path).expect("fixture read");
         let fix: Fixture = serde_json::from_slice(&bytes).expect("fixture parse");
@@ -392,6 +460,7 @@ mod tests {
             Some(&biomes_cells),
             1,
         ).unwrap_or_else(|e| panic!("{}: parse failed: {}", fix.name, e));
+        assert_same_sections(&fix.name, &chunk_data, &bit_map, &fix.meta, &biomes_cells, &result);
 
         // Decode reference (Uint16Array little-endian bytes).
         let ref_bytes = B64.decode(&fix.reference.block_states_b64).expect("ref b64");
@@ -484,6 +553,7 @@ mod tests {
             Some(&biomes_cells),
             1,
         ).unwrap_or_else(|e| panic!("{}: parse failed: {}", fix.name, e));
+        assert_same_sections(&fix.name, &chunk_data, &bit_map, &fix.meta, &biomes_cells, &result);
 
         let ref_bytes = B64.decode(&fix.reference.block_states_b64).expect("ref b64");
         let mut ref_blocks = vec![0u16; ref_bytes.len() / 2];
@@ -698,6 +768,34 @@ mod tests {
         assert!(common::mask_bit_get(&result.sky_light_mask, 2), "world section 1 has data");
         let present = &result.sky_light[common::BLOCK_SECTION_VOLUME..common::BLOCK_SECTION_VOLUME * 2];
         assert!(present.iter().all(|&v| v == 3));
+    }
+
+    #[test]
+    fn update_light_sections_equal_the_flat_arrays() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../chunk-packet-fixtures/fixtures/map_chunk/1.17.1");
+        let mut packets: Vec<Vec<u8>> = fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.path())
+            .filter(|path| path.to_string_lossy().ends_with(".update_light.bin")).map(|path| fs::read(path).unwrap()).collect();
+        assert!(!packets.is_empty(), "no fixtures in {dir:?}");
+        // Sections 0 and 2 with data, 3 empty, 1 not in the packet, and light below the world that must not move the others.
+        let light: Vec<Vec<u8>> = [9u8, 4, 7].iter().map(|&value| (0..2048).map(|i| if i % 5 == 0 { value } else { value << 4 }).collect()).collect();
+        packets.push(encode_update_light_v17(3, -2, true, &[0b1011], &[0b1011], &[0b10000], &[0b10000], &light, &light));
+        for packet in &packets {
+            let flat = parse_update_light_v17(packet, NUM_SECTIONS_V17).unwrap();
+            let compact = parse_update_light_v17_sections(packet, NUM_SECTIONS_V17).unwrap();
+            assert_eq!((compact.x, compact.z), (flat.x, flat.z));
+            for (sections, cells, mask, empty) in [
+                (&compact.sky_light, &flat.sky_light, &flat.sky_light_mask, &flat.empty_sky_light_mask),
+                (&compact.block_light, &flat.block_light, &flat.block_light_mask, &flat.empty_block_light_mask),
+            ] {
+                for (s, section) in sections.iter().enumerate() {
+                    let sent = common::mask_bit_get(mask, s + 1) || common::mask_bit_get(empty, s + 1);
+                    assert_eq!(section.is_some(), sent, "section {s}: left out is not the same as dark");
+                    for index in 0..common::BLOCK_SECTION_VOLUME {
+                        assert_eq!(section.as_ref().map_or(0, |light| light.get(index)), cells[s * common::BLOCK_SECTION_VOLUME + index]);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

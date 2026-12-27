@@ -1,0 +1,283 @@
+//! The store against the simplest possible world: one array entry per block, nothing shared, nothing packed.
+
+use super::*;
+
+/// xorshift, so a failing seed can be run again.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self, below: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % below as u64) as usize
+    }
+
+    /// Edges are where the interesting neighbours are.
+    fn local(&mut self) -> usize {
+        match self.next(4) {
+            0 => 0,
+            1 => 15,
+            _ => self.next(16),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PlainSection {
+    states: Vec<u16>,
+    biomes: Vec<u16>,
+    block: Option<Vec<u8>>,
+    sky: Option<Vec<u8>>,
+}
+
+type PlainWorld = HashMap<SectionKey, PlainSection>;
+
+const MIN_SECTION: i32 = -1;
+const SECTIONS: usize = 3;
+
+fn store() -> ColumnStore {
+    ColumnStore::new(MIN_SECTION * 16, SECTIONS as i32 * 16, true)
+}
+
+fn random_states(random: &mut Random) -> Vec<u16> {
+    let kinds = [1, 1, 2, 12, 60, 400][random.next(6)];
+    if kinds == 1 {
+        return vec![random.next(3) as u16; BLOCK_SECTION_VOLUME];
+    }
+    (0..BLOCK_SECTION_VOLUME).map(|_| random.next(kinds) as u16).collect()
+}
+
+fn random_light(random: &mut Random) -> Option<Vec<u8>> {
+    match random.next(4) {
+        0 => None,
+        1 => Some(vec![random.next(16) as u8; BLOCK_SECTION_VOLUME]),
+        _ => Some((0..BLOCK_SECTION_VOLUME).map(|_| random.next(16) as u8).collect()),
+    }
+}
+
+fn random_section(random: &mut Random) -> PlainSection {
+    PlainSection {
+        states: random_states(random),
+        biomes: if random.next(2) == 0 { vec![7; BIOME_SECTION_VOLUME] } else { (0..BIOME_SECTION_VOLUME).map(|_| random.next(70) as u16).collect() },
+        block: random_light(random),
+        sky: random_light(random),
+    }
+}
+
+fn pack(light: &[u8]) -> Light {
+    let packed: Vec<u8> = light.chunks_exact(2).map(|pair| pair[0] | (pair[1] << 4)).collect();
+    Light::from_packed(&packed).unwrap()
+}
+
+fn data_of(plain: &PlainSection) -> SectionData {
+    SectionData {
+        blocks: Blocks::from_states(&plain.states),
+        biomes: Biomes::from_cells(&plain.biomes),
+        block_light: plain.block.as_deref().map(pack),
+        sky_light: plain.sky.as_deref().map(pack),
+    }
+}
+
+/// What `snapshot` has to return, cell by cell.
+fn plain_snapshot(world: &PlainWorld, key: SectionKey, revision: u32) -> Option<Snapshot> {
+    let center = world.get(&key)?;
+    let mut out = Snapshot {
+        key,
+        revision,
+        states: Vec::new(),
+        light: Vec::new(),
+        biomes: center.biomes.clone(),
+        missing_columns: 0,
+        missing_block_light: 0,
+        missing_sky_light: 0,
+    };
+    for y in -1..=16 {
+        for z in -1..=16 {
+            for x in -1..=16 {
+                let at = (key.0 + i32::div_euclid(x, 16), key.1 + i32::div_euclid(y, 16), key.2 + i32::div_euclid(z, 16));
+                let bit = neighbour_bit(at.0 - key.0, at.1 - key.1, at.2 - key.2);
+                let index = cell_index(x, y, z);
+                let section = world.get(&at);
+                if !world.contains_key(&(at.0, MIN_SECTION, at.2)) {
+                    out.missing_columns |= bit;
+                }
+                if section.is_some_and(|section| section.block.is_none()) {
+                    out.missing_block_light |= bit;
+                }
+                if section.is_some_and(|section| section.sky.is_none()) {
+                    out.missing_sky_light |= bit;
+                }
+                out.states.push(section.map_or(0, |section| section.states[index]));
+                let block = section.and_then(|section| section.block.as_ref()).map_or(0, |light| light[index]);
+                let sky = section.and_then(|section| section.sky.as_ref()).map_or(15, |light| light[index]);
+                out.light.push(block | (sky << 4));
+            }
+        }
+    }
+    Some(out)
+}
+
+#[test]
+fn blocks_keep_every_state_in_every_representation() {
+    let mut random = Random(11);
+    for kinds in [1usize, 2, 16, 17, 256, 257, 4000] {
+        let mut states: Vec<u16> = (0..BLOCK_SECTION_VOLUME).map(|index| (index % kinds) as u16 * 3).collect();
+        let mut blocks = Blocks::from_states(&states);
+        let expected = match kinds {
+            1 => matches!(blocks, Blocks::Uniform(_)),
+            2..=16 => matches!(blocks, Blocks::Nibbles { .. }),
+            17..=256 => matches!(blocks, Blocks::Bytes { .. }),
+            _ => matches!(blocks, Blocks::Wide(_)),
+        };
+        assert!(expected, "{kinds} states are stored in the wrong way");
+        // Enough new states to push it through all representations above the first one.
+        for step in 0..600 {
+            let (index, state) = (random.next(BLOCK_SECTION_VOLUME), if step % 3 == 0 { 20_000 + step as u16 } else { random.next(kinds) as u16 * 3 });
+            assert_eq!(blocks.set(index, state), states[index]);
+            states[index] = state;
+        }
+        assert_eq!(&blocks.unpack()[..], &states[..]);
+        assert!((0..BLOCK_SECTION_VOLUME).all(|index| blocks.get(index) == states[index]));
+    }
+}
+
+#[test]
+fn a_full_palette_forgets_states_that_are_gone() {
+    let states: Vec<u16> = (0..BLOCK_SECTION_VOLUME).map(|index| if index < 15 { index as u16 + 1 } else { 0 }).collect();
+    let mut blocks = Blocks::from_states(&states);
+    for state in 100..1000 {
+        blocks.set(0, state); // always replaces the one before
+    }
+    assert!(matches!(blocks, Blocks::Nibbles { .. }), "one changing block must not make the section grow");
+}
+
+#[test]
+fn light_stays_small_while_uniform() {
+    let mut light = pack(&vec![15; BLOCK_SECTION_VOLUME]);
+    assert!(matches!(light, Light::Uniform(15)));
+    assert_eq!(light.set(5, 3), 15);
+    assert_eq!((light.get(4), light.get(5), light.get(6)), (15, 3, 15));
+    light.compact();
+    assert!(matches!(light, Light::Packed(_)));
+    light.set(5, 15);
+    light.compact();
+    assert!(matches!(light, Light::Uniform(15)));
+    assert!(Light::from_packed(&[0; 100]).is_none());
+}
+
+/// The rule the whole renderer relies on: a section gets a new revision when, and only when, its snapshot changed.
+#[test]
+fn revisions_follow_the_snapshots_exactly() {
+    for seed in 1..=6u64 {
+        let mut random = Random(seed * 7919);
+        let (mut store, mut world) = (store(), PlainWorld::new());
+        let mut before: HashMap<SectionKey, Snapshot> = HashMap::new();
+        for step in 0..70 {
+            let (cx, cz) = (random.next(3) as i32 - 1, random.next(3) as i32 - 1);
+            let key = (cx, MIN_SECTION + random.next(SECTIONS) as i32, cz);
+            let (x, y, z) = (cx * 16 + random.local() as i32, key.1 * 16 + random.local() as i32, cz * 16 + random.local() as i32);
+            let index = cell_index(x, y, z);
+            let action = if step < 9 { 0 } else { random.next(10) };
+            match action {
+                // load, or send again with some sections changed
+                0 | 1 => {
+                    let loaded = world.contains_key(&(cx, MIN_SECTION, cz));
+                    let mut sections = Vec::new();
+                    for index in 0..SECTIONS as i32 {
+                        let key = (cx, MIN_SECTION + index, cz);
+                        if !loaded || random.next(3) == 0 {
+                            world.insert(key, random_section(&mut random));
+                        }
+                        sections.push(data_of(&world[&key]));
+                    }
+                    store.set_column(cx, cz, sections);
+                }
+                2 => {
+                    let loaded = world.contains_key(&(cx, MIN_SECTION, cz));
+                    world.retain(|key, _| key.0 != cx || key.2 != cz);
+                    assert_eq!(store.remove_column(cx, cz), loaded);
+                }
+                3 => {
+                    let light = random_light(&mut random);
+                    let channel = if random.next(2) == 0 { Channel::Block } else { Channel::Sky };
+                    let packed = light.as_deref().map(pack);
+                    if let Some(section) = world.get_mut(&key) {
+                        *(if channel == Channel::Block { &mut section.block } else { &mut section.sky }) = light;
+                    }
+                    assert_eq!(store.set_section_light(key, channel, packed), world.contains_key(&key));
+                }
+                4 | 5 => {
+                    let (channel, value) = (if action == 4 { Channel::Block } else { Channel::Sky }, random.next(16) as u8);
+                    let plain = world.get_mut(&key).and_then(|section| if action == 4 { section.block.as_mut() } else { section.sky.as_mut() });
+                    let old = plain.map(|light| std::mem::replace(&mut light[index], value));
+                    assert_eq!(store.set_light(x, y, z, channel, value), old);
+                }
+                _ => {
+                    let state = random.next(500) as u16;
+                    let old = world.get_mut(&key).map(|section| std::mem::replace(&mut section.states[index], state));
+                    assert_eq!(store.set_block(x, y, z, state), old);
+                }
+            }
+            let mut after = HashMap::new();
+            for cx in -1..=1 {
+                for cz in -1..=1 {
+                    for sy in MIN_SECTION..MIN_SECTION + SECTIONS as i32 {
+                        let key = (cx, sy, cz);
+                        let revision = store.revision(key).unwrap_or(0);
+                        let expected = plain_snapshot(&world, key, revision);
+                        let snapshot = store.snapshot(key);
+                        assert!(snapshot == expected, "seed {seed} step {step} action {action}: snapshot of {key:?} is wrong");
+                        let Some(snapshot) = snapshot else {
+                            assert!(!store.take_dirty(key), "an unloaded section is on the dirty list");
+                            continue;
+                        };
+                        let same = before.get(&key).is_some_and(|old: &Snapshot| {
+                            Snapshot { revision: snapshot.revision, ..old.clone() } == snapshot
+                        });
+                        let same_revision = before.get(&key).is_some_and(|old| old.revision == snapshot.revision);
+                        assert_eq!(same, same_revision, "seed {seed} step {step} action {action}: revision of {key:?}");
+                        assert_eq!(store.take_dirty(key), !same, "seed {seed} step {step} action {action}: dirty list for {key:?}");
+                        after.insert(key, snapshot);
+                    }
+                }
+            }
+            before = after;
+        }
+    }
+}
+
+#[test]
+fn places_that_are_not_loaded_are_not_guessed() {
+    let mut store = store();
+    store.set_column(0, 0, vec![SectionData::air()]);
+    assert_eq!(store.block(0, -16, 0), Some(0));
+    assert_eq!(store.block(16, 0, 0), None);
+    assert_eq!(store.block(0, 32, 0), None, "above the world");
+    assert_eq!(store.set_block(16, 0, 0, 5), None);
+    assert_eq!(store.light(0, 0, 0, Channel::Sky), None, "loaded, but the light is not known");
+    assert_eq!(store.set_light(0, 0, 0, Channel::Sky, 4), None);
+    let snapshot = store.snapshot((0, 0, 0)).unwrap();
+    assert_eq!(snapshot.missing_sky_light, (-1..=1).map(|dy| neighbour_bit(0, dy, 0)).sum::<u32>());
+    assert_eq!(snapshot.missing_columns.count_ones(), 24);
+    assert!(store.snapshot((1, 0, 0)).is_none());
+}
+
+#[test]
+fn an_edit_in_the_corner_reaches_eight_sections() {
+    let mut store = store();
+    for (cx, cz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        store.set_column(cx, cz, Vec::new());
+    }
+    let all: Vec<SectionKey> = store.dirty_sections().collect();
+    assert_eq!(all.len(), 4 * SECTIONS);
+    for key in all {
+        store.take_dirty(key);
+    }
+    store.set_block(7, 7, 7, 1);
+    assert_eq!(store.dirty_sections().collect::<Vec<_>>(), [(0, 0, 0)]);
+    store.set_block(15, 15, 15, 1);
+    assert_eq!(store.dirty_count(), 8);
+    store.set_block(15, 15, 15, 1);
+    assert_eq!(store.dirty_count(), 8);
+}

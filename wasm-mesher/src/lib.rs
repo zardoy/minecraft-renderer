@@ -3,6 +3,8 @@ use wasm_bindgen::JsCast;
 
 mod chunk;
 mod chunk_parser_common;
+#[allow(dead_code)] // the world worker will use it, see docs in the module
+mod column_store;
 mod dump_parser;
 mod geometry;
 mod light_engine;

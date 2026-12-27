@@ -1,0 +1,757 @@
+//! The renderer's only copy of the world: blocks, light and biomes of every loaded column.
+//!
+//! - Sections are stored compactly: one value while a section is uniform, then a palette with 4 or 8 bits
+//!   per block, then plain u16. Light is one value or 4 bits per block.
+//! - Light that is not known yet is `None`, never a number. A snapshot says which of its parts are missing.
+//! - A mesh depends on a section plus one block around it (18³). `Section::revision` goes up exactly when
+//!   something in those 18³ cells may have changed, and the section is put on the dirty list.
+//!   Geometry carries the revision it was built from, the newest one wins.
+//!
+//! Cell order everywhere: x + z * 16 + y * 256, snapshots the same with 18.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::chunk_parser_common::{Container, BIOME_SECTION_VOLUME, BLOCK_SECTION_VOLUME, LIGHT_SECTION_BUFFER_BYTES};
+
+pub const SNAPSHOT_SIZE: usize = 18;
+pub const SNAPSHOT_VOLUME: usize = SNAPSHOT_SIZE * SNAPSHOT_SIZE * SNAPSHOT_SIZE;
+const FULL_SKY: u8 = 15;
+
+/// Section coordinates (world coordinates / 16).
+pub type SectionKey = (i32, i32, i32);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Blocks
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug)]
+pub enum Blocks {
+    Uniform(u16),
+    /// Up to 16 states, two blocks per byte.
+    Nibbles { palette: Vec<u16>, cells: Box<[u8; BLOCK_SECTION_VOLUME / 2]> },
+    /// Up to 256 states.
+    Bytes { palette: Vec<u16>, cells: Box<[u8; BLOCK_SECTION_VOLUME]> },
+    Wide(Box<[u16; BLOCK_SECTION_VOLUME]>),
+}
+
+impl Blocks {
+    pub fn from_states(states: &[u16]) -> Self {
+        assert_eq!(states.len(), BLOCK_SECTION_VOLUME, "a section has 4096 blocks");
+        let mut palette: Vec<u16> = Vec::new();
+        let mut cells = Box::new([0u8; BLOCK_SECTION_VOLUME]);
+        let mut last = (states[0], 0u8);
+        palette.push(states[0]);
+        for (cell, &state) in cells.iter_mut().zip(states) {
+            if state != last.0 {
+                let index = match palette.iter().position(|&known| known == state) {
+                    Some(index) => index,
+                    None if palette.len() == 256 => return Self::Wide(boxed(states)),
+                    None => {
+                        palette.push(state);
+                        palette.len() - 1
+                    }
+                };
+                last = (state, index as u8);
+            }
+            *cell = last.1;
+        }
+        Self::from_indices(palette, cells)
+    }
+
+    /// From a palette container of a packet. Palette entries that no block uses are dropped.
+    pub fn from_container(container: &Container) -> Self {
+        if let Container::Single(state) = container {
+            return Self::Uniform(*state as u16);
+        }
+        let mut states = [0u16; BLOCK_SECTION_VOLUME];
+        for (index, state) in states.iter_mut().enumerate() {
+            *state = container.get(index) as u16;
+        }
+        Self::from_states(&states)
+    }
+
+    fn from_indices(palette: Vec<u16>, cells: Box<[u8; BLOCK_SECTION_VOLUME]>) -> Self {
+        match palette.len() {
+            1 => Self::Uniform(palette[0]),
+            2..=16 => {
+                let mut packed = Box::new([0u8; BLOCK_SECTION_VOLUME / 2]);
+                for (byte, pair) in packed.iter_mut().zip(cells.chunks_exact(2)) {
+                    *byte = pair[0] | (pair[1] << 4);
+                }
+                Self::Nibbles { palette, cells: packed }
+            }
+            _ => Self::Bytes { palette, cells },
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, index: usize) -> u16 {
+        match self {
+            Self::Uniform(state) => *state,
+            Self::Nibbles { palette, cells } => palette[nibble(&cells[..], index) as usize],
+            Self::Bytes { palette, cells } => palette[cells[index] as usize],
+            Self::Wide(states) => states[index],
+        }
+    }
+
+    /// Returns the state that was there.
+    pub fn set(&mut self, index: usize, state: u16) -> u16 {
+        let old = self.get(index);
+        if old == state {
+            return old;
+        }
+        if let Self::Uniform(value) = *self {
+            *self = Self::Nibbles { palette: vec![value], cells: Box::new([0; BLOCK_SECTION_VOLUME / 2]) };
+        }
+        if self.needs_more_room(state) {
+            // Repacking also drops states that no block uses any more.
+            let mut states = self.unpack();
+            states[index] = state;
+            *self = Self::from_states(&states[..]);
+            return old;
+        }
+        match self {
+            Self::Uniform(_) => unreachable!("replaced above"),
+            Self::Nibbles { palette, cells } => set_nibble(&mut cells[..], index, palette_index(palette, state)),
+            Self::Bytes { palette, cells } => cells[index] = palette_index(palette, state),
+            Self::Wide(states) => states[index] = state,
+        }
+        old
+    }
+
+    fn needs_more_room(&self, state: u16) -> bool {
+        match self {
+            Self::Nibbles { palette, .. } => palette.len() == 16 && !palette.contains(&state),
+            Self::Bytes { palette, .. } => palette.len() == 256 && !palette.contains(&state),
+            Self::Uniform(_) | Self::Wide(_) => false,
+        }
+    }
+
+    pub fn unpack(&self) -> Box<[u16; BLOCK_SECTION_VOLUME]> {
+        let mut out = Box::new([0u16; BLOCK_SECTION_VOLUME]);
+        match self {
+            Self::Uniform(state) => out.fill(*state),
+            Self::Nibbles { palette, cells } => {
+                for (pair, byte) in out.chunks_exact_mut(2).zip(cells.iter()) {
+                    pair[0] = palette[(byte & 15) as usize];
+                    pair[1] = palette[(byte >> 4) as usize];
+                }
+            }
+            Self::Bytes { palette, cells } => {
+                for (state, &index) in out.iter_mut().zip(cells.iter()) {
+                    *state = palette[index as usize];
+                }
+            }
+            Self::Wide(states) => out.copy_from_slice(&states[..]),
+        }
+        out
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Uniform(_) => 0,
+            Self::Nibbles { palette, .. } => palette.capacity() * 2 + BLOCK_SECTION_VOLUME / 2,
+            Self::Bytes { palette, .. } => palette.capacity() * 2 + BLOCK_SECTION_VOLUME,
+            Self::Wide(_) => BLOCK_SECTION_VOLUME * 2,
+        }
+    }
+}
+
+/// Index of `state` in the palette, added when new. The caller checked that there is room.
+fn palette_index(palette: &mut Vec<u16>, state: u16) -> u8 {
+    match palette.iter().position(|&known| known == state) {
+        Some(index) => index as u8,
+        None => {
+            palette.push(state);
+            (palette.len() - 1) as u8
+        }
+    }
+}
+
+fn boxed(states: &[u16]) -> Box<[u16; BLOCK_SECTION_VOLUME]> {
+    let mut out = Box::new([0u16; BLOCK_SECTION_VOLUME]);
+    out.copy_from_slice(states);
+    out
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Light
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// One light channel of a section, 0-15 per block. Packed like the protocol: the even block is the low half.
+#[derive(Clone, Debug)]
+pub enum Light {
+    Uniform(u8),
+    Packed(Box<[u8; LIGHT_SECTION_BUFFER_BYTES]>),
+}
+
+impl Light {
+    /// `None` when the length is wrong.
+    pub fn from_packed(packed: &[u8]) -> Option<Self> {
+        if packed.len() != LIGHT_SECTION_BUFFER_BYTES {
+            return None;
+        }
+        let first = packed[0];
+        if first & 15 == first >> 4 && packed.iter().all(|&byte| byte == first) {
+            return Some(Self::Uniform(first & 15));
+        }
+        let mut cells = Box::new([0u8; LIGHT_SECTION_BUFFER_BYTES]);
+        cells.copy_from_slice(packed);
+        Some(Self::Packed(cells))
+    }
+
+    #[inline]
+    pub fn get(&self, index: usize) -> u8 {
+        match self {
+            Self::Uniform(value) => *value,
+            Self::Packed(cells) => nibble(&cells[..], index),
+        }
+    }
+
+    /// Returns the value that was there.
+    pub fn set(&mut self, index: usize, value: u8) -> u8 {
+        let value = value & 15;
+        let old = self.get(index);
+        if old == value {
+            return old;
+        }
+        if let Self::Uniform(all) = *self {
+            *self = Self::Packed(Box::new([all | (all << 4); LIGHT_SECTION_BUFFER_BYTES]));
+        }
+        if let Self::Packed(cells) = self {
+            set_nibble(&mut cells[..], index, value);
+        }
+        old
+    }
+
+    /// Back to one value if all cells became equal. Not done in `set`, it reads the whole section.
+    pub fn compact(&mut self) {
+        if let Self::Packed(cells) = self {
+            if let Some(uniform @ Self::Uniform(_)) = Self::from_packed(&cells[..]) {
+                *self = uniform;
+            }
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Uniform(_) => 0,
+            Self::Packed(_) => LIGHT_SECTION_BUFFER_BYTES,
+        }
+    }
+}
+
+#[inline]
+fn nibble(cells: &[u8], index: usize) -> u8 {
+    (cells[index >> 1] >> ((index & 1) * 4)) & 15
+}
+
+#[inline]
+fn set_nibble(cells: &mut [u8], index: usize, value: u8) {
+    let shift = (index & 1) * 4;
+    let byte = &mut cells[index >> 1];
+    *byte = (*byte & !(15 << shift)) | (value << shift);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel {
+    Block,
+    Sky,
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Biomes
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// One biome per 4³ blocks, order x + z * 4 + y * 16.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Biomes {
+    Uniform(u16),
+    Cells(Box<[u16; BIOME_SECTION_VOLUME]>),
+}
+
+impl Biomes {
+    pub fn from_cells(cells: &[u16]) -> Self {
+        assert_eq!(cells.len(), BIOME_SECTION_VOLUME, "a section has 64 biome cells");
+        if cells.iter().all(|&biome| biome == cells[0]) {
+            return Self::Uniform(cells[0]);
+        }
+        let mut out = Box::new([0u16; BIOME_SECTION_VOLUME]);
+        out.copy_from_slice(cells);
+        Self::Cells(out)
+    }
+
+    pub fn from_container(container: &Container) -> Self {
+        let mut cells = [0u16; BIOME_SECTION_VOLUME];
+        for (index, biome) in cells.iter_mut().enumerate() {
+            *biome = container.get(index) as u16;
+        }
+        Self::from_cells(&cells)
+    }
+
+    #[inline]
+    pub fn get(&self, cell: usize) -> u16 {
+        match self {
+            Self::Uniform(biome) => *biome,
+            Self::Cells(cells) => cells[cell],
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Uniform(_) => 0,
+            Self::Cells(_) => BIOME_SECTION_VOLUME * 2,
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Sections and columns
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// What a section is made of when it arrives.
+#[derive(Clone, Debug)]
+pub struct SectionData {
+    pub blocks: Blocks,
+    pub biomes: Biomes,
+    /// `None`: not known yet.
+    pub block_light: Option<Light>,
+    pub sky_light: Option<Light>,
+}
+
+impl SectionData {
+    pub fn air() -> Self {
+        Self { blocks: Blocks::Uniform(0), biomes: Biomes::Uniform(0), block_light: None, sky_light: None }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Section {
+    data: SectionData,
+    revision: u32,
+}
+
+/// What a mesh job needs: a section and one block around it. Geometry is a pure function of this.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub key: SectionKey,
+    pub revision: u32,
+    /// 18³ block states, order x + z * 18 + y * 324, starting one block before the section.
+    pub states: Vec<u16>,
+    /// The same cells, block light in the low half, sky light in the high half.
+    pub light: Vec<u8>,
+    /// 64 biome cells of the section itself (the mesher does not blend biomes).
+    pub biomes: Vec<u16>,
+    /// Bit per neighbour (see `neighbour_bit`) whose column is not loaded: its cells are air.
+    pub missing_columns: u32,
+    /// Bit per neighbour that is loaded but has no light yet, per channel. Its cells hold the default.
+    pub missing_block_light: u32,
+    pub missing_sky_light: u32,
+}
+
+/// Bit of a neighbouring section in the masks, offsets -1..=1. Same order as the light engine.
+#[inline]
+pub const fn neighbour_bit(dx: i32, dy: i32, dz: i32) -> u32 {
+    1 << ((dx + 1) * 9 + (dy + 1) * 3 + dz + 1)
+}
+
+const ALL_NEIGHBOURS: u32 = (1 << 27) - 1;
+
+/// Which sections see this cell in their 18³: the own one and those it touches.
+#[inline]
+fn neighbours_seeing_cell(x: usize, y: usize, z: usize) -> u32 {
+    let side = |v: usize| if v == 0 { -1 } else if v == 15 { 1 } else { 0 };
+    let (sx, sy, sz) = (side(x), side(y), side(z));
+    let mut mask = 0;
+    for dx in [0, sx] {
+        for dy in [0, sy] {
+            for dz in [0, sz] {
+                mask |= neighbour_bit(dx, dy, dz);
+            }
+        }
+    }
+    mask
+}
+
+pub struct ColumnStore {
+    /// Lowest section, world min y / 16.
+    min_section: i32,
+    section_count: usize,
+    has_sky_light: bool,
+    columns: HashMap<(i32, i32), Vec<Section>>,
+    next_revision: u32,
+    dirty: HashSet<SectionKey>,
+}
+
+impl ColumnStore {
+    pub fn new(world_min_y: i32, world_height: i32, has_sky_light: bool) -> Self {
+        assert!(world_min_y % 16 == 0 && world_height % 16 == 0 && world_height > 0, "world height comes in whole sections");
+        Self {
+            min_section: world_min_y.div_euclid(16),
+            section_count: (world_height / 16) as usize,
+            has_sky_light,
+            columns: HashMap::new(),
+            next_revision: 1,
+            dirty: HashSet::new(),
+        }
+    }
+
+    pub fn section_count(&self) -> usize {
+        self.section_count
+    }
+
+    pub fn column_count(&self) -> usize {
+        self.columns.len()
+    }
+
+    pub fn has_column(&self, cx: i32, cz: i32) -> bool {
+        self.columns.contains_key(&(cx, cz))
+    }
+
+    fn in_height(&self, sy: i32) -> bool {
+        sy >= self.min_section && sy < self.min_section + self.section_count as i32
+    }
+
+    fn section(&self, (sx, sy, sz): SectionKey) -> Option<&Section> {
+        if !self.in_height(sy) {
+            return None;
+        }
+        self.columns.get(&(sx, sz)).map(|column| &column[(sy - self.min_section) as usize])
+    }
+
+    fn section_mut(&mut self, (sx, sy, sz): SectionKey) -> Option<&mut Section> {
+        if !self.in_height(sy) {
+            return None;
+        }
+        let index = (sy - self.min_section) as usize;
+        self.columns.get_mut(&(sx, sz)).map(|column| &mut column[index])
+    }
+
+    pub fn revision(&self, key: SectionKey) -> Option<u32> {
+        self.section(key).map(|section| section.revision)
+    }
+
+    // ── changes ──
+
+    /// Loads a column, or replaces a loaded one. `sections` from the bottom, missing ones on top are air.
+    /// A column that is sent again only touches the sections whose surroundings really changed.
+    pub fn set_column(&mut self, cx: i32, cz: i32, mut sections: Vec<SectionData>) {
+        sections.resize_with(self.section_count, SectionData::air);
+        let old = self.columns.remove(&(cx, cz));
+        let changed: Vec<u32> = match &old {
+            Some(old) => old.iter().zip(&sections).map(|(old, new)| changed_neighbours(&old.data, new)).collect(),
+            None => vec![ALL_NEIGHBOURS; self.section_count],
+        };
+        let revisions = old.map(|old| old.iter().map(|section| section.revision).collect::<Vec<_>>());
+        let column = sections
+            .into_iter()
+            .enumerate()
+            .map(|(index, data)| Section { data, revision: revisions.as_ref().map_or(0, |list| list[index]) })
+            .collect();
+        self.columns.insert((cx, cz), column);
+        for (index, mask) in changed.into_iter().enumerate() {
+            self.touch((cx, self.min_section + index as i32, cz), mask);
+        }
+    }
+
+    pub fn remove_column(&mut self, cx: i32, cz: i32) -> bool {
+        if self.columns.remove(&(cx, cz)).is_none() {
+            return false;
+        }
+        self.dirty.retain(|&(sx, _, sz)| sx != cx || sz != cz);
+        for index in 0..self.section_count {
+            self.touch((cx, self.min_section + index as i32, cz), ALL_NEIGHBOURS);
+        }
+        true
+    }
+
+    /// Returns the state that was there, `None` when the place is not loaded.
+    pub fn set_block(&mut self, x: i32, y: i32, z: i32, state: u16) -> Option<u16> {
+        let key = section_of(x, y, z);
+        let old = self.section_mut(key)?.data.blocks.set(cell_index(x, y, z), state);
+        if old != state {
+            self.touch(key, neighbours_seeing_cell(local(x), local(y), local(z)));
+        }
+        Some(old)
+    }
+
+    /// Changes one cell of light that is already known. Returns the value that was there.
+    pub fn set_light(&mut self, x: i32, y: i32, z: i32, channel: Channel, value: u8) -> Option<u8> {
+        let key = section_of(x, y, z);
+        let old = channel_mut(&mut self.section_mut(key)?.data, channel).as_mut()?.set(cell_index(x, y, z), value);
+        if old != value & 15 {
+            self.touch(key, neighbours_seeing_cell(local(x), local(y), local(z)));
+        }
+        Some(old)
+    }
+
+    /// Replaces a channel of a section, `None` makes it unknown again. False when the section is not loaded.
+    pub fn set_section_light(&mut self, key: SectionKey, channel: Channel, light: Option<Light>) -> bool {
+        let Some(section) = self.section_mut(key) else {
+            return false;
+        };
+        let current = channel_mut(&mut section.data, channel);
+        let changed = changed_light(current.as_ref(), light.as_ref());
+        *current = light;
+        self.touch(key, changed);
+        true
+    }
+
+    /// New revision for the neighbours of `key` in `mask` that are loaded, and onto the dirty list with them.
+    fn touch(&mut self, (sx, sy, sz): SectionKey, mask: u32) {
+        if mask == 0 {
+            return;
+        }
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if mask & neighbour_bit(dx, dy, dz) == 0 {
+                        continue;
+                    }
+                    let key = (sx + dx, sy + dy, sz + dz);
+                    let revision = self.next_revision;
+                    if let Some(section) = self.section_mut(key) {
+                        section.revision = revision;
+                        self.next_revision += 1;
+                        self.dirty.insert(key);
+                    }
+                }
+            }
+        }
+    }
+
+    // ── reading ──
+
+    pub fn block(&self, x: i32, y: i32, z: i32) -> Option<u16> {
+        self.section(section_of(x, y, z)).map(|section| section.data.blocks.get(cell_index(x, y, z)))
+    }
+
+    /// `None`: not loaded, or loaded without light so far.
+    pub fn light(&self, x: i32, y: i32, z: i32, channel: Channel) -> Option<u8> {
+        let section = self.section(section_of(x, y, z))?;
+        channel_ref(&section.data, channel).as_ref().map(|light| light.get(cell_index(x, y, z)))
+    }
+
+    pub fn biome(&self, x: i32, y: i32, z: i32) -> Option<u16> {
+        self.section(section_of(x, y, z)).map(|section| section.data.biomes.get(biome_cell(local(x), local(y), local(z))))
+    }
+
+    pub fn dirty_count(&self) -> usize {
+        self.dirty.len()
+    }
+
+    /// Takes a section off the dirty list. The caller picks the order (distance, player edits first).
+    pub fn take_dirty(&mut self, key: SectionKey) -> bool {
+        self.dirty.remove(&key)
+    }
+
+    pub fn dirty_sections(&self) -> impl Iterator<Item = SectionKey> + '_ {
+        self.dirty.iter().copied()
+    }
+
+    /// Everything a mesh job needs, `None` when the section is not loaded.
+    ///
+    /// Outside of what is loaded there is air. Unknown sky light reads as 15 and unknown block light as 0,
+    /// and the masks say where, so the caller can wait for the light instead of drawing the guess.
+    pub fn snapshot(&self, key: SectionKey) -> Option<Snapshot> {
+        let center = self.section(key)?;
+        let no_sky = if self.has_sky_light { FULL_SKY } else { 0 };
+        let mut snapshot = Snapshot {
+            key,
+            revision: center.revision,
+            states: vec![0; SNAPSHOT_VOLUME],
+            light: vec![no_sky << 4; SNAPSHOT_VOLUME],
+            biomes: (0..BIOME_SECTION_VOLUME).map(|cell| center.data.biomes.get(cell)).collect(),
+            missing_columns: 0,
+            missing_block_light: 0,
+            missing_sky_light: 0,
+        };
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                let column = self.columns.get(&(key.0 + dx, key.2 + dz));
+                for dy in -1..=1 {
+                    let bit = neighbour_bit(dx, dy, dz);
+                    let Some(column) = column else {
+                        snapshot.missing_columns |= bit;
+                        continue;
+                    };
+                    let sy = key.1 + dy;
+                    if !self.in_height(sy) {
+                        continue; // above and below the world: air in full sky light
+                    }
+                    let data = &column[(sy - self.min_section) as usize].data;
+                    copy_blocks(&mut snapshot.states, dx, dy, dz, &data.blocks);
+                    copy_light(&mut snapshot.light, dx, dy, dz, data, no_sky);
+                    if data.block_light.is_none() {
+                        snapshot.missing_block_light |= bit;
+                    }
+                    if self.has_sky_light && data.sky_light.is_none() {
+                        snapshot.missing_sky_light |= bit;
+                    }
+                }
+            }
+        }
+        Some(snapshot)
+    }
+
+    /// Makes light that became uniform small again. Cheap enough to call when nothing else is to do.
+    pub fn compact_column(&mut self, cx: i32, cz: i32) {
+        for section in self.columns.get_mut(&(cx, cz)).into_iter().flatten() {
+            for light in [&mut section.data.block_light, &mut section.data.sky_light].into_iter().flatten() {
+                light.compact();
+            }
+        }
+    }
+
+    /// Bytes held by the loaded columns, for the memory report.
+    pub fn memory_bytes(&self) -> usize {
+        self.columns
+            .values()
+            .flatten()
+            .map(|section| {
+                let data = &section.data;
+                std::mem::size_of::<Section>()
+                    + data.blocks.heap_bytes()
+                    + data.biomes.heap_bytes()
+                    + data.block_light.as_ref().map_or(0, Light::heap_bytes)
+                    + data.sky_light.as_ref().map_or(0, Light::heap_bytes)
+            })
+            .sum()
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[inline]
+fn local(v: i32) -> usize {
+    v.rem_euclid(16) as usize
+}
+
+#[inline]
+fn section_of(x: i32, y: i32, z: i32) -> SectionKey {
+    (x.div_euclid(16), y.div_euclid(16), z.div_euclid(16))
+}
+
+#[inline]
+fn cell_index(x: i32, y: i32, z: i32) -> usize {
+    local(x) + local(z) * 16 + local(y) * 256
+}
+
+#[inline]
+fn biome_cell(x: usize, y: usize, z: usize) -> usize {
+    (x >> 2) | (z >> 2) << 2 | (y >> 2) << 4
+}
+
+fn channel_ref(data: &SectionData, channel: Channel) -> &Option<Light> {
+    match channel {
+        Channel::Block => &data.block_light,
+        Channel::Sky => &data.sky_light,
+    }
+}
+
+fn channel_mut(data: &mut SectionData, channel: Channel) -> &mut Option<Light> {
+    match channel {
+        Channel::Block => &mut data.block_light,
+        Channel::Sky => &mut data.sky_light,
+    }
+}
+
+/// Neighbours that see a cell for which `differs` is true.
+fn neighbours_of_cells(differs: impl Fn(usize) -> bool) -> u32 {
+    let mut mask = 0;
+    for index in 0..BLOCK_SECTION_VOLUME {
+        if differs(index) {
+            mask |= neighbours_seeing_cell(index & 15, index >> 8, (index >> 4) & 15);
+        }
+    }
+    mask
+}
+
+fn changed_blocks(old: &Blocks, new: &Blocks) -> u32 {
+    match (old, new) {
+        (Blocks::Uniform(old), Blocks::Uniform(new)) => if old == new { 0 } else { ALL_NEIGHBOURS },
+        _ => neighbours_of_cells(|index| old.get(index) != new.get(index)),
+    }
+}
+
+fn changed_light(old: Option<&Light>, new: Option<&Light>) -> u32 {
+    match (old, new) {
+        (None, None) => 0,
+        (None, Some(_)) | (Some(_), None) => ALL_NEIGHBOURS,
+        (Some(Light::Uniform(old)), Some(Light::Uniform(new))) => if old == new { 0 } else { ALL_NEIGHBOURS },
+        (Some(old), Some(new)) => neighbours_of_cells(|index| old.get(index) != new.get(index)),
+    }
+}
+
+fn changed_neighbours(old: &SectionData, new: &SectionData) -> u32 {
+    let biomes = if (0..BIOME_SECTION_VOLUME).all(|cell| old.biomes.get(cell) == new.biomes.get(cell)) {
+        0
+    } else {
+        neighbour_bit(0, 0, 0) // only the section itself reads its biomes
+    };
+    biomes
+        | changed_blocks(&old.blocks, &new.blocks)
+        | changed_light(old.block_light.as_ref(), new.block_light.as_ref())
+        | changed_light(old.sky_light.as_ref(), new.sky_light.as_ref())
+}
+
+/// The part of an axis that a neighbour covers: first cell in the snapshot, first cell in the section, length.
+#[inline]
+const fn part(offset: i32) -> (usize, usize, usize) {
+    match offset {
+        -1 => (0, 15, 1),
+        0 => (1, 0, 16),
+        _ => (17, 0, 1),
+    }
+}
+
+/// Calls `row(first snapshot index, first section index, length)` for every row along x of a neighbour's part.
+#[inline]
+fn for_each_row(dx: i32, dy: i32, dz: i32, mut row: impl FnMut(usize, usize, usize)) {
+    let ((tx, fx, nx), (ty, fy, ny), (tz, fz, nz)) = (part(dx), part(dy), part(dz));
+    for y in 0..ny {
+        for z in 0..nz {
+            let to = tx + (tz + z) * SNAPSHOT_SIZE + (ty + y) * SNAPSHOT_SIZE * SNAPSHOT_SIZE;
+            row(to, fx + (fz + z) * 16 + (fy + y) * 256, nx);
+        }
+    }
+}
+
+fn fill_part<T: Copy>(out: &mut [T], dx: i32, dy: i32, dz: i32, value: T) {
+    for_each_row(dx, dy, dz, |to, _, length| out[to..to + length].fill(value));
+}
+
+fn copy_blocks(out: &mut [u16], dx: i32, dy: i32, dz: i32, blocks: &Blocks) {
+    if let Blocks::Uniform(state) = blocks {
+        if *state != 0 {
+            fill_part(out, dx, dy, dz, *state);
+        }
+        return;
+    }
+    for_each_row(dx, dy, dz, |to, from, length| {
+        for (offset, state) in out[to..to + length].iter_mut().enumerate() {
+            *state = blocks.get(from + offset);
+        }
+    });
+}
+
+fn copy_light(out: &mut [u8], dx: i32, dy: i32, dz: i32, data: &SectionData, no_sky: u8) {
+    let (missing_block, missing_sky) = (Light::Uniform(0), Light::Uniform(no_sky));
+    let block = data.block_light.as_ref().unwrap_or(&missing_block);
+    let sky = data.sky_light.as_ref().unwrap_or(&missing_sky);
+    if let (Light::Uniform(block), Light::Uniform(sky)) = (block, sky) {
+        fill_part(out, dx, dy, dz, block | (sky << 4));
+        return;
+    }
+    for_each_row(dx, dy, dz, |to, from, length| {
+        for (offset, value) in out[to..to + length].iter_mut().enumerate() {
+            *value = block.get(from + offset) | (sky.get(from + offset) << 4);
+        }
+    });
+}
+
+#[cfg(test)]
+#[path = "column_store_tests.rs"]
+mod tests;

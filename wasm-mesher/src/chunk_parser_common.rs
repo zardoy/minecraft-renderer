@@ -24,6 +24,8 @@
 
 use std::io;
 
+use crate::column_store::Light;
+
 pub const BLOCK_SECTION_VOLUME: usize = 16 * 16 * 16; // 4096 blocks per section
 pub const BIOME_SECTION_VOLUME: usize = 4 * 4 * 4; //   64 biomes per section (4×4×4)
 pub const MAX_BITS_PER_BLOCK: u8 = 8;
@@ -412,6 +414,50 @@ pub fn assemble_light_full_column(
         unpack_light_section_into(section, &mut out[base..base + BLOCK_SECTION_VOLUME], long_encoded);
     }
     Ok(out)
+}
+
+/// One light channel as it is in a packet: masks and one 2048 byte array per set bit.
+/// The arrays are vanilla `DataLayer`s: byte i holds blocks 2i (low nibble) and 2i + 1, they are not long encoded.
+pub struct LightField {
+    pub mask: Vec<i64>,
+    pub empty_mask: Vec<i64>,
+    pub arrays: Vec<Vec<u8>>,
+}
+
+impl LightField {
+    /// One byte per block. Sections the server left out are 0 (as in prismarine-chunk `loadParsedLight`).
+    pub fn expand(&self, num_sections: usize) -> io::Result<Vec<u8>> {
+        build_full_column_light(&self.arrays, &self.mask, &self.empty_mask, num_sections, 0, false)
+    }
+
+    /// One byte per block, with the sections below and above the world.
+    pub fn expand_with_padding(&self, num_sections: usize) -> io::Result<AssembledLightWithPadding> {
+        build_light_with_padding(&self.arrays, &self.mask, &self.empty_mask, num_sections, false)
+    }
+
+    /// Per section from the bottom, `None` where the server sent nothing.
+    pub fn sections(&self, num_sections: usize) -> io::Result<Vec<Option<Light>>> {
+        let (mask, empty_mask) = (i64_mask_to_u32_pairs(&self.mask), i64_mask_to_u32_pairs(&self.empty_mask));
+        let mut arrays = self.arrays.iter();
+        let mut out = vec![None; num_sections];
+        // Bit 0 is the section below the world, the last one the section above it.
+        for bit in 0..num_sections + 2 {
+            let light = if mask_bit_get(&empty_mask, bit) {
+                Some(Light::Uniform(0))
+            } else if mask_bit_get(&mask, bit) {
+                let light = arrays.next().and_then(|packed| Light::from_packed(packed));
+                Some(light.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("light array {bit} is missing or not {LIGHT_SECTION_BUFFER_BYTES} bytes long"))
+                })?)
+            } else {
+                None
+            };
+            if (1..=num_sections).contains(&bit) {
+                out[bit - 1] = light;
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// One unpacked 16³ light section plus optional ±1 padding sections.
