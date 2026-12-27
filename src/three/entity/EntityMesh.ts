@@ -637,9 +637,8 @@ export class EntityMesh {
       obj.traverse(child => {
         if (child instanceof THREE.Mesh) {
           child.material = material
-          // todo
-          if (child.name === 'Head layer') child.visible = false
-          if (type !== 'horse' && child.name === 'Head' && overrides.rotation?.head) {
+          // 'Head layer' is the jaw of the enderman: it fills the mouth, which is transparent in the texture of the head
+          if (type !== 'horse' && ['Head', 'Head layer'].includes(child.name) && overrides.rotation?.head) {
             // todo
             child.rotation.x -= ((overrides.rotation.head.x ?? 0) * Math.PI) / 180
             child.rotation.y -= ((overrides.rotation.head.y ?? 0) * Math.PI) / 180
