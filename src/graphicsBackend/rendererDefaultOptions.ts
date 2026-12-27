@@ -283,8 +283,11 @@ export const RENDERER_OPTIONS_META: Partial<Record<RendererDefaultOptionKey, Ren
   menuBackgroundMode: {
     possibleValues: [
       ['classic', 'Classic'],
-      ['v2', 'V2']
+      ['v2', 'V2'],
+      ['tunnel', 'Tunnel'],
+      ['tunnelCalm', 'Tunnel (calm)']
     ],
+    tooltip: 'Tunnel: an endless flight through a block tunnel, only with a WebGPU renderer (with WebGL V2 is shown). Calm is slower and darker.',
     requiresRestart: true
   },
   menuBackgroundMinecraftTextures: {

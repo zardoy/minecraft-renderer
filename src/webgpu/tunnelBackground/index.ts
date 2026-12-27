@@ -38,7 +38,8 @@ const FIRST_SLABS = 6
 export async function createTunnelBackground(canvas: HTMLCanvasElement | OffscreenCanvas, options: TunnelBackgroundOptions = {}): Promise<TunnelBackground> {
   const { patterns, speed, brightness } = options.calm ? TUNNEL_LOOKS.calm : TUNNEL_LOOKS.full
   // phones see half as far
-  const slots = emptySlots(/Mobi|Android|iPhone|iPad/.test(navigator.userAgent) ? 32 : 64),
+  const phone = /Mobi|Android|iPhone|iPad/.test(navigator.userAgent)
+  const slots = emptySlots(phone ? 32 : 64),
     view = slots.length - 2
   let lost = false
   const renderer = await Renderer.create(canvas, {
@@ -83,7 +84,8 @@ export async function createTunnelBackground(canvas: HTMLCanvasElement | Offscre
     changed = true
   return {
     setSize(width, height, pixelRatio) {
-      renderer.setSize(width, height, pixelRatio)
+      // 32 bytes per pixel
+      renderer.setSize(width, height, Math.min(pixelRatio, phone ? 1.5 : 2))
       changed = true
     },
     render(now) {
