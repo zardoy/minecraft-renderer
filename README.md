@@ -51,7 +51,7 @@ The WebGPU numbers include its default effects (waving plants, warm colours, sun
 
 **VR on WebGPU:** needs a browser with `XRGPUBinding` (Safari 26.2 on visionOS, experimental in Chrome and the Quest browser). Without it, but with a headset, the VR button says to switch to WebGL. It shows the world, entities, waypoints, controllers and, where the browser has HTML-in-Canvas, the HUD and menus on a panel. The hand, sun shadows and post effects are left out. Tested with an emulated Quest 3 only, not on a real headset. `?vrStandIn` in the page's address shows two eyes side by side without a headset, `?vrScale=0.25..1` sets the resolution (0.75). Not in the off-thread backend.
 
-**Not on WebGPU yet:** the menu background. See-through faces are sorted per 16x16x16 section, not inside one.
+**Different on WebGPU:** the menu background has no `worldBlocks` style (a library option, not in the settings; V2 is shown instead). See-through faces are sorted per 16x16x16 section, not inside one.
 
 ### Browser support
 

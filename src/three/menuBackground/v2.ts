@@ -1,10 +1,10 @@
 import * as THREE from 'three'
-import type { DocumentRenderer } from '../documentRenderer'
 import { ResourcesManager } from '../../resourcesManager/resourcesManager'
 import { MENU_BACKGROUND_MC_VERSION } from './shared'
-import type { MenuBackgroundView } from './activeView'
+import type { MenuBackgroundHost, MenuBackgroundView } from './activeView'
 import { resizeMenuBackgroundCamera } from './activeView'
 import { loadThreeJsTextureFromBitmap } from '../threeJsUtils'
+import { createCanvas } from '../../lib/utils'
 import { MENU_BACKGROUND_MOTION_DEFAULTS, MENU_BACKGROUND_OPTION_DEFAULTS } from './config'
 import { V2_CAMERA_IDS, V2_SCENE_IDS, MINECRAFT_BLOCK_GROUP_IDS, type V2CameraId, type V2SceneId, type MinecraftBlockGroupId } from './v2Meta'
 
@@ -24,6 +24,20 @@ export interface V2MenuBackgroundOptions {
   /** Floating blocks + sky drift speed multiplier. */
   initialBlockSpeed?: number
   resourcesManager?: ResourcesManager
+  /** One texture per block instead of a view into the atlas: WebGPU uploads every texture object on its own, so views would copy the atlas each time. */
+  separateBlockTextures?: boolean
+}
+
+/** Copies one tile out of the atlas (uv in atlas fractions, v from the top). */
+function cropAtlasTile(atlas: ImageBitmap, uv: { u: number; v: number; su: number; sv: number }): THREE.Texture {
+  const width = Math.max(1, Math.round(uv.su * atlas.width))
+  const height = Math.max(1, Math.round(uv.sv * atlas.height))
+  const canvas = createCanvas(width, height)
+  canvas.getContext('2d')!.drawImage(atlas, Math.round(uv.u * atlas.width), Math.round(uv.v * atlas.height), width, height, 0, 0, width, height)
+  const texture = new THREE.Texture(canvas)
+  texture.magFilter = THREE.NearestFilter
+  texture.minFilter = THREE.NearestFilter
+  return texture
 }
 
 /** Block pools for textured floating cubes (selected via {@link V2MenuBackground.setBlockGroup}). */
@@ -352,11 +366,8 @@ const rp = <T>(arr: T[]) => arr[Math.floor(Math.random() * arr.length)]
 const colorHex = (n: number) => '#' + n.toString(16).padStart(6, '0')
 
 const makeSkyGradientTexture = (gradient: NonNullable<ScenePalette['gradientBg']>): THREE.CanvasTexture | null => {
-  if (typeof document === 'undefined') return null
-  const canvas = document.createElement('canvas')
-  canvas.width = 4
-  canvas.height = 512
-  const ctx = canvas.getContext('2d')
+  const canvas = createCanvas(4, 512)
+  const ctx = canvas.getContext('2d') as OffscreenCanvasRenderingContext2D | null
   if (!ctx) return null
   const w = canvas.width
   const h = canvas.height
@@ -366,7 +377,7 @@ const makeSkyGradientTexture = (gradient: NonNullable<ScenePalette['gradientBg']
   grad.addColorStop(1, colorHex(gradient.bottom))
   ctx.fillStyle = grad
   ctx.fillRect(0, 0, w, h)
-  const tex = new THREE.CanvasTexture(canvas)
+  const tex = new THREE.CanvasTexture(canvas as unknown as HTMLCanvasElement)
   tex.needsUpdate = true
   return tex
 }
@@ -402,6 +413,7 @@ export class V2MenuBackground implements MenuBackgroundView {
   private transitioning = false
   private useMinecraftTextures = false
   private readonly resourcesManager?: ResourcesManager
+  private readonly separateBlockTextures: boolean
   private atlasTexture: THREE.Texture | null = null
   private blockMaterialPool = new Map<string, THREE.MeshBasicMaterial>()
   private gradientSky: THREE.Mesh | null = null
@@ -413,7 +425,7 @@ export class V2MenuBackground implements MenuBackgroundView {
   private onAssetsTexturesUpdated?: () => void
 
   constructor(
-    private readonly documentRenderer: DocumentRenderer,
+    private readonly documentRenderer: MenuBackgroundHost,
     options: V2MenuBackgroundOptions = {},
     private readonly abortSignal?: AbortSignal
   ) {
@@ -425,6 +437,7 @@ export class V2MenuBackground implements MenuBackgroundView {
     this.blockSpeed = options.initialBlockSpeed ?? MENU_BACKGROUND_MOTION_DEFAULTS.block
     this.useMinecraftTextures = options.useMinecraftTextures ?? d.minecraftTextures
     this.resourcesManager = options.resourcesManager
+    this.separateBlockTextures = options.separateBlockTextures ?? false
 
     const pal = PAL[this.curScene]
     this.scene = new THREE.Scene()
@@ -679,11 +692,8 @@ export class V2MenuBackground implements MenuBackgroundView {
   private addBackgroundTextPlane() {
     const tw = 2048
     const th = 768
-    const tc = typeof document !== 'undefined' ? document.createElement('canvas') : null
-    if (!tc) return
-    tc.width = tw
-    tc.height = th
-    const ctx = tc.getContext('2d')
+    const tc = createCanvas(tw, th)
+    const ctx = tc.getContext('2d') as OffscreenCanvasRenderingContext2D | null
     if (!ctx) return
     ctx.clearRect(0, 0, tw, th)
     ctx.save()
@@ -814,17 +824,24 @@ export class V2MenuBackground implements MenuBackgroundView {
     const textures = atlasJson.textures
 
     // Same path as WorldRendererThree — ImageBitmap → canvas Texture
-    this.atlasTexture = loadThreeJsTextureFromBitmap(resources.blocksAtlasImage)
-    this.atlasTexture.flipY = false
-    this.atlasTexture.needsUpdate = true
+    if (!this.separateBlockTextures) {
+      this.atlasTexture = loadThreeJsTextureFromBitmap(resources.blocksAtlasImage)
+      this.atlasTexture.flipY = false
+      this.atlasTexture.needsUpdate = true
+    }
 
     for (const blockName of MINECRAFT_BLOCK_GROUPS[this.blockGroup]) {
       const uv = this.resolveBlockAtlasUv(blockName, textures, atlasJson)
       if (!uv) continue
-      const map = this.atlasTexture.clone()
+      let map: THREE.Texture
+      if (this.atlasTexture) {
+        map = this.atlasTexture.clone()
+        map.offset.set(uv.u, uv.v)
+        map.repeat.set(uv.su, uv.sv)
+      } else {
+        map = cropAtlasTile(resources.blocksAtlasImage, uv)
+      }
       map.flipY = false
-      map.offset.set(uv.u, uv.v)
-      map.repeat.set(uv.su, uv.sv)
       map.needsUpdate = true
       const isGlass = blockName.includes('glass')
       const mat = new THREE.MeshBasicMaterial({

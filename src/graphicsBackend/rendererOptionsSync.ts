@@ -64,7 +64,7 @@ export function menuBackgroundOptionsFromStorage(
 }
 
 export function applyMenuBackgroundLiveOptions(
-  menu: MenuBackgroundRenderer,
+  menu: Pick<MenuBackgroundRenderer, 'v2'>,
   o: Pick<
     RendererStorageOptions,
     'menuBackgroundV2Scene' | 'menuBackgroundV2Camera' | 'menuBackgroundV2BlockGroup' | 'menuBackgroundV2CameraSpeed' | 'menuBackgroundV2BlockSpeed'

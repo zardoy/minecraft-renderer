@@ -43,8 +43,6 @@ export type OffThreadBackendSpec = {
   id: string
   displayName: string
   startWorker(onMessage: (data: any) => void): Worker
-  /** The renderer has no menu scene: `startMenuBackground` does nothing. */
-  noMenuBackground?: boolean
 }
 
 /**
@@ -95,7 +93,6 @@ export const createOffThreadBackend = (initOptions: GraphicsInitOptions, spec: O
     id: spec.id,
     displayName: spec.displayName,
     async startMenuBackground(menuBackgroundStartOptions?: MenuBackgroundOptions) {
-      if (spec.noMenuBackground) return
       const mcData = menuBackgroundStartOptions?.resourcesManager?.currentResources?.mcData
       if (mcData) {
         const workerThreeSendData = {

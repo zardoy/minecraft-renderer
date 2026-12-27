@@ -1,5 +1,5 @@
 import type { ResourcesManager } from '../../resourcesManager/resourcesManager'
-import type { V2CameraId, V2SceneId, MinecraftBlockGroupId } from './v2'
+import type { V2CameraId, V2SceneId, MinecraftBlockGroupId, V2MenuBackgroundOptions } from './v2'
 import { MENU_BACKGROUND_OPTION_DEFAULTS } from './config'
 
 export type { V2CameraId, V2SceneId, MinecraftBlockGroupId } from './v2'
@@ -30,4 +30,16 @@ export function resolveMenuBackgroundMode(options?: MenuBackgroundOptions, singl
   if (options?.mode) return options.mode
   if (singleFileBuild) return 'worldBlocks'
   return MENU_BACKGROUND_OPTION_DEFAULTS.mode
+}
+
+export function v2OptionsFrom(options: MenuBackgroundOptions): V2MenuBackgroundOptions {
+  return {
+    useMinecraftTextures: options.useMinecraftTextures,
+    initialScene: options.v2Scene,
+    initialCamera: options.v2Camera,
+    initialBlockGroup: options.v2BlockGroup,
+    initialCameraSpeed: options.v2CameraSpeed,
+    initialBlockSpeed: options.v2BlockSpeed,
+    resourcesManager: options.resourcesManager
+  }
 }

@@ -6,7 +6,7 @@ import { V2MenuBackground } from './v2'
 import { WorldBlocksMenuBackground } from './worldBlocks'
 import type { MenuBackgroundView } from './activeView'
 import type { MenuBackgroundOptions } from './types'
-import { resolveMenuBackgroundMode } from './types'
+import { resolveMenuBackgroundMode, v2OptionsFrom } from './types'
 
 /**
  * Orchestrates main-menu background rendering (dispatches to classic / v2 / world-blocks).
@@ -64,19 +64,7 @@ export class MenuBackgroundRenderer {
   private createImplementation(options: MenuBackgroundOptions): MenuBackgroundView {
     switch (this.mode) {
       case 'v2':
-        return new V2MenuBackground(
-          this.documentRenderer,
-          {
-            useMinecraftTextures: options.useMinecraftTextures,
-            initialScene: options.v2Scene,
-            initialCamera: options.v2Camera,
-            initialBlockGroup: options.v2BlockGroup,
-            initialCameraSpeed: options.v2CameraSpeed,
-            initialBlockSpeed: options.v2BlockSpeed,
-            resourcesManager: options.resourcesManager
-          },
-          this.abortController.signal
-        )
+        return new V2MenuBackground(this.documentRenderer, v2OptionsFrom(options), this.abortController.signal)
       case 'worldBlocks':
         return new WorldBlocksMenuBackground(this.documentRenderer, this.options, this.abortController.signal)
       default:

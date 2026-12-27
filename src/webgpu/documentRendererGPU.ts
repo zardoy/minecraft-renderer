@@ -75,6 +75,34 @@ function useWebGLViewports(renderer: THREE.WebGPURenderer): void {
   }
 }
 
+/** three's renderer the way this backend uses it, for the world and for the menu background. */
+export async function createWebGPURenderer(
+  canvas: HTMLCanvasElement | OffscreenCanvas,
+  support: Extract<WebGpuSupport, { supported: true }>,
+  antialias = false
+): Promise<THREE.WebGPURenderer> {
+  const renderer = new THREE.WebGPURenderer({
+    canvas: canvas as HTMLCanvasElement,
+    antialias: antialias,
+    // far terrain at high render distance: depth precision where the default would z-fight
+    reversedDepthBuffer: true,
+    // the defaults (128 MiB bindings) are far below what a large world needs
+    requiredLimits: {
+      maxStorageBufferBindingSize: support.limits.maxStorageBufferBindingSize,
+      maxBufferSize: support.limits.maxBufferSize,
+      maxStorageBuffersPerShaderStage: support.limits.maxStorageBuffersPerShaderStage
+    }
+  } as any)
+  // three asks for the adapter by this flag: only a device made for it can draw into a headset. The session itself is ours (`xr/`)
+  renderer.xr.enabled = await wantsXrAdapter()
+  await renderer.init()
+  renderer.xr.enabled = false
+  // shaders output display values already (same as the WebGL path)
+  renderer.outputColorSpace = THREE.LinearSRGBColorSpace
+  useWebGLViewports(renderer)
+  return renderer
+}
+
 export class DocumentRendererGPU {
   readonly scene = new THREE.Scene()
   readonly camera = new THREE.PerspectiveCamera(75, 1, 0.05, 4096)
@@ -240,25 +268,7 @@ export class DocumentRendererGPU {
     const support = await detectWebGpuSupport()
     if (!support.supported) throw new Error(`WebGPU unavailable: ${support.reason}`)
 
-    const renderer = new THREE.WebGPURenderer({
-      canvas: opts.canvas as HTMLCanvasElement,
-      antialias: opts.antialias ?? false,
-      // far terrain at high render distance: depth precision where the default would z-fight
-      reversedDepthBuffer: true,
-      // the defaults (128 MiB bindings) are far below what a large world needs
-      requiredLimits: {
-        maxStorageBufferBindingSize: support.limits.maxStorageBufferBindingSize,
-        maxBufferSize: support.limits.maxBufferSize,
-        maxStorageBuffersPerShaderStage: support.limits.maxStorageBuffersPerShaderStage
-      }
-    } as any)
-    // three asks for the adapter by this flag: only a device made for it can draw into a headset. The session itself is ours (`xr/`)
-    renderer.xr.enabled = await wantsXrAdapter()
-    await renderer.init()
-    renderer.xr.enabled = false
-    // shaders output display values already (same as the WebGL path)
-    renderer.outputColorSpace = THREE.LinearSRGBColorSpace
-    useWebGLViewports(renderer)
+    const renderer = await createWebGPURenderer(opts.canvas, support, opts.antialias)
 
     return new DocumentRendererGPU(renderer, support, opts)
   }

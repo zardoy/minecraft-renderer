@@ -4,8 +4,7 @@
  * Registers through the same `GraphicsBackendLoader` seam as the three.js backends, so the app can
  * select it at runtime. Renders the world geometry (full blocks, other block shapes, water and
  * glass) with GPU culling and indirect draws (see `documentRendererGPU.ts`), plus entities, the hand,
- * the block outline and positional sound through the three.js modules. What is missing is listed in
- * the README ("WebGPU renderer").
+ * the block outline, positional sound and the menu background through the three.js modules.
  */
 
 import { Vec3 } from 'vec3'
@@ -19,7 +18,9 @@ import { setSectionTraceEnabled } from '../lib/sectionTrace'
 import { getEffectMethods } from '../three/effectMethods'
 import { FrameTuning, startWorldTuning } from '../three/frameTuning'
 import { detectGpuRenderer, detectGpuRendererInWorker, isWeakMobileGpu } from '../graphicsBackend/gpuTier'
-import { DocumentRendererGPU } from './documentRendererGPU'
+import type { MenuBackgroundOptions } from '../three/menuBackground/types'
+import { createWebGPURenderer, DocumentRendererGPU } from './documentRendererGPU'
+import { MenuBackgroundGPU } from './menuBackgroundGPU'
 import { detectWebGpuSupport } from './capabilities'
 import { cutoutTilesOfAtlas } from './cutoutTiles'
 import { WorldRendererWebGPU } from './worldRendererWebGPU'
@@ -126,6 +127,11 @@ class WebGPUBackend implements GraphicsBackend {
 
   private documentRenderer: DocumentRendererGPU | undefined
   private worldRenderer: WorldRendererWebGPU | undefined
+  private menu: MenuBackgroundGPU | undefined
+  /** Settles once the last `startMenuBackground` is done with the canvas, whether it was still wanted or not. */
+  private menuStart: Promise<void> = Promise.resolve()
+  /** Counts `disconnect` calls: a menu start that finds another number is no longer wanted. */
+  private session = 0
   private methods: ReturnType<typeof createBackendMethods> | undefined
   private stats: FrameStatsPanel | undefined
   private sizeChanged = false
@@ -156,13 +162,15 @@ class WebGPUBackend implements GraphicsBackend {
     this.devicePixelRatio = pixelRatio || 1
     this.pixelRatio = this.wantedPixelRatio()
     this.documentRenderer?.setSize(width, height, this.pixelRatio)
+    this.menu?.setSize(width, height, this.pixelRatio)
   }
 
   private readonly tick = (now: number): void => {
     this.frameRequest = requestAnimationFrame(this.tick)
     const { statsVisible } = this.initOptions.config
     if (statsVisible !== undefined) this.stats?.setVisibility(statsVisible)
-    if (!this.rendering || !this.worldRenderer?.active) {
+    const { menu } = this
+    if (!this.rendering || !(menu || this.worldRenderer?.active)) {
       this.tuning.skipFrame()
       return
     }
@@ -173,7 +181,8 @@ class WebGPUBackend implements GraphicsBackend {
     if (this.sizeChanged || this.wantedPixelRatio() !== this.pixelRatio) this.applySize()
     // entity movement and damage tints run on the global tween group (the WebGL backend updates it the same way)
     tween.update()
-    this.worldRenderer.render()
+    if (menu) menu.render(now)
+    else this.worldRenderer!.render()
     this.stats?.markEnd()
     // a changed pixel ratio is picked up by the next frame
     this.tuning.endFrame(performance.now(), this.tuning.basePixelRatio(this.devicePixelRatio))
@@ -191,13 +200,49 @@ class WebGPUBackend implements GraphicsBackend {
     return this.worldRenderer?.soundSystem
   }
 
-  async startMenuBackground(): Promise<void> {
-    // The menu background is a WebGL scene; this backend renders the world only.
+  async startMenuBackground(options?: MenuBackgroundOptions): Promise<void> {
+    this.disconnect()
+    this.menuStart = this.openMenu({ ...this.initOptions.config.menuBackground, ...options }, this.session, this.menuStart)
+    await this.menuStart
+  }
+
+  /** Never rejects: the menu works without its background, and `startWorld` waits for this. */
+  private async openMenu(options: MenuBackgroundOptions, session: number, previous: Promise<void>): Promise<void> {
+    await previous
+    if (session !== this.session) return
+    try {
+      const support = await detectWebGpuSupport()
+      if (!support.supported) throw new Error(support.reason)
+      if (session !== this.session) return
+      const canvas = this.host.openCanvas()
+      const renderer = await createWebGPURenderer(canvas, support)
+      if (session !== this.session) {
+        renderer.dispose()
+        return
+      }
+      this.menu = new MenuBackgroundGPU(renderer, options)
+      this.stats = this.host.createStats(this.initOptions.config.statsVisible)
+      this.applySize()
+      this.host.onResize = () => {
+        this.sizeChanged = true
+      }
+      this.startLoop()
+      await this.menu.start()
+    } catch (err) {
+      console.error('[webgpu] no menu background', err)
+      if (session === this.session) this.disconnect()
+    }
+  }
+
+  getMenuBackground(): MenuBackgroundGPU | undefined {
+    return this.menu
   }
 
   /** Builds the renderer from the world's resources (the atlas exists only once they loaded). */
   async startWorld(options: DisplayWorldOptions): Promise<void> {
     this.disconnect()
+    // a menu that is still starting has the same canvas in the render worker
+    await this.menuStart
     const resources = options.resourcesManager.currentResources
     if (!resources?.blocksAtlasImage) throw new Error('WebGPU backend: resourcesManager has no blocksAtlasImage')
 
@@ -292,6 +337,9 @@ class WebGPUBackend implements GraphicsBackend {
   }
 
   disconnect(): void {
+    this.session++
+    this.menu?.dispose()
+    this.menu = undefined
     this.vr?.dispose()
     this.vr = undefined
     this.stopLoop()
