@@ -1,4 +1,4 @@
-/** Controllers of a VR session: their models in the scene, and their buttons and sticks as the gamepad the app's controls listen to. */
+/** Controllers of a VR session: their models in the scene, their pointing rays, and their buttons and sticks as the gamepad the app's controls listen to. */
 
 import * as THREE from 'three/webgpu'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
@@ -8,9 +8,27 @@ import { remapAxes, remapButtons } from '../../three/world/vrGamepad'
 /** Past the four real gamepads. */
 const VIRTUAL_GAMEPAD_INDEX = 4
 
-type Hand = { source: XRInputSource; grip: THREE.Group }
+type Hand = { source: XRInputSource; grip: THREE.Group; ray: THREE.Object3D | undefined }
+
+const SELECT_EVENTS = ['selectstart', 'selectend'] as const
+
+function setPose(object: THREE.Object3D, pose: XRPose): void {
+  object.matrix.fromArray(pose.transform.matrix)
+  object.matrixWorldNeedsUpdate = true
+  // whoever points with it does so before the scene is drawn
+  object.updateWorldMatrix(true, false)
+}
+
+/** Where a controller points, sends the events three's controller objects send (`VrUiPanel` listens to them). */
+function createRay(): THREE.Object3D {
+  const ray = new THREE.Object3D()
+  ray.matrixAutoUpdate = false
+  return ray
+}
 
 export class XrControllers {
+  /** One for each of the two controllers, for the whole session: which one it is follows from what is connected. */
+  readonly rays = [createRay(), createRay()]
   private readonly hands = new Map<XRInputSource, Hand>()
   private readonly modelFactory = new XRControllerModelFactory(new GLTFLoader())
   private readonly getRealGamepads = navigator.getGamepads
@@ -30,7 +48,16 @@ export class XrControllers {
     }
     navigator.getGamepads = this.patchedGetGamepads
     session.addEventListener('inputsourceschange', this.sync)
+    for (const type of SELECT_EVENTS) session.addEventListener(type, this.select)
+  }
+
+  /** Takes in what is connected already; after that it follows by itself. Call once `rays` has its listeners. */
+  start(): void {
     this.sync()
+  }
+
+  private readonly select = (event: XRInputSourceEvent): void => {
+    this.hands.get(event.inputSource)?.ray?.dispatchEvent({ type: event.type } as any)
   }
 
   private source(handedness: XRHandedness): XRInputSource | undefined {
@@ -63,10 +90,13 @@ export class XrControllers {
     grip.matrixAutoUpdate = false
     grip.visible = false
     grip.add(this.modelFactory.createControllerModel(grip as any))
-    this.hands.set(source, { source, grip })
+    const taken = [...this.hands.values()].map(hand => hand.ray)
+    const ray = this.rays.find(free => !taken.includes(free))
+    this.hands.set(source, { source, grip, ray })
     this.parent.add(grip)
     // what three's own controller objects send: the model loads by it
     grip.dispatchEvent({ type: 'connected', data: source } as any)
+    ray?.dispatchEvent({ type: 'connected', data: source } as any)
   }
 
   private remove(source: XRInputSource): void {
@@ -74,6 +104,7 @@ export class XrControllers {
     if (!hand) return
     this.hands.delete(source)
     hand.grip.dispatchEvent({ type: 'disconnected', data: source } as any)
+    hand.ray?.dispatchEvent({ type: 'disconnected', data: source } as any)
     this.parent.remove(hand.grip)
   }
 
@@ -89,15 +120,18 @@ export class XrControllers {
 
   /** Once per VR frame. */
   update(frame: XRFrame): void {
-    for (const { source, grip } of this.hands.values()) {
+    for (const { source, grip, ray } of this.hands.values()) {
       const pose = source.gripSpace && frame.getPose(source.gripSpace, this.space)
       grip.visible = !!pose
-      if (pose) grip.matrix.fromArray(pose.transform.matrix)
+      if (pose) setPose(grip, pose)
+      const pointing = ray && frame.getPose(source.targetRaySpace, this.space)
+      if (pointing) setPose(ray, pointing)
     }
   }
 
   dispose(): void {
     this.session.removeEventListener('inputsourceschange', this.sync)
+    for (const type of SELECT_EVENTS) this.session.removeEventListener(type, this.select)
     for (const source of [...this.hands.keys()]) this.remove(source)
     this.announce()
     // someone may have put their own over it since

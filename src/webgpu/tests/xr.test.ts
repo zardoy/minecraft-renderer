@@ -1,10 +1,21 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as THREE from 'three/webgpu'
 import { DEFAULT_EYE_SCALE, eyeScale, layerFormats, reverseDepthProjection } from '../xr/xrMath'
-import { hasWebGpuXr, openHeadset, type XrEye } from '../xr/xrSource'
+import { hasWebGpuXr, openHeadset, wantsXrAdapter, type XrEye } from '../xr/xrSource'
 import { createEyeCamera, EyeRenderer, placeEyeCamera, placeHead } from '../xr/eyeRenderer'
 import { vrOffer } from '../xr/vrOffer'
+import { XrControllers } from '../xr/xrControllers'
 import { remapAxes, remapButtons } from '../../three/world/vrGamepad'
+
+// it loads its models from the network
+vi.mock('three/examples/jsm/webxr/XRControllerModelFactory.js', async () => {
+  const { Object3D } = await import('three')
+  return {
+    XRControllerModelFactory: class {
+      createControllerModel = () => new Object3D()
+    }
+  }
+})
 
 describe('reverseDepthProjection', () => {
   const near = 0.1
@@ -241,5 +252,89 @@ describe('headset controllers as a gamepad', () => {
     const buttons = remapButtons(names('right'), names('left'))
     // standard mapping: 0 = A, 2 = X, 6 and 7 = triggers, 9 = Start (the pause menu)
     expect([buttons[0], buttons[2], buttons[6], buttons[7], buttons[9]]).toEqual(['right lower', 'left lower', 'left trigger', 'right trigger', 'left upper'])
+  })
+})
+
+describe('wantsXrAdapter', () => {
+  afterEach(() => vi.unstubAllGlobals())
+  const browser = (headset: boolean, adapter: () => unknown) => {
+    const requestAdapter = vi.fn(async () => adapter())
+    vi.stubGlobal('navigator', { xr: { isSessionSupported: async () => headset }, gpu: { requestAdapter } })
+    vi.stubGlobal('XRGPUBinding', class {})
+    return requestAdapter
+  }
+
+  it('is only true with a headset and a graphics card for it, so nothing changes for everyone else', async () => {
+    const adapter = browser(false, () => ({}))
+    expect(await wantsXrAdapter()).toBe(false)
+    expect(adapter).not.toHaveBeenCalled()
+    browser(true, () => null)
+    expect(await wantsXrAdapter()).toBe(false)
+    browser(true, () => {
+      throw new Error('no')
+    })
+    expect(await wantsXrAdapter()).toBe(false)
+    browser(true, () => ({}))
+    expect(await wantsXrAdapter()).toBe(true)
+    vi.stubGlobal('XRGPUBinding', undefined)
+    expect(await wantsXrAdapter()).toBe(false)
+  })
+})
+
+describe('XrControllers', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  function setup() {
+    const getGamepads = () => [null]
+    const page = { getGamepads }
+    vi.stubGlobal('navigator', page)
+    const heard: string[] = []
+    vi.stubGlobal('dispatchEvent', (event: Event) => heard.push(event.type))
+    const source = (handedness: string) => ({ handedness, gamepad: { axes: [0, 0, 0, 0], buttons: [] }, targetRaySpace: handedness, gripSpace: handedness })
+    const session = new EventTarget() as EventTarget & { inputSources: Array<ReturnType<typeof source>> }
+    session.inputSources = []
+    const parent = new THREE.Object3D()
+    const controllers = new XrControllers(session as any, 'space' as any, parent)
+    const connect = (...sources: Array<ReturnType<typeof source>>) => {
+      session.inputSources = sources
+      session.dispatchEvent(new Event('inputsourceschange'))
+    }
+    return { getGamepads, page, heard, source, session, parent, controllers, connect }
+  }
+
+  it('is one gamepad for the app once both controllers are there, and is gone with either', () => {
+    const { heard, source, connect, page } = setup()
+    const [left, right] = [source('left'), source('right')]
+    connect(left)
+    expect(heard).toEqual([])
+    connect(left, right)
+    expect(page.getGamepads()).toHaveLength(2)
+    connect(right)
+    expect(heard).toEqual(['gamepadconnected', 'gamepaddisconnected'])
+    expect(page.getGamepads()).toHaveLength(1)
+  })
+
+  it('sends a trigger to the ray of its own controller, also after the other one was reconnected', () => {
+    const { controllers, source, connect, session } = setup()
+    const pressed: number[] = []
+    for (const [i, ray] of controllers.rays.entries()) (ray as any).addEventListener('selectstart', () => pressed.push(i))
+    const [left, right] = [source('left'), source('right')]
+    connect(left, right)
+    connect(right)
+    connect(right, source('left'))
+    for (const inputSource of session.inputSources)
+      session.dispatchEvent(Object.assign(new Event('selectstart') as object, { inputSource }) as unknown as Event)
+    expect(pressed).toEqual([1, 0])
+  })
+
+  it('puts the grips where the headset says, turned with the player, and leaves nothing behind', () => {
+    const { controllers, source, connect, parent, page, getGamepads } = setup()
+    parent.position.set(10, 0, 0)
+    connect(source('left'), source('right'))
+    controllers.update({ getPose: () => ({ transform: { matrix: poseAt(1) } }) } as any)
+    expect(new THREE.Vector3().setFromMatrixPosition(parent.children[0]!.matrixWorld).x).toBe(11)
+    controllers.dispose()
+    expect(parent.children).toHaveLength(0)
+    expect(page.getGamepads).toBe(getGamepads)
   })
 })

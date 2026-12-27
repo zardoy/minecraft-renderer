@@ -31,7 +31,7 @@ import { SKY_PLANE_RENDER_ORDER } from '../three/skyboxRenderer'
 import { BlockEffectsGPU } from './blockEffectsGPU'
 import { SunShadowsGPU } from './sunShadowsGPU'
 import { SectionFadeGPU } from './sectionFadeGPU'
-import { hasWebGpuXr } from './xr/xrSource'
+import { wantsXrAdapter } from './xr/xrSource'
 
 export type DocumentRendererGPUOptions = {
   canvas: HTMLCanvasElement | OffscreenCanvas
@@ -253,7 +253,7 @@ export class DocumentRendererGPU {
       }
     } as any)
     // three asks for the adapter by this flag: only a device made for it can draw into a headset. The session itself is ours (`xr/`)
-    renderer.xr.enabled = hasWebGpuXr()
+    renderer.xr.enabled = await wantsXrAdapter()
     await renderer.init()
     renderer.xr.enabled = false
     // shaders output display values already (same as the WebGL path)

@@ -2,7 +2,7 @@
  * Puts the page's 2D UI (HUD, pause menu, settings...) into an immersive VR session.
  *
  * Uses HTML-in-Canvas (Chrome 157+): while a session runs, the UI element is moved into the
- * renderer's canvas as a `drawable` child, uploaded into a texture with `texElementSubImage2D`
+ * renderer's canvas as a `drawable` child, uploaded into a texture (`VrUiSurface`)
  * whenever it repaints, and shown on a quad that lazily follows the head. Controllers point at
  * the quad with a laser; the hit is mapped back to the element and turned into pointer / mouse /
  * click events, so the existing React UI works unchanged.
@@ -33,8 +33,71 @@ type ElementGl = WebGL2RenderingContext & {
 
 export const isVrUiSupported = () => typeof WebGL2RenderingContext !== 'undefined' && 'texElementSubImage2D' in WebGL2RenderingContext.prototype
 
+/** The panel's texture and how the element gets into it: the part that differs between WebGL and WebGPU. */
+export interface VrUiSurface {
+  readonly texture: THREE.Texture
+  /** Throws an `InvalidStateError` while the browser has no picture of the element yet. */
+  upload(element: HTMLElement, width: number, height: number): void
+  dispose(): void
+}
+
+/** What the panel needs from the renderer that runs the session. */
+export interface VrUiHost {
+  readonly supported: boolean
+  readonly canvas: HTMLCanvasElement
+  /** `size` in pixels, what every upload has. */
+  createSurface(size: { width: number; height: number }): VrUiSurface
+  /** Pointing ray of a controller; sends connected / disconnected / selectstart / selectend like three's. */
+  getController(index: number): THREE.Object3D
+  /** The head, its `matrixWorld` up to date. */
+  getHead(): THREE.Object3D
+}
+
+/** Wraps a GL texture it allocates itself, three only binds it. */
+class WebGLVrUiSurface implements VrUiSurface {
+  readonly texture = new THREE.ExternalTexture()
+  private glTexture: WebGLTexture | null = null
+
+  constructor(private readonly renderer: THREE.WebGLRenderer) {}
+
+  upload(element: HTMLElement, width: number, height: number) {
+    const gl = this.renderer.getContext() as ElementGl
+    if (!this.glTexture) {
+      const glTexture = gl.createTexture()
+      this.renderer.state.bindTexture(gl.TEXTURE_2D, glTexture)
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, width, height)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+      this.glTexture = glTexture
+      this.texture.sourceTexture = glTexture
+    }
+    this.renderer.state.bindTexture(gl.TEXTURE_2D, this.glTexture)
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false)
+    gl.texElementSubImage2D(gl.TEXTURE_2D, 0, 0, 0, element, { width, height })
+  }
+
+  dispose() {
+    this.texture.dispose()
+    if (this.glTexture) this.renderer.getContext().deleteTexture(this.glTexture)
+    this.glTexture = null
+  }
+}
+
+export const createWebGLVrUiHost = (renderer: THREE.WebGLRenderer): VrUiHost => ({
+  supported: isVrUiSupported(),
+  canvas: renderer.domElement,
+  createSurface: () => new WebGLVrUiSurface(renderer),
+  getController: index => renderer.xr.getController(index),
+  getHead: () => renderer.xr.getCamera()
+})
+
+type ControllerEvent = 'connected' | 'disconnected' | 'selectstart' | 'selectend'
+
 interface PointerState {
-  controller: THREE.XRTargetRaySpace
+  controller: THREE.Object3D
   cursor: THREE.Mesh
   ray: THREE.Line
   hit: { x: number; y: number } | null
@@ -45,9 +108,7 @@ interface PointerState {
 
 export class VrUiPanel {
   readonly mesh: THREE.Mesh
-  /** Wraps a GL texture this panel allocates itself, three only binds it. */
-  private readonly texture = new THREE.ExternalTexture()
-  private glTexture: WebGLTexture | null = null
+  private readonly surface: VrUiSurface
   private readonly canvas: DrawableCanvas
   private element: HTMLElement | null = null
   private restore: (() => void) | null = null
@@ -68,17 +129,18 @@ export class VrUiPanel {
   }
 
   constructor(
-    private readonly renderer: THREE.WebGLRenderer,
+    private readonly host: VrUiHost,
     /** Group that holds the XR camera and controllers. */
     private readonly parent: THREE.Object3D
   ) {
-    this.canvas = renderer.domElement as DrawableCanvas
+    this.canvas = host.canvas as DrawableCanvas
+    this.surface = host.createSurface({ width: UI_WIDTH * TEXTURE_SCALE, height: UI_HEIGHT * TEXTURE_SCALE })
 
     const geometry = new THREE.PlaneGeometry(PANEL_WIDTH, (PANEL_WIDTH * UI_HEIGHT) / UI_WIDTH)
     // Uploaded rows start at the element's top, so flip v: uv (0,0) is the element's top-left.
     const uv = geometry.attributes.uv!
     for (let i = 0; i < uv.count; i++) uv.setY(i, 1 - uv.getY(i))
-    const material = new THREE.MeshBasicMaterial({ map: this.texture, transparent: true, depthTest: false, depthWrite: false, toneMapped: false })
+    const material = new THREE.MeshBasicMaterial({ map: this.surface.texture, transparent: true, depthTest: false, depthWrite: false, toneMapped: false })
     this.mesh = new THREE.Mesh(geometry, material)
     this.mesh.name = 'vr-ui-panel'
     this.mesh.renderOrder = 10_000
@@ -88,7 +150,7 @@ export class VrUiPanel {
   }
 
   private createPointer(index: number): PointerState {
-    const controller = this.renderer.xr.getController(index)
+    const controller = this.host.getController(index) as THREE.Object3D<THREE.Object3DEventMap & Record<ControllerEvent, object>>
     const cursor = new THREE.Mesh(
       new THREE.CircleGeometry(0.008, 16),
       new THREE.MeshBasicMaterial({ color: 0xffffff, depthTest: false, depthWrite: false, transparent: true, opacity: 0.9 })
@@ -127,7 +189,7 @@ export class VrUiPanel {
 
   /** Moves `element` into the canvas and starts showing it in VR. */
   attach(element: HTMLElement) {
-    if (this.element || !isVrUiSupported()) return
+    if (this.element || !this.host.supported) return
     const { canvas } = this
     const parent = element.parentNode
     const next = element.nextSibling
@@ -205,26 +267,8 @@ export class VrUiPanel {
       }
       return
     }
-    const gl = this.renderer.getContext() as ElementGl
-    if (!this.glTexture) {
-      const glTexture = gl.createTexture()
-      this.renderer.state.bindTexture(gl.TEXTURE_2D, glTexture)
-      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, UI_WIDTH * TEXTURE_SCALE, UI_HEIGHT * TEXTURE_SCALE)
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-      this.glTexture = glTexture
-      this.texture.sourceTexture = glTexture
-    }
     try {
-      this.renderer.state.bindTexture(gl.TEXTURE_2D, this.glTexture)
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
-      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false)
-      gl.texElementSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.element, {
-        width: UI_WIDTH * TEXTURE_SCALE,
-        height: UI_HEIGHT * TEXTURE_SCALE
-      })
+      this.surface.upload(this.element, UI_WIDTH * TEXTURE_SCALE, UI_HEIGHT * TEXTURE_SCALE)
       this.dirty = false
       this.mesh.visible = true
       this.syncHitTestGeometry()
@@ -258,7 +302,7 @@ export class VrUiPanel {
   }
 
   private followHead(deltaSeconds: number) {
-    const xrCamera = this.renderer.xr.getCamera()
+    const xrCamera = this.host.getHead()
     const headWorld = new THREE.Vector3().setFromMatrixPosition(xrCamera.matrixWorld)
     const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(new THREE.Quaternion().setFromRotationMatrix(xrCamera.matrixWorld))
     forward.y = 0
@@ -401,9 +445,7 @@ export class VrUiPanel {
 
   dispose() {
     this.detach()
-    this.texture.dispose()
-    if (this.glTexture) this.renderer.getContext().deleteTexture(this.glTexture)
-    this.glTexture = null
+    this.surface.dispose()
     this.mesh.geometry.dispose()
     ;(this.mesh.material as THREE.Material).dispose()
   }

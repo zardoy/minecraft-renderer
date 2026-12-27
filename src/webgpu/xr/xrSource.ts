@@ -48,6 +48,21 @@ const bindingClass = (): Gpu => (globalThis as any).XRGPUBinding
 /** The browser can draw a WebXR session with WebGPU. Says nothing about a headset being there. */
 export const hasWebGpuXr = (): boolean => typeof navigator !== 'undefined' && 'xr' in navigator && bindingClass() !== undefined
 
+/**
+ * Whether to ask for a graphics card that can draw into the headset, which is decided when the renderer starts. Only with a headset
+ * there: on a computer with two cards it can be the other one, and a browser may answer with none at all.
+ */
+export async function wantsXrAdapter(): Promise<boolean> {
+  if (!hasWebGpuXr()) return false
+  try {
+    if (!(await navigator.xr!.isSessionSupported('immersive-vr'))) return false
+    // with the options three uses
+    return !!(await (navigator as any).gpu.requestAdapter({ featureLevel: 'compatibility', xrCompatible: true }))
+  } catch {
+    return false
+  }
+}
+
 /** A headset session. Has to be called from a click. */
 export async function openHeadset(device: Gpu, canvasFormat: string, options: { scale?: unknown; near: number; far: number }): Promise<XrSource> {
   const session = await navigator.xr!.requestSession('immersive-vr', { requiredFeatures: ['webgpu'] })

@@ -49,7 +49,7 @@ The WebGPU numbers include its default effects (waving plants, warm colours, sun
 
 **Automatic settings** (both renderers): the resolution goes down while the graphics card cannot keep 50 FPS and back up when it can. On WebGPU the measured GPU time decides whether it really is the graphics card. _Auto smoothness_ (experimental, off by default) caps the frame rate at 60 and lowers the render distance while the game stutters. Effects are never switched automatically, because Safari compiles shaders while the picture stands still.
 
-**VR on WebGPU:** needs a browser with `XRGPUBinding` (Safari 26.2 on visionOS, experimental in Chrome and the Quest browser). Without it, but with a headset, the VR button says to switch to WebGL. The world, entities, waypoints and controllers are drawn; the HUD panel, the hand, sun shadows and post effects are not. `?vrStandIn` in the page's address shows two eyes side by side without a headset, `?vrScale=0.25..1` sets the resolution (0.75). Not in the off-thread backend.
+**VR on WebGPU:** needs a browser with `XRGPUBinding` (Safari 26.2 on visionOS, experimental in Chrome and the Quest browser). Without it, but with a headset, the VR button says to switch to WebGL. It shows the world, entities, waypoints, controllers and, where the browser has HTML-in-Canvas, the HUD and menus on a panel. The hand, sun shadows and post effects are left out. Tested with an emulated Quest 3 only, not on a real headset. `?vrStandIn` in the page's address shows two eyes side by side without a headset, `?vrScale=0.25..1` sets the resolution (0.75). Not in the off-thread backend.
 
 **Not on WebGPU yet:** the menu background. See-through faces are sorted per 16x16x16 section, not inside one.
 

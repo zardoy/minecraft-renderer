@@ -4,7 +4,7 @@ import { XRControllerModelFactory } from 'three/examples/jsm/webxr/XRControllerM
 import * as THREE from 'three'
 import { WorldRendererThree } from '../worldRendererThree'
 import { DocumentRenderer } from '../documentRenderer'
-import { VrUiPanel } from './vrUi'
+import { createWebGLVrUiHost, VrUiPanel } from './vrUi'
 import { remapAxes, remapButtons } from './vrGamepad'
 
 export async function initVR(worldRenderer: WorldRendererThree, documentRenderer: DocumentRenderer) {
@@ -164,7 +164,7 @@ export async function initVR(worldRenderer: WorldRendererThree, documentRenderer
     ]
   }
 
-  const uiPanel = new VrUiPanel(renderer, user)
+  const uiPanel = new VrUiPanel(createWebGLVrUiHost(renderer), user)
   let lastXrFrameTime = 0
 
   let rotSnapReset = true

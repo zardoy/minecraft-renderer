@@ -6,16 +6,27 @@
  */
 
 import * as tween from '@tweenjs/tween.js'
+import * as THREE from 'three/webgpu'
+import { VrUiPanel } from '../../three/world/vrUi'
 import type { WorldRendererWebGPU } from '../worldRendererWebGPU'
 import { EyeRenderer, placeHead } from './eyeRenderer'
 import { hasWebGpuXr, openHeadset, openStandIn, type XrSource } from './xrSource'
 import { XrControllers } from './xrControllers'
 import { vrOffer, type VrOffer } from './vrOffer'
+import { createWebGPUVrUiHost } from './vrUiHostGPU'
 
 /** The normal frame loop, which stands still during a session. */
 type PageLoop = { pause(): void; resume(): void; isRendering(): boolean }
 
-type Running = { source: XrSource; eyes: EyeRenderer; controllers: XrControllers | undefined; frames: number; start: number }
+type Running = {
+  source: XrSource
+  eyes: EyeRenderer
+  controllers: XrControllers | undefined
+  panel: VrUiPanel
+  frames: number
+  start: number
+  lastFrame: number
+}
 
 const NEEDS_WEBGL = 'This browser has no VR for WebGPU: switch the renderer to WebGL in the settings'
 
@@ -86,6 +97,7 @@ export class WebGpuVr {
       else this.run(source)
     } catch (err: any) {
       console.error('[vr] could not start', err)
+      this.ended()
       this.button.textContent = `VR did not start: ${err?.message ?? err}`
     } finally {
       this.starting = false
@@ -94,16 +106,20 @@ export class WebGpuVr {
 
   private run(source: XrSource): void {
     const { world } = this
+    const { session, space } = source
+    const { renderer } = world.documentRenderer
+    const controllers = session && space ? new XrControllers(session, space, world.cameraContainer) : undefined
+    const rays = controllers?.rays ?? [new THREE.Object3D(), new THREE.Object3D()]
+    const panel = new VrUiPanel(createWebGPUVrUiHost(renderer, world.camera, rays), world.cameraContainer)
+    controllers?.start()
+    const { vrUiSelector } = world.worldRendererConfig
+    const ui = vrUiSelector ? document.querySelector<HTMLElement>(vrUiSelector) : null
+    if (ui) panel.attach(ui)
+    const now = performance.now()
+    this.running = { source, eyes: new EyeRenderer(world, source.format), controllers, panel, frames: 0, start: now, lastFrame: now }
+    // from here on `ended` puts everything back, also when the headset is gone already and the first frame can't be asked for
     this.loop.pause()
     world.cameraGroupVr = world.cameraContainer
-    const { session, space } = source
-    this.running = {
-      source,
-      eyes: new EyeRenderer(world, source.format),
-      controllers: session && space ? new XrControllers(session, space, world.cameraContainer) : undefined,
-      frames: 0,
-      start: performance.now()
-    }
     source.onEnd = this.ended
     world.reactiveState.inVrSession = true
     world.reactiveState.preventEscapeMenu = true
@@ -111,20 +127,24 @@ export class WebGpuVr {
     source.requestFrame(this.frame)
   }
 
-  private readonly frame = (_time: number, xrFrame: XRFrame | undefined): void => {
+  private readonly frame = (time: number, xrFrame: XRFrame | undefined): void => {
     const { running, world } = this
     if (!running) return
-    const { source, eyes, controllers } = running
+    const { source, eyes, controllers, panel } = running
     // first: an error in one frame must not stop the session
     source.requestFrame(this.frame)
     if (!world.active || !this.loop.isRendering()) return
     const views = source.eyes(xrFrame)
     if (views.length === 0) return
-    if (xrFrame) controllers?.update(xrFrame)
+    const seconds = Math.min(Math.max((time - running.lastFrame) / 1000, 0), 0.1)
+    running.lastFrame = time
     tween.update()
     world.render(() => {
       // here: whatever moved the camera this frame has done so
       placeHead(world.camera, views)
+      world.camera.updateWorldMatrix(true, false)
+      if (xrFrame) controllers?.update(xrFrame)
+      panel.update(seconds)
       eyes.draw(views)
     })
     source.present()
@@ -138,6 +158,7 @@ export class WebGpuVr {
     const seconds = (performance.now() - running.start) / 1000
     // a headset shows no console: this is what a player can copy from the page's log afterwards
     console.info(`[vr] ${running.source.description}: ${running.frames} frames, ${(running.frames / seconds).toFixed(1)} per second`)
+    running.panel.dispose()
     running.controllers?.dispose()
     running.eyes.dispose()
     world.cameraGroupVr = undefined

@@ -242,6 +242,8 @@ class WebGPUBackend implements GraphicsBackend {
 
   private startLoop(): void {
     this.stopLoop()
+    // after a VR session: the time in it is not one long frame
+    this.tuning.skipFrame()
     this.frameRequest = requestAnimationFrame(this.tick)
   }
 
