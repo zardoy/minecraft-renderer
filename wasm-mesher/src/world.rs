@@ -10,9 +10,9 @@
 //!
 //! Time comes from the caller, in milliseconds.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
-use crate::column_store::{Blocks, ColumnStore, Light, SectionData, SectionKey, ServerLight, Snapshot};
+use crate::column_store::{ColumnStore, Light, SectionData, SectionKey, ServerLight, Snapshot};
 use crate::light_solver::{leave_orphans, LightSolver, LightTables};
 
 type ColumnKey = (i32, i32);
@@ -64,6 +64,30 @@ pub enum Work {
     Idle,
 }
 
+/// A mesh job.
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub snapshot: Snapshot,
+    pub group: Group,
+}
+
+/// Sections that changed with the same blocks have to be shown in the same frame: between them there would be a hole otherwise.
+/// Id 0: does not belong to a group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Group {
+    pub id: u32,
+    /// Sections in it, those without anything to draw included.
+    pub size: u32,
+}
+
+/// A section without anything to draw. It needs no mesh job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Empty {
+    pub key: SectionKey,
+    pub revision: u32,
+    pub group: Group,
+}
+
 /// For F3 and the console: what happened since the start.
 #[derive(Clone, Debug, Default)]
 pub struct WorldStats {
@@ -89,13 +113,17 @@ pub struct World {
     /// The edits contain one that the player is waiting for.
     edits_are_urgent: bool,
     urgent: Vec<SectionKey>,
-    /// Sections without anything to draw, with their revision. They need no mesh job.
-    empty: Vec<(SectionKey, u32)>,
+    /// Jobs of the last group that are not given out yet. Their snapshots are from the same moment.
+    grouped: VecDeque<Job>,
+    last_group: u32,
+    empty: Vec<Empty>,
     /// Block states that are never drawn, like air.
     invisible: Vec<bool>,
     /// Section of the camera, and how many columns around it are meshed.
     camera: SectionKey,
     distance: i32,
+    /// Sections below this one are not meshed.
+    pub lowest_section: i32,
     pub stats: WorldStats,
 }
 
@@ -115,10 +143,13 @@ impl World {
             edits: HashMap::new(),
             edits_are_urgent: false,
             urgent: Vec::new(),
+            grouped: VecDeque::new(),
+            last_group: 0,
             empty: Vec::new(),
             invisible,
             camera: (0, 0, 0),
             distance: i32::MAX,
+            lowest_section: i32::MIN,
             stats: WorldStats::default(),
         }
     }
@@ -263,23 +294,38 @@ impl World {
 
     /// The next section to mesh, `None` when nothing can be meshed now. It counts as done from here on: when it changes
     /// again it comes back with a higher revision.
-    pub fn next_job(&mut self, now: f64) -> Option<Snapshot> {
+    pub fn next_job(&mut self, now: f64) -> Option<Job> {
         // light first, also for the player's changes: otherwise their sections are meshed twice
         self.relight_edits();
+        if self.grouped.is_empty() {
+            self.group_urgent();
+        }
+        self.grouped.pop_front().or_else(|| self.next_nearest(now).map(|snapshot| Job { snapshot, group: Group::default() }))
+    }
+
+    /// Everything the player waits for and that can be meshed now becomes one group.
+    fn group_urgent(&mut self) {
         // Light that is calculated here is only moments away. A light packet may take long, then the player does not wait for it.
         let light_may_be_late = self.options.light_has_own_packets && self.options.use_server_light;
-        let mut index = 0;
-        while let Some(&key) = self.urgent.get(index) {
-            let progress = self.progress.get(&(key.0, key.2));
-            if progress.is_some_and(|progress| !(progress.light_is_settled() || (progress.lit && light_may_be_late))) {
-                index += 1;
-                continue;
-            }
-            self.urgent.remove(index);
-            if let Some(snapshot) = self.take(key) {
-                return Some(snapshot);
-            }
+        let progress = &self.progress;
+        let has_to_wait = |key: &SectionKey| {
+            progress.get(&(key.0, key.2)).is_some_and(|progress| !(progress.light_is_settled() || (progress.lit && light_may_be_late)))
+        };
+        let (later, now): (Vec<_>, Vec<_>) = std::mem::take(&mut self.urgent).into_iter().partition(has_to_wait);
+        self.urgent = later;
+        let first_empty = self.empty.len();
+        let snapshots: Vec<_> = now.into_iter().filter_map(|key| self.take(key)).collect();
+        let size = snapshots.len() + self.empty.len() - first_empty;
+        let mut group = Group::default();
+        if size > 1 {
+            self.last_group += 1;
+            group = Group { id: self.last_group, size: size as u32 };
         }
+        self.empty[first_empty..].iter_mut().for_each(|empty| empty.group = group);
+        self.grouped.extend(snapshots.into_iter().map(|snapshot| Job { snapshot, group }));
+    }
+
+    fn next_nearest(&mut self, now: f64) -> Option<Snapshot> {
         loop {
             let column = self
                 .progress
@@ -305,23 +351,40 @@ impl World {
         }
     }
 
-    /// Sections that have nothing to draw since the last call, with their revision.
-    pub fn take_empty(&mut self) -> Vec<(SectionKey, u32)> {
+    /// The sections that turned out to have nothing to draw since the last call.
+    pub fn take_empty(&mut self) -> Vec<Empty> {
         std::mem::take(&mut self.empty)
     }
 
     fn take(&mut self, key: SectionKey) -> Option<Snapshot> {
-        if !self.store.take_dirty(key) {
+        if !self.store.take_dirty(key) || key.1 < self.lowest_section {
             return None;
         }
-        let nothing_to_draw = matches!(self.store.blocks(key), Some(Blocks::Uniform(state)) if self.invisible.get(*state as usize) == Some(&true));
-        if nothing_to_draw {
-            self.empty.push((key, self.store.revision(key).unwrap_or(0)));
+        let something_to_draw = self.store.blocks(key).is_some_and(|blocks| blocks.uses(|state| !self.is_invisible(state)));
+        if !something_to_draw {
+            self.empty.push(Empty { key, revision: self.store.revision(key).unwrap_or(0), group: Group::default() });
             self.stats.empty_sections += 1;
             return None;
         }
         self.stats.jobs += 1;
         self.store.snapshot(key)
+    }
+
+    fn is_invisible(&self, state: u16) -> bool {
+        self.invisible.get(state as usize) == Some(&true)
+    }
+
+    /// The mesh of this section was lost, or all of them are out of date (`None`).
+    pub fn mesh_again(&mut self, key: Option<SectionKey>) {
+        match key {
+            Some(key) => self.store.mark_dirty(key),
+            None => self.store.mark_all_dirty(),
+        }
+    }
+
+    /// See `ColumnStore::heightmap`.
+    pub fn heightmap(&self, key: ColumnKey) -> Option<Vec<i16>> {
+        self.store.heightmap(key.0, key.1, |state| !self.is_invisible(state))
     }
 
     // ── light ──

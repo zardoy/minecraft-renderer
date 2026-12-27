@@ -18,6 +18,8 @@ use crate::chunk_parser_common::{Container, BIOME_SECTION_VOLUME, BLOCK_SECTION_
 pub const SNAPSHOT_SIZE: usize = 18;
 pub const SNAPSHOT_VOLUME: usize = SNAPSHOT_SIZE * SNAPSHOT_SIZE * SNAPSHOT_SIZE;
 const FULL_SKY: u8 = 15;
+/// In a heightmap: no block at all.
+pub const NO_BLOCK: i16 = i16::MIN;
 
 /// Section coordinates (world coordinates / 16).
 pub type SectionKey = (i32, i32, i32);
@@ -330,7 +332,7 @@ pub enum Channel {
 // Biomes
 // ─────────────────────────────────────────────────────────────────────────────
 
-const BIOME_COLUMNS: usize = 16 * 16;
+pub(crate) const BIOME_COLUMNS: usize = 16 * 16;
 
 /// Biomes of a section. Every constructor picks the first form that fits, so equal biomes compare equal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -361,20 +363,9 @@ impl Biomes {
         Self::from_cells(&cells)
     }
 
-    /// One entry per block, x + z * 16 + y * 256.
-    pub fn from_blocks(blocks: &[u8]) -> Self {
-        assert_eq!(blocks.len(), BLOCK_SECTION_VOLUME, "a section has 4096 blocks");
-        let mut cells = [0u16; BIOME_SECTION_VOLUME];
-        for (cell, biome) in cells.iter_mut().enumerate() {
-            *biome = blocks[(cell & 3) * 4 + (cell >> 2 & 3) * 4 * 16 + (cell >> 4) * 4 * 256] as u16;
-        }
-        let fits_cells = blocks.iter().enumerate().all(|(index, &biome)| cells[biome_cell(index & 15, index >> 8, index >> 4 & 15)] == biome as u16);
-        if fits_cells {
-            return Self::from_cells(&cells);
-        }
-        let mut columns = [0u16; BIOME_COLUMNS];
-        for (biome, &block) in columns.iter_mut().zip(blocks) {
-            *biome = block as u16;
+    pub fn from_columns(columns: [u16; BIOME_COLUMNS]) -> Self {
+        if columns.iter().all(|&biome| biome == columns[0]) {
+            return Self::Uniform(columns[0]);
         }
         Self::Columns(Rc::new(columns))
     }
@@ -821,6 +812,62 @@ impl ColumnStore {
             }
         }
         Some(snapshot)
+    }
+
+    /// World y of the highest block of every block column that `is_drawn`, x + z * 16. `NO_BLOCK` where there is none.
+    pub fn heightmap(&self, cx: i32, cz: i32, is_drawn: impl Fn(u16) -> bool) -> Option<Vec<i16>> {
+        let column = self.columns.get(&(cx, cz))?;
+        let mut heights = vec![NO_BLOCK; 16 * 16];
+        let mut open = heights.len();
+        for (index, section) in column.sections.iter().enumerate().rev() {
+            if open == 0 {
+                break;
+            }
+            let blocks = &section.data.blocks;
+            if !blocks.uses(&is_drawn) {
+                continue;
+            }
+            let bottom = (self.min_section + index as i32) * 16;
+            for y in (0..16).rev() {
+                for (column, height) in heights.iter_mut().enumerate().filter(|(_, height)| **height == NO_BLOCK) {
+                    if is_drawn(blocks.get(column + y * 256)) {
+                        *height = (bottom + y as i32) as i16;
+                        open -= 1;
+                    }
+                }
+            }
+        }
+        Some(heights)
+    }
+
+    /// Light of every block of a section, block light in the low half. One entry when it is the same everywhere.
+    /// `None` when it is not loaded or not lit yet.
+    pub fn section_light(&self, key: SectionKey) -> Option<Vec<u8>> {
+        let data = &self.section(key)?.data;
+        let block = data.block_light.as_ref()?;
+        let sky = if self.has_sky_light { data.sky_light.as_ref()? } else { &Light::Uniform(0) };
+        if let (Light::Uniform(block), Light::Uniform(sky)) = (block, sky) {
+            return Some(vec![block | (sky << 4)]);
+        }
+        Some((0..BLOCK_SECTION_VOLUME).map(|index| block.get(index) | (sky.get(index) << 4)).collect())
+    }
+
+    /// The section has to be meshed again although no block changed. It gets a new revision, so that its new mesh wins over an old one
+    /// that is still on its way.
+    pub fn mark_dirty(&mut self, key: SectionKey) {
+        self.touch(key, neighbour_bit(0, 0, 0), true);
+    }
+
+    /// The same for all sections: the block models changed.
+    pub fn mark_all_dirty(&mut self) {
+        for column in self.columns.values_mut() {
+            column.dirty_count = column.sections.len();
+            for section in &mut column.sections {
+                section.dirty = true;
+                section.revision = self.next_revision;
+                self.next_revision += 1;
+            }
+        }
     }
 
     /// Makes light that became uniform small again. Cheap enough to call when nothing else is to do.

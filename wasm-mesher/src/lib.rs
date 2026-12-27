@@ -5,6 +5,7 @@ mod chunk;
 mod chunk_parser_common;
 #[allow(dead_code)] // the light engine will use the rest
 mod column_store;
+mod column_dump;
 mod dump_parser;
 mod geometry;
 mod light_engine;

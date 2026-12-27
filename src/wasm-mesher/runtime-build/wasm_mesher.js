@@ -76,6 +76,11 @@ function getArrayF32FromWasm0(ptr, len) {
     return getFloat32ArrayMemory0().subarray(ptr / 4, ptr / 4 + len);
 }
 
+function getArrayI16FromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    return getInt16ArrayMemory0().subarray(ptr / 2, ptr / 2 + len);
+}
+
 function getArrayI32FromWasm0(ptr, len) {
     ptr = ptr >>> 0;
     return getInt32ArrayMemory0().subarray(ptr / 4, ptr / 4 + len);
@@ -110,6 +115,14 @@ function getFloat32ArrayMemory0() {
         cachedFloat32ArrayMemory0 = new Float32Array(wasm.memory.buffer);
     }
     return cachedFloat32ArrayMemory0;
+}
+
+let cachedInt16ArrayMemory0 = null;
+function getInt16ArrayMemory0() {
+    if (cachedInt16ArrayMemory0 === null || cachedInt16ArrayMemory0.byteLength === 0) {
+        cachedInt16ArrayMemory0 = new Int16Array(wasm.memory.buffer);
+    }
+    return cachedInt16ArrayMemory0;
 }
 
 let cachedInt32ArrayMemory0 = null;
@@ -386,6 +399,15 @@ export class WasmWorld {
         wasm.__wbg_wasmworld_free(ptr, 0);
     }
     /**
+     * The mesh of the section was lost, it gets a new job.
+     * @param {number} sx
+     * @param {number} sy
+     * @param {number} sz
+     */
+    meshAgain(sx, sy, sz) {
+        wasm.wasmworld_meshAgain(this.__wbg_ptr, sx, sy, sz);
+    }
+    /**
      * Camera position in blocks and render distance in chunks.
      * @param {number} x
      * @param {number} y
@@ -396,7 +418,7 @@ export class WasmWorld {
         wasm.wasmworld_setCamera(this.__wbg_ptr, x, y, z, distance);
     }
     /**
-     * Sections without anything to draw since the last call: sx, sy, sz, revision, sx, ...
+     * Sections without anything to draw since the last call: sx, sy, sz, revision, group, group size, sx, ...
      * @returns {Int32Array}
      */
     takeEmpty() {
@@ -406,26 +428,16 @@ export class WasmWorld {
         return v1;
     }
     /**
-     * All other sources: one entry per block, x + z * 16 + y * 256 from the bottom of the world.
-     * Empty light arrays: the light is not known.
+     * A column of any version, made by `packColumn`, see column_dump.rs.
      * @param {number} cx
      * @param {number} cz
-     * @param {Uint16Array} states
-     * @param {Uint8Array} biomes
-     * @param {Uint8Array} block_light
-     * @param {Uint8Array} sky_light
+     * @param {Uint32Array} words
      * @param {number} now
      */
-    loadColumn(cx, cz, states, biomes, block_light, sky_light, now) {
-        const ptr0 = passArray16ToWasm0(states, wasm.__wbindgen_malloc);
+    loadColumn(cx, cz, words, now) {
+        const ptr0 = passArray32ToWasm0(words, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passArray8ToWasm0(biomes, wasm.__wbindgen_malloc);
-        const len1 = WASM_VECTOR_LEN;
-        const ptr2 = passArray8ToWasm0(block_light, wasm.__wbindgen_malloc);
-        const len2 = WASM_VECTOR_LEN;
-        const ptr3 = passArray8ToWasm0(sky_light, wasm.__wbindgen_malloc);
-        const len3 = WASM_VECTOR_LEN;
-        const ret = wasm.wasmworld_loadColumn(this.__wbg_ptr, cx, cz, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, now);
+        const ret = wasm.wasmworld_loadColumn(this.__wbg_ptr, cx, cz, ptr0, len0, now);
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
@@ -438,11 +450,49 @@ export class WasmWorld {
         return ret >>> 0;
     }
     /**
+     * The same order, block light in the low half, sky light in the high half. One entry when all are equal.
+     * @param {number} sx
+     * @param {number} sy
+     * @param {number} sz
+     * @returns {Uint8Array | undefined}
+     */
+    sectionLight(sx, sy, sz) {
+        const ret = wasm.wasmworld_sectionLight(this.__wbg_ptr, sx, sy, sz);
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
+    }
+    /**
      * @param {number} cx
      * @param {number} cz
      */
     unloadColumn(cx, cz) {
         wasm.wasmworld_unloadColumn(this.__wbg_ptr, cx, cz);
+    }
+    /**
+     * Other block models or mesher settings: all sections get a new job.
+     */
+    meshAllAgain() {
+        wasm.wasmworld_meshAllAgain(this.__wbg_ptr);
+    }
+    /**
+     * 4096 blocks, x + z * 16 + y * 256.
+     * @param {number} sx
+     * @param {number} sy
+     * @param {number} sz
+     * @returns {Uint16Array | undefined}
+     */
+    sectionStates(sx, sy, sz) {
+        const ret = wasm.wasmworld_sectionStates(this.__wbg_ptr, sx, sy, sz);
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getArrayU16FromWasm0(ret[0], ret[1]).slice();
+            wasm.__wbindgen_free(ret[0], ret[1] * 2, 2);
+        }
+        return v1;
     }
     /**
      * 1.16 and 1.17: the raw `update_light` packet. The column does not have to be there yet.
@@ -456,6 +506,13 @@ export class WasmWorld {
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
+    }
+    /**
+     * Section y (blocks / 16) below which nothing is meshed.
+     * @param {number} sy
+     */
+    setLowestSection(sy) {
+        wasm.wasmworld_setLowestSection(this.__wbg_ptr, sy);
     }
     /**
      * 1.16 and 1.17: the section data of `map_chunk`. The light comes with `lightPacketV17`, before or after it.
@@ -594,6 +651,21 @@ export class WasmWorld {
         return ret === 0 ? undefined : WorldSnapshot.__wrap(ret);
     }
     /**
+     * World y of the highest visible block per block column, x + z * 16, -32768 where there is none.
+     * @param {number} cx
+     * @param {number} cz
+     * @returns {Int16Array | undefined}
+     */
+    heightmap(cx, cz) {
+        const ret = wasm.wasmworld_heightmap(this.__wbg_ptr, cx, cz);
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getArrayI16FromWasm0(ret[0], ret[1]).slice();
+            wasm.__wbindgen_free(ret[0], ret[1] * 2, 2);
+        }
+        return v1;
+    }
+    /**
      * The state that was there, -1 when the place is not loaded. `urgent`: the player is waiting for it.
      * @param {number} x
      * @param {number} y
@@ -629,6 +701,13 @@ export class WorldSnapshot {
     free() {
         const ptr = this.__destroy_into_raw();
         wasm.__wbg_worldsnapshot_free(ptr, 0);
+    }
+    /**
+     * @returns {number}
+     */
+    get groupSize() {
+        const ret = wasm.worldsnapshot_groupSize(this.__wbg_ptr);
+        return ret >>> 0;
     }
     /**
      * @returns {number}
@@ -672,6 +751,14 @@ export class WorldSnapshot {
     get sz() {
         const ret = wasm.worldsnapshot_sz(this.__wbg_ptr);
         return ret;
+    }
+    /**
+     * Sections with the same group have to be shown in the same frame. 0: no group.
+     * @returns {number}
+     */
+    get group() {
+        const ret = wasm.worldsnapshot_group(this.__wbg_ptr);
+        return ret >>> 0;
     }
     /**
      * The same cells: block light in the low half, sky light in the high half.
@@ -1645,6 +1732,7 @@ function __wbg_finalize_init(instance, module) {
     __wbg_init.__wbindgen_wasm_module = module;
     cachedDataViewMemory0 = null;
     cachedFloat32ArrayMemory0 = null;
+    cachedInt16ArrayMemory0 = null;
     cachedInt32ArrayMemory0 = null;
     cachedUint16ArrayMemory0 = null;
     cachedUint32ArrayMemory0 = null;

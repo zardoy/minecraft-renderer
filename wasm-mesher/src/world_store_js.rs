@@ -5,13 +5,13 @@
 
 use wasm_bindgen::prelude::*;
 
-use crate::chunk_parser_common::BLOCK_SECTION_VOLUME;
-use crate::column_store::{Biomes, Blocks, Channel, Light, SectionData, ServerLight, Snapshot, SNAPSHOT_VOLUME};
+use crate::column_dump::parse_column;
+use crate::column_store::{Channel, Snapshot, SNAPSHOT_VOLUME};
 use crate::light_solver::LightTables;
 use crate::mesher::{generate_from_snapshot, BlockLists};
 use crate::parser_v16_v17::{parse_chunk_sections_v16_v17_sections, parse_update_light_v17_sections};
 use crate::parser_v18plus::{parse_map_chunk_v18plus_sections, McVersionFlags};
-use crate::world::{Work, World, WorldOptions};
+use crate::world::{Group, Job, Work, World, WorldOptions};
 
 fn error(message: impl std::fmt::Display) -> JsError {
     JsError::new(&message.to_string())
@@ -27,6 +27,7 @@ pub struct WasmWorld {
 #[wasm_bindgen]
 pub struct WorldSnapshot {
     snapshot: Snapshot,
+    group: Group,
 }
 
 #[wasm_bindgen]
@@ -50,6 +51,17 @@ impl WorldSnapshot {
     #[wasm_bindgen(getter)]
     pub fn revision(&self) -> u32 {
         self.snapshot.revision
+    }
+
+    /// Sections with the same group have to be shown in the same frame. 0: no group.
+    #[wasm_bindgen(getter)]
+    pub fn group(&self) -> u32 {
+        self.group.id
+    }
+
+    #[wasm_bindgen(getter, js_name = groupSize)]
+    pub fn group_size(&self) -> u32 {
+        self.group.size
     }
 
     /// 18³ block states, x + z * 18 + y * 324, starting one block before the section.
@@ -151,36 +163,10 @@ impl WasmWorld {
         Ok(())
     }
 
-    /// All other sources: one entry per block, x + z * 16 + y * 256 from the bottom of the world.
-    /// Empty light arrays: the light is not known.
+    /// A column of any version, made by `packColumn`, see column_dump.rs.
     #[wasm_bindgen(js_name = loadColumn)]
-    pub fn load_column(&mut self, cx: i32, cz: i32, states: &[u16], biomes: &[u8], block_light: &[u8], sky_light: &[u8], now: f64) -> Result<(), JsError> {
-        let blocks = self.world.store().section_count() * BLOCK_SECTION_VOLUME;
-        let light_fits = |light: &[u8]| light.is_empty() || light.len() == blocks;
-        if states.len() != blocks || biomes.len() != blocks || !light_fits(block_light) || !light_fits(sky_light) {
-            return Err(error(format!("column {cx},{cz}: {blocks} blocks expected, got {} and {} biomes", states.len(), biomes.len())));
-        }
-        let light_of = |light: &[u8]| -> Vec<Option<Light>> {
-            let pack = |cells: &[u8]| cells.chunks_exact(2).map(|pair| (pair[0] & 15) | (pair[1] << 4)).collect::<Vec<u8>>();
-            light.chunks_exact(BLOCK_SECTION_VOLUME).map(|cells| Light::from_packed(&pack(cells))).collect()
-        };
-        let mut sections: Vec<SectionData> = Vec::with_capacity(self.world.store().section_count());
-        for start in (0..blocks).step_by(BLOCK_SECTION_VOLUME) {
-            let mut section_biomes = Biomes::from_blocks(&biomes[start..start + BLOCK_SECTION_VOLUME]);
-            if let Some(below) = sections.last().filter(|below| below.biomes == section_biomes) {
-                section_biomes = below.biomes.clone(); // shares the memory
-            }
-            sections.push(SectionData {
-                blocks: Blocks::from_states(&states[start..start + BLOCK_SECTION_VOLUME]),
-                biomes: section_biomes,
-                block_light: None,
-                sky_light: None,
-            });
-        }
-        let known = !block_light.is_empty() || !sky_light.is_empty();
-        let missing = || vec![None; self.world.store().section_count()];
-        let or_missing = |light: &[u8]| if light.is_empty() { missing() } else { light_of(light) };
-        let light = known.then(|| ServerLight { block: or_missing(block_light), sky: or_missing(sky_light), sky_above: None });
+    pub fn load_column(&mut self, cx: i32, cz: i32, words: &[u32], now: f64) -> Result<(), JsError> {
+        let (sections, light) = parse_column(words, self.world.store().section_count()).map_err(|reason| error(format!("column {cx},{cz}: {reason}")))?;
         self.world.load_column((cx, cz), sections, light, now);
         Ok(())
     }
@@ -202,6 +188,12 @@ impl WasmWorld {
         self.world.set_camera(x, y, z, distance);
     }
 
+    /// Section y (blocks / 16) below which nothing is meshed.
+    #[wasm_bindgen(js_name = setLowestSection)]
+    pub fn set_lowest_section(&mut self, sy: i32) {
+        self.world.lowest_section = sy;
+    }
+
     /// One piece of light work. 0: call again, more than 0: call again after this many milliseconds, -1: nothing left to do.
     pub fn work(&mut self, now: f64) -> f64 {
         match self.world.work(now) {
@@ -214,18 +206,51 @@ impl WasmWorld {
     /// The next section to mesh.
     #[wasm_bindgen(js_name = nextJob)]
     pub fn next_job(&mut self, now: f64) -> Option<WorldSnapshot> {
-        self.world.next_job(now).map(|snapshot| WorldSnapshot { snapshot })
+        self.world.next_job(now).map(|Job { snapshot, group }| WorldSnapshot { snapshot, group })
     }
 
-    /// Sections without anything to draw since the last call: sx, sy, sz, revision, sx, ...
+    /// Sections without anything to draw since the last call: sx, sy, sz, revision, group, group size, sx, ...
     #[wasm_bindgen(js_name = takeEmpty)]
     pub fn take_empty(&mut self) -> Vec<i32> {
-        self.world.take_empty().into_iter().flat_map(|((sx, sy, sz), revision)| [sx, sy, sz, revision as i32]).collect()
+        let six = |empty: crate::world::Empty| {
+            let (sx, sy, sz) = empty.key;
+            [sx, sy, sz, empty.revision as i32, empty.group.id as i32, empty.group.size as i32]
+        };
+        self.world.take_empty().into_iter().flat_map(six).collect()
+    }
+
+    /// The mesh of the section was lost, it gets a new job.
+    #[wasm_bindgen(js_name = meshAgain)]
+    pub fn mesh_again(&mut self, sx: i32, sy: i32, sz: i32) {
+        self.world.mesh_again(Some((sx, sy, sz)));
+    }
+
+    /// Other block models or mesher settings: all sections get a new job.
+    #[wasm_bindgen(js_name = meshAllAgain)]
+    pub fn mesh_all_again(&mut self) {
+        self.world.mesh_again(None);
+    }
+
+    /// World y of the highest visible block per block column, x + z * 16, -32768 where there is none.
+    pub fn heightmap(&self, cx: i32, cz: i32) -> Option<Vec<i16>> {
+        self.world.heightmap((cx, cz))
+    }
+
+    /// 4096 blocks, x + z * 16 + y * 256.
+    #[wasm_bindgen(js_name = sectionStates)]
+    pub fn section_states(&self, sx: i32, sy: i32, sz: i32) -> Option<Vec<u16>> {
+        self.world.store().blocks((sx, sy, sz)).map(|blocks| blocks.unpack().to_vec())
+    }
+
+    /// The same order, block light in the low half, sky light in the high half. One entry when all are equal.
+    #[wasm_bindgen(js_name = sectionLight)]
+    pub fn section_light(&self, sx: i32, sy: i32, sz: i32) -> Option<Vec<u8>> {
+        self.world.store().section_light((sx, sy, sz))
     }
 
     /// Section coordinates (blocks / 16). Undefined when the section is not loaded.
     pub fn snapshot(&self, sx: i32, sy: i32, sz: i32) -> Option<WorldSnapshot> {
-        self.world.store().snapshot((sx, sy, sz)).map(|snapshot| WorldSnapshot { snapshot })
+        self.world.store().snapshot((sx, sy, sz)).map(|snapshot| WorldSnapshot { snapshot, group: Group::default() })
     }
 
     /// 0 when the section is not loaded.

@@ -12,6 +12,7 @@ import { MesherWorld, World } from '../../mesher-shared/world'
 import { MeshSnapshot, SnapshotWorld } from '../../mesher-shared/snapshotWorld'
 import { setBlockStatesData } from '../../mesher-shared/models'
 import { resetFaceOcclusionCache } from '../../mesher-shared/faceOcclusion'
+import { packColumn } from '../../world-mesher/packColumn'
 import { convertChunkToWasm, getBlockMeta } from '../bridge/convertChunk'
 import { renderWasmOutputToGeometry, WasmGeometryOutput } from '../bridge/render-from-wasm'
 
@@ -70,7 +71,6 @@ const makeWorlds = (version: string, seed: number, missing: string[]) => {
       if (missing.includes(`${x},${z}`)) continue
       const chunk = new Chunk({ minY: 0, worldHeight: 256 })
       const biomes = Array.from({ length: 256 }, () => Math.floor(next() * 12))
-      const biomeIds = new Uint8Array(HEIGHT * 256)
       for (let y = 0; y < HEIGHT; y++) {
         for (let cz = 0; cz < 16; cz++) {
           for (let cx = 0; cx < 16; cx++) {
@@ -81,7 +81,6 @@ const makeWorlds = (version: string, seed: number, missing: string[]) => {
             const state = roll < 0.35 ? 0 : roll < 0.6 ? stone : all[Math.floor(next() * all.length)]!
             if (state) chunk.setBlockStateId(at, state)
             chunk.setBiome(at, biomes[cellBiomes ? (cx >> 2) + (cz >> 2) * 4 + (y >> 2) * 16 : cx + cz * 16])
-            biomeIds[cx + cz * 16 + y * 256] = chunk.getBiome(at)
             chunk.setBlockLight(at, Math.floor(next() * 16))
             chunk.setSkyLight(at, Math.floor(next() * 16))
           }
@@ -89,7 +88,7 @@ const makeWorlds = (version: string, seed: number, missing: string[]) => {
       }
       world.columns[`${x},${z}`] = chunk
       const flat = convertChunkToWasm(chunk, version, x, z, 0, HEIGHT)
-      store.loadColumn(x / 16, z / 16, flat.blockStates, biomeIds, flat.blockLight, flat.skyLight, 0)
+      store.loadColumn(x / 16, z / 16, packColumn(chunk, 0, HEIGHT), 0)
       columns.push({ x, z, flat })
     }
   }

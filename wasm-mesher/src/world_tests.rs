@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::chunk_parser_common::BLOCK_SECTION_VOLUME;
-use crate::column_store::{Biomes, Channel};
+use crate::column_store::{Blocks, Channel};
 use std::collections::BTreeMap;
 
 struct Random(u64);
@@ -68,8 +68,8 @@ impl Screen {
     }
 
     fn show_empty(&mut self, world: &mut World) {
-        for (key, revision) in world.take_empty() {
-            self.show(world, key, revision, None);
+        for empty in world.take_empty() {
+            self.show(world, empty.key, empty.revision, None);
         }
     }
 }
@@ -78,7 +78,7 @@ impl Screen {
 fn finish(world: &mut World, screen: &mut Screen, now: &mut f64) -> usize {
     let mut jobs = 0;
     for _ in 0..1_000_000 {
-        if let Some(job) = world.next_job(*now) {
+        if let Some(Job { snapshot: job, .. }) = world.next_job(*now) {
             jobs += 1;
             screen.show(world, job.key, job.revision, Some(job));
             continue;
@@ -153,7 +153,7 @@ fn random_life(seed: u64) {
                 }
             }
             11..=13 => {
-                if let Some(job) = world.next_job(now) {
+                if let Some(Job { snapshot: job, .. }) = world.next_job(now) {
                     assert_eq!((job.missing_block_light, job.missing_sky_light), (0, 0), "seed {seed}: meshed before the light was there");
                     running.push(job);
                 }
@@ -202,7 +202,7 @@ fn a_new_area_is_meshed_once() {
     load_square(&mut world, 5, 0.0);
     let (mut screen, mut now) = (Screen::default(), 0.0);
     while world.work(now) == Work::Done {}
-    while let Some(job) = world.next_job(now) {
+    while let Some(Job { snapshot: job, .. }) = world.next_job(now) {
         assert_eq!(job.missing_columns, 0, "the edge of the area has to wait");
     }
     finish(&mut world, &mut screen, &mut now);
@@ -218,7 +218,7 @@ fn near_the_camera_first_and_only_in_reach() {
     while world.work(1000.0) == Work::Done {}
     let mut last = 0;
     let mut columns = Vec::new();
-    while let Some(job) = world.next_job(1000.0) {
+    while let Some(Job { snapshot: job, .. }) = world.next_job(1000.0) {
         let distance = (job.key.0 - 4).pow(2) + (job.key.2 - 4).pow(2);
         assert!(distance >= last, "{:?} comes too late", job.key);
         last = distance;
@@ -227,6 +227,18 @@ fn near_the_camera_first_and_only_in_reach() {
     columns.dedup();
     assert_eq!((columns.len(), columns[0]), (25, (4, 4)));
     assert_eq!(world.stats.columns_calculated, 49, "one more ring is lit, the rest can wait");
+}
+
+#[test]
+fn nothing_is_meshed_below_the_lowest_section() {
+    let mut world = world(|_| {});
+    world.lowest_section = 1;
+    world.load_column((0, 0), sections_of(&vec![STONE; HEIGHT * 256]), None, 0.0);
+    let (mut screen, mut now) = (Screen::default(), 0.0);
+    finish(&mut world, &mut screen, &mut now);
+    world.set_block(1, 15, 1, AIR, true);
+    finish(&mut world, &mut screen, &mut now);
+    assert_eq!(screen.shown.into_keys().collect::<Vec<_>>(), [(0, 1, 0), (0, 2, 0)]);
 }
 
 #[test]
@@ -244,11 +256,94 @@ fn a_block_of_the_player_comes_before_everything_else_with_its_light() {
     let y = 40;
     assert_eq!(world.set_block(3, y, 3, TORCH, true), Some(AIR));
     assert_eq!(world.set_block(3, y, 40, FLOWER, false), Some(AIR));
-    let job = world.next_job(now + 1000.0).unwrap();
+    let job = world.next_job(now + 1000.0).unwrap().snapshot;
     assert_eq!(job.key, (0, 2, 0));
     let view = crate::column_store::SnapshotView::new(&job);
     use crate::chunk::BlockView;
     assert_eq!((view.get_block_state(3, y, 3), view.get_block_light(3, y, 3), view.get_block_light(5, y, 3)), (TORCH, 14, 12));
+}
+
+/// All jobs and empty sections of the next group, in the order they are given out.
+fn next_group(world: &mut World) -> (Group, Vec<Snapshot>, Vec<Empty>) {
+    let first = world.next_job(0.0).expect("no job");
+    let (group, mut jobs, mut empty) = (first.group, vec![first.snapshot], world.take_empty());
+    while jobs.len() + empty.len() < group.size as usize {
+        let job = world.next_job(0.0).expect("the group is not complete");
+        assert_eq!(job.group, group);
+        jobs.push(job.snapshot);
+        empty.append(&mut world.take_empty());
+    }
+    assert!(empty.iter().all(|empty| empty.group == group));
+    (group, jobs, empty)
+}
+
+/// Shown one after the other there would be holes between the sections for some frames.
+#[test]
+fn sections_that_changed_together_are_one_group() {
+    let mut world = world(|_| {});
+    for key in (0..3).flat_map(|x| (0..3).map(move |z| (x, z))) {
+        let mut blocks = vec![AIR; HEIGHT * 256];
+        blocks[..16 * 256].fill(STONE);
+        world.load_column(key, sections_of(&blocks), None, 0.0);
+    }
+    finish(&mut world, &mut Screen::default(), &mut 0.0);
+    // the only block above the ground: the sections up there become empty again
+    world.set_block(16, 16, 16, STONE, true);
+    let (first, jobs, empty) = next_group(&mut world);
+    assert!(jobs.len() >= 5 && first.size as usize == jobs.len() + empty.len());
+    world.set_block(16, 16, 16, AIR, true);
+    let job = world.next_job(0.0).unwrap();
+    // changed again while the group is on its way: the rest of it still shows the first change
+    world.set_block(17, 15, 17, AIR, true);
+    let mut jobs = vec![job.snapshot];
+    let mut empty = world.take_empty();
+    while jobs.len() + empty.len() < job.group.size as usize {
+        let next = world.next_job(0.0).unwrap();
+        assert_eq!(next.group, job.group);
+        jobs.push(next.snapshot);
+        empty.append(&mut world.take_empty());
+    }
+    assert_ne!(job.group.id, first.id);
+    assert!(jobs.iter().any(|job| job.key == (1, 1, 1)), "the section that lost its last block belongs to the group");
+    use crate::chunk::BlockView;
+    let sees_block = |job: &&Snapshot| job.key.1 == 0 && (0..=1).contains(&job.key.0) && (0..=1).contains(&job.key.2);
+    assert_eq!(jobs.iter().filter(sees_block).count(), 4);
+    for job in jobs.iter().filter(sees_block) {
+        assert_eq!(crate::column_store::SnapshotView::new(job).get_block_state(16, 15, 16), STONE);
+    }
+    let (second, later, _) = next_group(&mut world);
+    assert_ne!(second.id, job.group.id);
+    let changed = later.iter().find(|job| job.key == (1, 0, 1)).unwrap();
+    assert_eq!(crate::column_store::SnapshotView::new(changed).get_block_state(17, 15, 17), AIR);
+}
+
+#[test]
+fn different_kinds_of_air_need_no_job() {
+    let mut world = World::new(WorldOptions::new(0, HEIGHT as i32, true), Some(tables()), &[AIR, FLOWER]);
+    let blocks: Vec<u16> = (0..HEIGHT * 256).map(|index| if index % 7 == 0 { FLOWER } else { AIR }).collect();
+    world.load_column((0, 0), sections_of(&blocks), None, 0.0);
+    assert_eq!(finish(&mut world, &mut Screen::default(), &mut 0.0), 0);
+    assert_eq!(world.stats.empty_sections as usize, SECTIONS);
+}
+
+#[test]
+fn a_lost_mesh_and_new_models_give_new_jobs() {
+    let mut world = world(|_| {});
+    load_square(&mut world, 2, 0.0);
+    let mut now = 0.0;
+    finish(&mut world, &mut Screen::default(), &mut now);
+    let revision = world.store().revision((1, 0, 1)).unwrap();
+    world.mesh_again(Some((1, 0, 1)));
+    world.mesh_again(Some((1, 0, 1)));
+    world.mesh_again(Some((7, 0, 7)));
+    let job = world.next_job(now).unwrap().snapshot;
+    assert!(job.key == (1, 0, 1) && job.revision > revision, "the new mesh has to win over the old one");
+    assert!(world.next_job(now).is_none());
+    world.mesh_again(None);
+    assert!(world.store().revision((0, 0, 0)).unwrap() > job.revision);
+    let before = world.stats.jobs + world.stats.empty_sections;
+    finish(&mut world, &mut Screen::default(), &mut now);
+    assert_eq!((world.stats.jobs + world.stats.empty_sections - before) as usize, 4 * SECTIONS);
 }
 
 fn server_light(block: u8, sky: u8) -> ServerLight {

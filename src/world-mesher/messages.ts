@@ -1,0 +1,140 @@
+import type { BlockStateModelInfo, CustomBlockModels, MesherConfig, MesherGeometryOutput } from '../mesher-shared/shared'
+import type { MeshSnapshot } from '../mesher-shared/snapshotWorld'
+
+/**
+ * How the parts of the renderer that turn the world into geometry talk to each other:
+ *
+ *     page  ── chunks, block changes, camera ──▶  world worker  ── one snapshot per job ──▶  mesh workers
+ *       ▲────────── empty sections, heightmaps ───────┘                                          │
+ *       └─────────────────────────────── geometry ───────────────────────────────────────────────┘
+ *
+ * - The world worker has the only copy of the blocks and the light and decides what is meshed when.
+ * - A mesh worker keeps nothing between jobs but the block models. Any worker can do any job.
+ * - Results carry the revision of the snapshot they were made of. The newest one wins, nothing else is compared.
+ * - Every world (join, dimension change, reload) has a new id. Whatever still comes from an older one is thrown away.
+ *
+ * Section and chunk coordinates are blocks / 16.
+ */
+
+export type LightTableData = { emission: Uint8Array; opacity: Uint8Array; faces: Uint32Array }
+
+/** Everything that decides how bright a whole world is, in one place (F3 shows it). */
+export type WorldLightOptions = {
+  hasSkyLight: boolean
+  /** Off: light is always calculated here. */
+  useServerLight: boolean
+  /** 1.14 - 1.17: a column without light waits for a light packet. */
+  lightHasOwnPackets: boolean
+  /** Missing: light only comes from the server, and what it does not say is as bright as outside. */
+  tables?: LightTableData
+}
+
+export type WorldOptions = {
+  id: number
+  minY: number
+  height: number
+  /** Sections below this one are not meshed. */
+  lowestSection: number
+  light: WorldLightOptions
+  /** Block states that are never drawn. */
+  invisibleStates: Uint16Array
+}
+
+export type PageToWorld =
+  /** Throws the old world away. */
+  | { type: 'world'; options: WorldOptions }
+  /** New chunk, or a loaded one again with other blocks or light. `words`: see `packColumn`. */
+  | { type: 'column'; cx: number; cz: number; words: Uint32Array; customModels?: CustomBlockModels }
+  | { type: 'unload'; cx: number; cz: number }
+  /** x, y, z, state, x, ... What changed together is shown together. */
+  | { type: 'blocks'; blocks: Int32Array }
+  | { type: 'customModels'; cx: number; cz: number; models: CustomBlockModels; sy: number }
+  /** Position in blocks, render distance in chunks. */
+  | { type: 'camera'; x: number; y: number; z: number; distance: number }
+  /** Sections the page wants to know the light (and the blocks) of from now on, all others are forgotten. */
+  | { type: 'watch'; light: SectionId[]; blocks: SectionId[] }
+  | { type: 'meshWorker'; index: number; port: MessagePort }
+  | { type: 'meshWorkerGone'; index: number }
+  /** Mesh workers get new models or settings. Jobs wait until they have them, then everything is meshed again. */
+  | { type: 'setup'; setup: number }
+
+/** "sx,sy,sz" */
+export type SectionId = string
+
+export type WorldStats = {
+  columns: number
+  litByServer: number
+  calculated: number
+  /** Columns that waited for a light packet in vain. */
+  lightGaveUp: number
+  editsRelit: number
+  jobs: number
+  emptySections: number
+  /** Sections that still have to be meshed. */
+  waiting: number
+  /** Jobs that are at the mesh workers now. */
+  running: number
+  memoryBytes: number
+}
+
+export type WorldToPage =
+  /** Sections without anything to draw: sx, sy, sz, revision, group, group size, sx, ... */
+  | { type: 'empty'; world: number; sections: Int32Array }
+  /** World y of the highest visible block, x + z * 16, -32768 where there is none. */
+  | { type: 'heightmap'; world: number; cx: number; cz: number; heightmap: Int16Array }
+  /** A watched section: at the start and after every change. Light: one entry when it is the same everywhere. */
+  | { type: 'section'; world: number; section: SectionId; light?: Uint8Array; blocks?: Uint16Array }
+  | { type: 'stats'; world: number; stats: WorldStats }
+  /** Something is wrong with one message, the world goes on. */
+  | { type: 'problem'; message: string }
+  /** The worker cannot go on, it has to be replaced. */
+  | { type: 'broken'; message: string }
+
+export type MeshJob = {
+  type: 'job'
+  world: number
+  setup: number
+  /** Results of one group are shown in the same frame, 0: no group. */
+  group: number
+  groupSize: number
+  snapshot: MeshSnapshot
+  /** By chunk key in blocks ("x,z"), only of the chunks in the snapshot. */
+  customModels?: Array<[string, CustomBlockModels]>
+}
+
+export type MeshToWorld =
+  /** Ready for jobs with this setup. */
+  { type: 'ready'; setup: number } | { type: 'done'; sx: number; sy: number; sz: number }
+
+export type MeshSetup = {
+  type: 'setup'
+  setup: number
+  version: string
+  mcData: Record<string, unknown>
+  blockstatesModels: unknown
+  blocksAtlas: { latest: unknown }
+  config: MesherConfig
+}
+
+export type PageToMesh = MeshSetup | { type: 'world'; port: MessagePort }
+
+export type MeshResult = {
+  type: 'geometry'
+  world: number
+  sx: number
+  sy: number
+  sz: number
+  revision: number
+  group: number
+  groupSize: number
+  /** Missing: the job failed. The section keeps what it shows. */
+  geometry?: MesherGeometryOutput
+  modelInfo?: Record<string, BlockStateModelInfo>
+  /** Time the job took, for the statistics. */
+  ms: number
+}
+
+export type MeshToPage =
+  | MeshResult
+  /** The worker cannot go on, it has to be replaced. What it was working on is reported before. */
+  | { type: 'broken'; message: string }

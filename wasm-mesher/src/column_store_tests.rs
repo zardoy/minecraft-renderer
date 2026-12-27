@@ -80,7 +80,7 @@ fn data_of(plain: &PlainSection) -> SectionData {
         biomes: match plain.biomes.len() {
             1 => Biomes::Uniform(plain.biomes[0]),
             64 => Biomes::from_cells(&plain.biomes),
-            _ => Biomes::from_blocks(&(0..BLOCK_SECTION_VOLUME).map(|index| plain.biomes[index % 256] as u8).collect::<Vec<u8>>()),
+            _ => Biomes::from_columns(std::array::from_fn(|index| plain.biomes[index])),
         },
         block_light: plain.block.as_deref().map(pack),
         sky_light: plain.sky.as_deref().map(pack),
@@ -163,21 +163,42 @@ fn a_full_palette_forgets_states_that_are_gone() {
 #[test]
 fn biomes_keep_the_resolution_of_every_version() {
     let mut random = Random(5);
-    let per_cell: Vec<u8> = (0..64).map(|_| random.next(60) as u8).collect();
-    let per_column: Vec<u8> = (0..256).map(|_| random.next(60) as u8).collect();
-    let local = |index: usize| (index & 15, index >> 8, index >> 4 & 15);
-    let blocks = |biome: &dyn Fn(usize, usize, usize) -> u8| (0..BLOCK_SECTION_VOLUME).map(|index| { let (x, y, z) = local(index); biome(x, y, z) }).collect::<Vec<u8>>();
-    let uniform = blocks(&|_, _, _| 9);
-    let cells = blocks(&|x, y, z| per_cell[x / 4 + z / 4 * 4 + y / 4 * 16]);
-    let columns = blocks(&|x, _, z| per_column[x + z * 16]);
-    for (blocks, entries) in [(uniform, 1), (cells, 64), (columns, 256)] {
-        let biomes = Biomes::from_blocks(&blocks);
+    let cells: Vec<u16> = (0..64).map(|_| random.next(60) as u16).collect();
+    let columns: [u16; 256] = std::array::from_fn(|_| random.next(60) as u16);
+    let (per_cell, per_column) = (Biomes::from_cells(&cells), Biomes::from_columns(columns));
+    for index in 0..BLOCK_SECTION_VOLUME {
+        let (x, y, z) = (index & 15, index >> 8, index >> 4 & 15);
+        assert_eq!(per_cell.at(x, y, z), cells[x / 4 + z / 4 * 4 + y / 4 * 16]);
+        assert_eq!(per_column.at(x, y, z), columns[x + z * 16]);
+    }
+    for (biomes, entries) in [(per_cell, 64), (per_column, 256), (Biomes::from_cells(&[9; 64]), 1), (Biomes::from_columns([9; 256]), 1)] {
         assert_eq!(biomes.to_vec().len(), entries);
-        for index in 0..BLOCK_SECTION_VOLUME {
-            let (x, y, z) = local(index);
-            assert_eq!(biomes.at(x, y, z), blocks[index] as u16);
+    }
+}
+
+#[test]
+fn heightmap_and_light_of_a_section_say_what_the_cells_say() {
+    let mut random = Random(11);
+    let mut store = ColumnStore::new(-16, 48, true);
+    let is_drawn = |state: u16| state % 3 != 0;
+    for round in 0..30 {
+        let sections: Vec<SectionData> = (0..3).map(|_| data_of(&random_section(&mut random))).collect();
+        store.set_column(0, 0, sections);
+        let heights = store.heightmap(0, 0, is_drawn).unwrap();
+        for (column, &height) in heights.iter().enumerate() {
+            let highest = (-16..32).rev().find(|&y| is_drawn(store.block(column as i32 & 15, y, column as i32 >> 4).unwrap()));
+            assert_eq!(height, highest.map_or(NO_BLOCK, |y| y as i16), "round {round}, block column {column}");
+        }
+        for sy in -1..2 {
+            let light = store.section_light((0, sy, 0));
+            let at = |index: usize, channel| store.light(index as i32 & 15, sy * 16 + (index as i32 >> 8), index as i32 >> 4 & 15, channel);
+            for index in 0..BLOCK_SECTION_VOLUME {
+                let expected = at(index, Channel::Block).zip(at(index, Channel::Sky)).map(|(block, sky)| block | sky << 4);
+                assert_eq!(light.as_ref().map(|light| light[if light.len() == 1 { 0 } else { index }]), expected);
+            }
         }
     }
+    assert!(store.heightmap(1, 0, is_drawn).is_none() && store.section_light((0, 2, 0)).is_none());
 }
 
 #[test]
