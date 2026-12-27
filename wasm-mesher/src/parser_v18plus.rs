@@ -35,7 +35,7 @@
 use std::io;
 
 use crate::chunk_parser_common::{self as common, LightField};
-use crate::column_store::{Biomes, Blocks, SectionData};
+use crate::column_store::{Biomes, Blocks, SectionData, ServerLight};
 
 #[derive(Debug, Clone, Copy)]
 pub struct McVersionFlags {
@@ -106,7 +106,9 @@ struct MapChunkPacket {
 pub struct MapChunkSections {
     pub x: i32,
     pub z: i32,
+    /// Without light, that is in `light`.
     pub sections: Vec<SectionData>,
+    pub light: ServerLight,
 }
 
 /// Same packet as `parse_map_chunk_v18plus`, straight into compact sections.
@@ -118,20 +120,19 @@ pub fn parse_map_chunk_v18plus_sections(
     flags: McVersionFlags,
 ) -> io::Result<MapChunkSections> {
     let packet = read_map_chunk(packet, num_sections, max_bits_per_block, max_bits_per_biome, flags)?;
-    let sky_light = packet.sky_light.sections(num_sections)?;
-    let block_light = packet.block_light.sections(num_sections)?;
+    let (sky, sky_above) = packet.sky_light.sections(num_sections)?;
+    let (block, _) = packet.block_light.sections(num_sections)?;
     let sections = packet
         .sections
         .iter()
-        .zip(block_light.into_iter().zip(sky_light))
-        .map(|((blocks, biomes), (block_light, sky_light))| SectionData {
+        .map(|(blocks, biomes)| SectionData {
             blocks: Blocks::from_container(blocks),
             biomes: Biomes::from_container(biomes),
-            block_light,
-            sky_light,
+            block_light: None,
+            sky_light: None,
         })
         .collect();
-    Ok(MapChunkSections { x: packet.x, z: packet.z, sections })
+    Ok(MapChunkSections { x: packet.x, z: packet.z, sections, light: ServerLight { block, sky, sky_above } })
 }
 
 /// `max_bits_per_block` and `max_bits_per_biome` are the global palette bits,
@@ -449,15 +450,15 @@ mod tests {
             if !path.to_string_lossy().ends_with(".map_chunk.bin") { continue; }
             let bytes = fs::read(&path).unwrap();
             let flat = parse_map_chunk_v18plus(&bytes, 24, 8, 3, flags).unwrap();
-            let compact = parse_map_chunk_v18plus_sections(&bytes, 24, 8, 3, flags).unwrap();
+            let mut compact = parse_map_chunk_v18plus_sections(&bytes, 24, 8, 3, flags).unwrap();
             assert_eq!((compact.x, compact.z, compact.sections.len()), (flat.x, flat.z, 24));
             for (s, section) in compact.sections.iter().enumerate() {
                 for index in 0..common::BLOCK_SECTION_VOLUME {
                     let at = s * common::BLOCK_SECTION_VOLUME + index;
                     let (x, z, y) = (index & 15, (index >> 4) & 15, index >> 8);
                     let biome = section.biomes.at(x, y, z);
-                    let block_light = section.block_light.as_ref().map_or(0, |light| light.get(index));
-                    let sky_light = section.sky_light.as_ref().map_or(0, |light| light.get(index));
+                    let block_light = compact.light.block[s].as_ref().map_or(0, |light| light.get(index));
+                    let sky_light = compact.light.sky[s].as_ref().map_or(0, |light| light.get(index));
                     assert_eq!(
                         (section.blocks.get(index), biome as u8, block_light, sky_light),
                         (flat.block_states[at], flat.biomes[at], flat.block_light[at], flat.sky_light[at]),
@@ -465,6 +466,8 @@ mod tests {
                     );
                 }
             }
+            compact.light.complete();
+            compact.light.move_into(&mut compact.sections);
             store.set_column(columns, 0, compact.sections);
             columns += 1;
         }

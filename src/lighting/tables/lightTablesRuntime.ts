@@ -4,13 +4,14 @@ import overridesJson from './lightDataOverrides.json'
 /**
  * Light tables for any Minecraft version, built at runtime from minecraft-data (`emitLight`, `filterLight`) plus
  * `lightDataOverrides.json` (what minecraft-data cannot express: block-state dependent light, shape occlusion,
- * wrong data). For 1.17.1 the result was verified equal to the tables generated from vanilla's Blocks.java (the checksum
- * is pinned in lightTablesRuntime.test.ts).
+ * wrong data). serverLight.test.ts compares the light they give with the light of a real 1.17.1 server.
  *
  * Tables are indexed by block state id and have the shape the light worker expects (`set_light_tables`):
  * - emission: block light emitted, 0..15
  * - opacity: raw vanilla `getLightBlock` (air 0, water / leaves 1, solid cube 15). The engine decays by max(1, this)
  * - occupancy: 2×2×2 solid octants for `useShapeForLightOcclusion` blocks (slabs, stairs, full snow), 0 for the rest
+ * - faces: which quarters of each face are solid, for all blocks with `useShapeForLightOcclusion`. Two touching faces that cover
+ *   the whole side together let no light through. 4 bits per direction, in the order of `FACE_DIRECTIONS`
  */
 
 /** The part of a minecraft-data block (`blocksArray` entry) the tables need. */
@@ -31,6 +32,7 @@ export type LightTables = {
   emission: Uint8Array
   opacity: Uint8Array
   occupancy: Uint8Array
+  faces: Uint32Array
 }
 
 type EmissionRule =
@@ -123,30 +125,35 @@ function ruleEmission(rule: EmissionRule, props: Record<string, string | number 
   }
 }
 
+const clamp15 = (value: number) => Math.max(0, Math.min(15, value))
+
 const isSlab = (name: string) => name.endsWith('_slab') || name === 'petrified_oak_slab'
 const isStairs = (name: string) => name.endsWith('_stairs')
 const isLeaves = (name: string) => name.endsWith('_leaves')
 const isLiquid = (name: string) => name === 'water' || name === 'lava' || name === 'bubble_column'
 
 /**
- * Raw vanilla getLightBlock. minecraft-data's `filterLight` is the base; the cases below are where it differs from
- * vanilla (verified against the 1.17.1 Blocks.java tables) or depends on the block state.
+ * Raw vanilla getLightBlock. minecraft-data's `filterLight` is the base, but only knows the default state of a block. Water in a
+ * block takes one level: dry corals and trapdoors let the sky through, waterlogged ones do not.
  */
 function lightBlockFor(block: LightBlockData, props: Record<string, string | number | boolean>): number {
   const { name } = block
+  const waterlogged = props.waterlogged === true
   if (name === 'tinted_glass') return 15
-  if (isLeaves(name) || isLiquid(name) || name === 'barrier') return 1
-  if (isSlab(name)) {
-    if (props.type === 'double') return 15
-    return props.waterlogged === true ? 1 : 0
-  }
-  if (isStairs(name)) return props.waterlogged === true ? 1 : 0
+  if (isLeaves(name) || isLiquid(name)) return 1
+  if (isSlab(name) && props.type === 'double') return 15
+  if (isSlab(name) || isStairs(name)) return waterlogged ? 1 : 0
   if (name === 'snow') return Number(props.layers) === 8 ? 15 : 0
   if ((name === 'piston' || name === 'sticky_piston') && props.extended === true) return 0
   if (name === 'glass' || name.endsWith('_stained_glass')) return 0
-  if (typeof block.filterLight === 'number') return Math.max(0, Math.min(15, block.filterLight))
+  if (typeof block.filterLight === 'number') {
+    const value = clamp15(block.filterLight)
+    if (waterlogged) return Math.max(value, 1)
+    const isWaterInDefaultState = value === 1 && props.waterlogged === false && statePropsAt(block, block.defaultState!).waterlogged === true
+    return isWaterInDefaultState ? 0 : value
+  }
   if (!block.transparent && block.boundingBox === 'block') return 15
-  return 0
+  return waterlogged ? 1 : 0
 }
 
 const UPPER: Record<string, number> = { north: 0x30, south: 0xc0, west: 0x50, east: 0xa0 }
@@ -179,7 +186,65 @@ function occupancyFor(block: LightBlockData, props: Record<string, string | numb
   return 0
 }
 
-const clamp15 = (value: number) => Math.max(0, Math.min(15, value))
+/** Bit position of a face in `LightTables.faces` is its index * 4. The opposite face is index ^ 1, as in the light solver. */
+export const FACE_DIRECTIONS = ['east', 'west', 'up', 'down', 'south', 'north'] as const
+type FaceDirection = (typeof FACE_DIRECTIONS)[number]
+const OPPOSITE: Record<FaceDirection, FaceDirection> = { east: 'west', west: 'east', up: 'down', down: 'up', south: 'north', north: 'south' }
+
+/** Solid quarters of all faces from solid octants (bit = x + 2 * z + 4 * y). Quarters: z + 2y, x + 2z or x + 2y. */
+export function facesOfOctants(octants: number): number {
+  let faces = 0
+  for (let direction = 0; direction < 6; direction++) {
+    const far = direction % 2 === 0 ? 1 : 0
+    for (let quarter = 0; quarter < 4; quarter++) {
+      const a = quarter & 1
+      const b = quarter >> 1
+      const octant = direction < 2 ? far + 2 * a + 4 * b : direction < 4 ? a + 2 * b + 4 * far : a + 2 * far + 4 * b
+      if ((octants >> octant) & 1) faces |= 1 << (direction * 4 + quarter)
+    }
+  }
+  return faces
+}
+
+const wholeFace = (direction: FaceDirection) => 15 << (FACE_DIRECTIONS.indexOf(direction) * 4)
+const LOWER_HALF = facesOfOctants(0x0f)
+
+/** Blocks with a closed bottom that are at least half a block high but not full. */
+const LOWER_HALF_BLOCKS = new Set([
+  'farmland',
+  'grass_path',
+  'dirt_path',
+  'enchanting_table',
+  'end_portal_frame',
+  'stonecutter',
+  'sculk_sensor',
+  'calibrated_sculk_sensor',
+  'sculk_shrieker'
+])
+/** Only the bottom is closed, the sides are lower than half a block. */
+const CLOSED_BOTTOM_BLOCKS = new Set(['daylight_detector', 'daylight_detector_inverted', 'lectern'])
+
+/** Vanilla blocks with `useShapeForLightOcclusion`, everything else is 0 (`filterLight` alone decides there). */
+function facesFor(block: LightBlockData, props: Record<string, string | number | boolean>, octants: number): number {
+  const { name } = block
+  if (octants) return facesOfOctants(octants)
+  if (LOWER_HALF_BLOCKS.has(name)) return LOWER_HALF
+  if (CLOSED_BOTTOM_BLOCKS.has(name)) return wholeFace('down')
+  if (name === 'snow') return Number(props.layers) >= 4 ? LOWER_HALF : wholeFace('down')
+  const facing = String(props.facing) as FaceDirection
+  if (name === 'piston_head') return wholeFace(facing)
+  if ((name === 'piston' || name === 'sticky_piston') && props.extended === true) {
+    // three quarters of a block, closed at the back
+    const back = FACE_DIRECTIONS.indexOf(OPPOSITE[facing])
+    let octantsOfBack = 0
+    for (let octant = 0; octant < 8; octant++) {
+      const side = back < 2 ? octant & 1 : back < 4 ? octant >> 2 : (octant >> 1) & 1
+      if (side === (back % 2 === 0 ? 1 : 0)) octantsOfBack |= 1 << octant
+    }
+    return facesOfOctants(octantsOfBack)
+  }
+  return 0
+}
 
 const loadedTables = new Map<string, LightTables>()
 
@@ -218,6 +283,7 @@ export function buildLightTables(version: string, blocks: readonly LightBlockDat
   const emission = new Uint8Array(maxState + 1)
   const opacity = new Uint8Array(maxState + 1)
   const occupancy = new Uint8Array(maxState + 1)
+  const faces = new Uint32Array(maxState + 1)
   const applicable = overrides.overrides.filter(o => overrideApplies(o, version))
 
   for (const block of blocks) {
@@ -236,7 +302,8 @@ export function buildLightTables(version: string, blocks: readonly LightBlockDat
       emission[id] = clamp15(emitted)
       opacity[id] = clamp15(lightBlock)
       occupancy[id] = occupancyFor(block, props)
+      faces[id] = facesFor(block, props, occupancy[id]!)
     }
   }
-  return { version, emission, opacity, occupancy }
+  return { version, emission, opacity, occupancy, faces }
 }

@@ -435,11 +435,12 @@ impl LightField {
         build_light_with_padding(&self.arrays, &self.mask, &self.empty_mask, num_sections, false)
     }
 
-    /// Per section from the bottom, `None` where the server sent nothing.
-    pub fn sections(&self, num_sections: usize) -> io::Result<Vec<Option<Light>>> {
+    /// Per section from the bottom, `None` where the server sent nothing. The second value is the section above the world.
+    pub fn sections(&self, num_sections: usize) -> io::Result<(Vec<Option<Light>>, Option<Light>)> {
         let (mask, empty_mask) = (i64_mask_to_u32_pairs(&self.mask), i64_mask_to_u32_pairs(&self.empty_mask));
         let mut arrays = self.arrays.iter();
         let mut out = vec![None; num_sections];
+        let mut above = None;
         // Bit 0 is the section below the world, the last one the section above it.
         for bit in 0..num_sections + 2 {
             let light = if mask_bit_get(&empty_mask, bit) {
@@ -454,9 +455,11 @@ impl LightField {
             };
             if (1..=num_sections).contains(&bit) {
                 out[bit - 1] = light;
+            } else if bit > num_sections {
+                above = light;
             }
         }
-        Ok(out)
+        Ok((out, above))
     }
 }
 

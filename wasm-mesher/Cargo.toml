@@ -28,5 +28,9 @@ lto = true          # Link-time optimization
 codegen-units = 1   # Better optimization
 panic = "abort"     # Smaller binary
 
+# Some tests compare with a plain and slow version of the same calculation.
+[profile.test]
+opt-level = 2
+
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = ["-Os", "--enable-mutable-globals"]

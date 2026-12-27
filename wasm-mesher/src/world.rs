@@ -1,0 +1,450 @@
+//! Everything the renderer knows about the world, and the order in which the work on it is done.
+//!
+//! `World` owns the blocks and the light. It gives out mesh jobs: snapshots that contain all a mesh depends on.
+//!
+//! - Light comes first. A section is meshed when its column and the 8 around it are loaded and lit, so it is meshed
+//!   once and not again for every neighbour. Neighbours that do not come (the edge of the loaded area) are waited for
+//!   only a short time.
+//! - Nearest first, and blocks changed by the player before everything else.
+//! - Nothing waits without a limit: `work` says when it wants to be called again.
+//!
+//! Time comes from the caller, in milliseconds.
+
+use std::collections::HashMap;
+
+use crate::column_store::{Blocks, ColumnStore, Light, SectionData, SectionKey, ServerLight, Snapshot};
+use crate::light_solver::{leave_orphans, LightSolver, LightTables};
+
+type ColumnKey = (i32, i32);
+
+#[derive(Clone, Debug)]
+pub struct WorldOptions {
+    pub min_y: i32,
+    pub height: i32,
+    pub has_sky_light: bool,
+    /// Off: the light is always calculated, whatever the server sends.
+    pub use_server_light: bool,
+    /// 1.14 to 1.17: light comes in its own packets, so a column without light waits for one.
+    pub light_has_own_packets: bool,
+    pub wait_for_light: f64,
+    pub wait_for_neighbours: f64,
+}
+
+impl WorldOptions {
+    pub fn new(min_y: i32, height: i32, has_sky_light: bool) -> Self {
+        Self { min_y, height, has_sky_light, use_server_light: true, light_has_own_packets: false, wait_for_light: 2000.0, wait_for_neighbours: 300.0 }
+    }
+}
+
+/// What the planning needs to know about a loaded column.
+#[derive(Clone, Debug)]
+struct Progress {
+    lit: bool,
+    loaded_neighbours: u8,
+    lit_neighbours: u8,
+    loaded_at: f64,
+    /// When something last arrived here or in one of the 8 columns around.
+    active_at: f64,
+}
+
+impl Progress {
+    /// The light of the column and of everything loaded around it is there.
+    fn light_is_settled(&self) -> bool {
+        self.lit && self.lit_neighbours == self.loaded_neighbours
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Work {
+    /// Something was done, call again.
+    Done,
+    /// Nothing to do before this time.
+    WaitUntil(f64),
+    /// Nothing to do until something changes.
+    Idle,
+}
+
+/// For F3 and the console: what happened since the start.
+#[derive(Clone, Debug, Default)]
+pub struct WorldStats {
+    pub columns_lit_by_server: u32,
+    pub columns_calculated: u32,
+    /// Columns that waited for the server's light in vain.
+    pub light_gave_up: u32,
+    pub edits_relit: u32,
+    pub jobs: u32,
+    pub empty_sections: u32,
+}
+
+pub struct World {
+    store: ColumnStore,
+    /// None: there are no light tables for this version, light only comes from the server.
+    solver: Option<LightSolver>,
+    options: WorldOptions,
+    progress: HashMap<ColumnKey, Progress>,
+    /// Light that came before its column.
+    early_light: HashMap<ColumnKey, ServerLight>,
+    /// Changed cells whose light is not updated yet: x, z 0-15 and y from the bottom of the world.
+    edits: HashMap<ColumnKey, Vec<(usize, usize, usize)>>,
+    /// The edits contain one that the player is waiting for.
+    edits_are_urgent: bool,
+    urgent: Vec<SectionKey>,
+    /// Sections without anything to draw, with their revision. They need no mesh job.
+    empty: Vec<(SectionKey, u32)>,
+    /// Block states that are never drawn, like air.
+    invisible: Vec<bool>,
+    /// Section of the camera, and how many columns around it are meshed.
+    camera: SectionKey,
+    distance: i32,
+    pub stats: WorldStats,
+}
+
+/// More early light than this is from columns that never came.
+const MAX_EARLY_LIGHT: usize = 4096;
+
+impl World {
+    pub fn new(options: WorldOptions, light_tables: Option<LightTables>, invisible_states: &[u16]) -> Self {
+        let mut invisible = vec![false; invisible_states.iter().max().map_or(1, |&state| state as usize + 1)];
+        invisible_states.iter().for_each(|&state| invisible[state as usize] = true);
+        Self {
+            store: ColumnStore::new(options.min_y, options.height, options.has_sky_light),
+            solver: light_tables.map(LightSolver::new),
+            options,
+            progress: HashMap::new(),
+            early_light: HashMap::new(),
+            edits: HashMap::new(),
+            edits_are_urgent: false,
+            urgent: Vec::new(),
+            empty: Vec::new(),
+            invisible,
+            camera: (0, 0, 0),
+            distance: i32::MAX,
+            stats: WorldStats::default(),
+        }
+    }
+
+    pub fn store(&self) -> &ColumnStore {
+        &self.store
+    }
+
+    // ── what happens in the world ──
+
+    /// `sections` without light. Loads the column or replaces it.
+    pub fn load_column(&mut self, key: ColumnKey, mut sections: Vec<SectionData>, light: Option<ServerLight>, now: f64) {
+        sections.resize_with(self.store.section_count(), SectionData::air);
+        let was_lit = self.is_lit(key);
+        let had_server_light = was_lit && !self.store.is_calculated(key.0, key.1);
+        let early = self.early_light.remove(&key);
+        let light = light.filter(|light| !light.is_empty()).or(early).filter(|_| self.options.use_server_light);
+        let lit = light.is_some();
+        if let Some(mut light) = light {
+            light.complete();
+            light.move_into(&mut sections);
+        } else if had_server_light {
+            // sent again without light: what the server said before still counts
+            self.store.keep_light(key.0, key.1, &mut sections);
+        }
+        if was_lit {
+            leave_orphans(&mut self.store, key.0, key.1);
+        }
+        self.edits.remove(&key);
+        self.store.set_column(key.0, key.1, sections);
+        self.set_loaded(key, now);
+        self.set_lit(key, lit || had_server_light);
+        self.join(key, lit);
+        self.note_activity(key, now);
+    }
+
+    /// Light from the server for a column, also for one that is not there yet. Sections it does not mention stay as they are.
+    pub fn server_light(&mut self, key: ColumnKey, mut light: ServerLight, now: f64) {
+        if !self.options.use_server_light || light.is_empty() {
+            return;
+        }
+        if !self.progress.contains_key(&key) {
+            if self.early_light.len() >= MAX_EARLY_LIGHT {
+                self.early_light.clear();
+            }
+            self.early_light.insert(key, light);
+            return;
+        }
+        let first = !self.is_lit(key) || self.store.is_calculated(key.0, key.1);
+        if first {
+            light.complete();
+        }
+        self.store.set_server_light(key.0, key.1, light);
+        self.set_lit(key, true);
+        self.join(key, first);
+        self.note_activity(key, now);
+    }
+
+    pub fn unload_column(&mut self, key: ColumnKey) {
+        self.early_light.remove(&key);
+        if !self.progress.contains_key(&key) {
+            return;
+        }
+        if self.is_lit(key) {
+            leave_orphans(&mut self.store, key.0, key.1);
+        }
+        self.set_lit(key, false);
+        self.progress.remove(&key);
+        for other in around(key) {
+            if let Some(progress) = self.progress.get_mut(&other) {
+                progress.loaded_neighbours -= 1;
+            }
+        }
+        self.edits.remove(&key);
+        self.store.remove_column(key.0, key.1);
+    }
+
+    /// `urgent`: the player did it and looks at it. Returns the state that was there, `None` when the place is not loaded.
+    pub fn set_block(&mut self, x: i32, y: i32, z: i32, state: u16, urgent: bool) -> Option<u16> {
+        self.watch_touched(urgent);
+        let old = self.store.set_block(x, y, z, state);
+        self.take_touched();
+        let old = old?;
+        let key = (x.div_euclid(16), z.div_euclid(16));
+        let changes_light = self.solver.as_ref().is_some_and(|solver| solver.tables().differ(old, state));
+        if changes_light && self.is_lit(key) {
+            let cell = (x.rem_euclid(16) as usize, (y - self.options.min_y) as usize, z.rem_euclid(16) as usize);
+            self.edits.entry(key).or_default().push(cell);
+            self.edits_are_urgent |= urgent;
+        }
+        Some(old)
+    }
+
+    /// Camera position in blocks, and the render distance in chunks: further away nothing is meshed.
+    pub fn set_camera(&mut self, x: f64, y: f64, z: f64, distance: i32) {
+        self.camera = ((x / 16.0).floor() as i32, (y / 16.0).floor() as i32, (z / 16.0).floor() as i32);
+        self.distance = distance;
+    }
+
+    // ── what has to be done ──
+
+    /// One piece of light work. Call it until it is not `Done`, and take jobs in between.
+    pub fn work(&mut self, now: f64) -> Work {
+        if self.relight_edits() {
+            return Work::Done;
+        }
+        let mut wait = f64::INFINITY;
+        let mut next: Option<(i64, ColumnKey)> = None;
+        for (&key, progress) in &self.progress {
+            let distance = self.distance_to(key);
+            // the light of the first columns beyond the edge is needed for the last ones inside
+            if !self.in_reach(key, 1) {
+                continue;
+            }
+            if progress.lit {
+                if progress.loaded_neighbours < 8 && self.store.has_dirty(key.0, key.1) && self.in_reach(key, 0) {
+                    let at = progress.active_at + self.options.wait_for_neighbours;
+                    if at > now {
+                        wait = wait.min(at);
+                    }
+                }
+                continue;
+            }
+            let may_come = self.options.light_has_own_packets && self.options.use_server_light;
+            let at = progress.loaded_at + if may_come { self.options.wait_for_light } else { 0.0 };
+            if at > now {
+                wait = wait.min(at);
+            } else if next.is_none_or(|best| (distance, key) < best) {
+                next = Some((distance, key));
+            }
+        }
+        if let Some((_, key)) = next {
+            self.calculate(key);
+            return Work::Done;
+        }
+        if wait.is_finite() {
+            Work::WaitUntil(wait)
+        } else {
+            Work::Idle
+        }
+    }
+
+    /// The next section to mesh, `None` when nothing can be meshed now. It counts as done from here on: when it changes
+    /// again it comes back with a higher revision.
+    pub fn next_job(&mut self, now: f64) -> Option<Snapshot> {
+        // light first, also for the player's changes: otherwise their sections are meshed twice
+        self.relight_edits();
+        // Light that is calculated here is only moments away. A light packet may take long, then the player does not wait for it.
+        let light_may_be_late = self.options.light_has_own_packets && self.options.use_server_light;
+        let mut index = 0;
+        while let Some(&key) = self.urgent.get(index) {
+            let progress = self.progress.get(&(key.0, key.2));
+            if progress.is_some_and(|progress| !(progress.light_is_settled() || (progress.lit && light_may_be_late))) {
+                index += 1;
+                continue;
+            }
+            self.urgent.remove(index);
+            if let Some(snapshot) = self.take(key) {
+                return Some(snapshot);
+            }
+        }
+        loop {
+            let column = self
+                .progress
+                .iter()
+                .filter(|(&key, progress)| {
+                    progress.light_is_settled()
+                        && (progress.loaded_neighbours == 8 || progress.active_at + self.options.wait_for_neighbours <= now)
+                        && self.in_reach(key, 0)
+                        && self.store.has_dirty(key.0, key.1)
+                })
+                .map(|(&key, _)| (self.distance_to(key), key))
+                .min()?
+                .1;
+            // from the camera up and down
+            let camera_y = self.camera.1;
+            let mut sections = self.store.dirty_in_column(column.0, column.1);
+            sections.sort_unstable_by_key(|&sy| ((sy - camera_y).abs(), sy));
+            for sy in sections {
+                if let Some(snapshot) = self.take((column.0, sy, column.1)) {
+                    return Some(snapshot);
+                }
+            }
+        }
+    }
+
+    /// Sections that have nothing to draw since the last call, with their revision.
+    pub fn take_empty(&mut self) -> Vec<(SectionKey, u32)> {
+        std::mem::take(&mut self.empty)
+    }
+
+    fn take(&mut self, key: SectionKey) -> Option<Snapshot> {
+        if !self.store.take_dirty(key) {
+            return None;
+        }
+        let nothing_to_draw = matches!(self.store.blocks(key), Some(Blocks::Uniform(state)) if self.invisible.get(*state as usize) == Some(&true));
+        if nothing_to_draw {
+            self.empty.push((key, self.store.revision(key).unwrap_or(0)));
+            self.stats.empty_sections += 1;
+            return None;
+        }
+        self.stats.jobs += 1;
+        self.store.snapshot(key)
+    }
+
+    // ── light ──
+
+    fn relight_edits(&mut self) -> bool {
+        if self.edits.is_empty() {
+            return false;
+        }
+        let mut edits: Vec<_> = std::mem::take(&mut self.edits).into_iter().collect();
+        edits.sort_unstable();
+        let urgent = std::mem::take(&mut self.edits_are_urgent);
+        self.watch_touched(urgent);
+        for (key, mut cells) in edits {
+            cells.sort_unstable();
+            cells.dedup();
+            self.stats.edits_relit += cells.len() as u32;
+            if let Some(solver) = &mut self.solver {
+                solver.relight_cells(&mut self.store, key.0, key.1, &cells);
+            }
+        }
+        self.take_touched();
+        true
+    }
+
+    fn calculate(&mut self, key: ColumnKey) {
+        if self.options.light_has_own_packets && self.options.use_server_light {
+            self.stats.light_gave_up += 1;
+        }
+        match &mut self.solver {
+            Some(solver) => {
+                solver.light_column(&mut self.store, key.0, key.1);
+                self.stats.columns_calculated += 1;
+            }
+            None => {
+                // Nobody knows: as bright as outside.
+                let sections = self.store.section_count();
+                let light = ServerLight { block: vec![Some(Light::Uniform(0)); sections], sky: vec![Some(Light::Uniform(15)); sections], sky_above: None };
+                self.store.set_server_light(key.0, key.1, light);
+            }
+        }
+        self.set_lit(key, true);
+    }
+
+    /// `new_light`: the column has light from the server that its neighbours have not seen.
+    fn join(&mut self, key: ColumnKey, new_light: bool) {
+        if !new_light {
+            return;
+        }
+        self.stats.columns_lit_by_server += 1;
+        if let Some(solver) = &mut self.solver {
+            solver.join_column(&mut self.store, key.0, key.1);
+        }
+    }
+
+    // ── bookkeeping ──
+
+    fn is_lit(&self, key: ColumnKey) -> bool {
+        self.progress.get(&key).is_some_and(|progress| progress.lit)
+    }
+
+    fn set_loaded(&mut self, key: ColumnKey, now: f64) {
+        if let Some(progress) = self.progress.get_mut(&key) {
+            progress.loaded_at = now;
+            return;
+        }
+        let mut own = Progress { lit: false, loaded_neighbours: 0, lit_neighbours: 0, loaded_at: now, active_at: now };
+        for other in around(key) {
+            if let Some(progress) = self.progress.get_mut(&other) {
+                progress.loaded_neighbours += 1;
+                own.loaded_neighbours += 1;
+                own.lit_neighbours += progress.lit as u8;
+            }
+        }
+        self.progress.insert(key, own);
+    }
+
+    fn set_lit(&mut self, key: ColumnKey, lit: bool) {
+        let Some(progress) = self.progress.get_mut(&key) else { return };
+        if std::mem::replace(&mut progress.lit, lit) == lit {
+            return;
+        }
+        for other in around(key) {
+            if let Some(progress) = self.progress.get_mut(&other) {
+                progress.lit_neighbours = if lit { progress.lit_neighbours + 1 } else { progress.lit_neighbours - 1 };
+            }
+        }
+    }
+
+    fn note_activity(&mut self, key: ColumnKey, now: f64) {
+        for other in around(key).chain([key]) {
+            if let Some(progress) = self.progress.get_mut(&other) {
+                progress.active_at = now;
+            }
+        }
+    }
+
+    fn distance_to(&self, key: ColumnKey) -> i64 {
+        let (dx, dz) = ((key.0 - self.camera.0) as i64, (key.1 - self.camera.2) as i64);
+        dx * dx + dz * dz
+    }
+
+    fn in_reach(&self, key: ColumnKey, extra: i32) -> bool {
+        let distance = self.distance.saturating_add(extra) as u32;
+        key.0.abs_diff(self.camera.0) <= distance && key.1.abs_diff(self.camera.2) <= distance
+    }
+
+    fn watch_touched(&mut self, urgent: bool) {
+        self.store.touched = urgent.then(Vec::new);
+    }
+
+    fn take_touched(&mut self) {
+        for key in self.store.touched.take().into_iter().flatten() {
+            if !self.urgent.contains(&key) {
+                self.urgent.push(key);
+            }
+        }
+    }
+}
+
+fn around((cx, cz): ColumnKey) -> impl Iterator<Item = ColumnKey> {
+    (0..9).filter(|&index| index != 4).map(move |index| (cx + index % 3 - 1, cz + index / 3 - 1))
+}
+
+#[cfg(test)]
+#[path = "world_tests.rs"]
+mod tests;

@@ -265,7 +265,8 @@ fn revisions_follow_the_snapshots_exactly() {
                         });
                         let same_revision = before.get(&key).is_some_and(|old| old.revision == snapshot.revision);
                         assert_eq!(same, same_revision, "seed {seed} step {step} action {action}: revision of {key:?}");
-                        assert_eq!(store.take_dirty(key), !same, "seed {seed} step {step} action {action}: dirty list for {key:?}");
+                        // a neighbour that went away changes the snapshot, but asks for no new mesh
+                        assert_eq!(store.take_dirty(key), !same && action != 2, "seed {seed} step {step} action {action}: dirty list for {key:?}");
                         after.insert(key, snapshot);
                     }
                 }

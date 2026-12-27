@@ -33,7 +33,7 @@
 use std::io;
 
 use crate::chunk_parser_common::{self as common, Container, LightField};
-use crate::column_store::{Biomes, Blocks, Light, SectionData};
+use crate::column_store::{Biomes, Blocks, SectionData, ServerLight};
 
 /// 1.17 ChunkColumn's `maxBitsPerBlock` — the bpv used for direct (global)
 /// palette sections. Source: prismarine-chunk
@@ -280,24 +280,19 @@ pub fn parse_update_light_v17(
     })
 }
 
-/// Light of a column, per section from the bottom. `None`: the packet says nothing about it.
 #[derive(Debug)]
 pub struct ColumnLight {
     pub x: i32,
     pub z: i32,
-    pub block_light: Vec<Option<Light>>,
-    pub sky_light: Vec<Option<Light>>,
+    pub light: ServerLight,
 }
 
 /// Same packet as `parse_update_light_v17`, without unpacking it.
 pub fn parse_update_light_v17_sections(packet: &[u8], num_sections: usize) -> io::Result<ColumnLight> {
     let packet = read_update_light(packet)?;
-    Ok(ColumnLight {
-        x: packet.x,
-        z: packet.z,
-        block_light: packet.block_light.sections(num_sections)?,
-        sky_light: packet.sky_light.sections(num_sections)?,
-    })
+    let (block, _) = packet.block_light.sections(num_sections)?;
+    let (sky, sky_above) = packet.sky_light.sections(num_sections)?;
+    Ok(ColumnLight { x: packet.x, z: packet.z, light: ServerLight { block, sky, sky_above } })
 }
 
 struct UpdateLightPacket {
@@ -784,8 +779,8 @@ mod tests {
             let compact = parse_update_light_v17_sections(packet, NUM_SECTIONS_V17).unwrap();
             assert_eq!((compact.x, compact.z), (flat.x, flat.z));
             for (sections, cells, mask, empty) in [
-                (&compact.sky_light, &flat.sky_light, &flat.sky_light_mask, &flat.empty_sky_light_mask),
-                (&compact.block_light, &flat.block_light, &flat.block_light_mask, &flat.empty_block_light_mask),
+                (&compact.light.sky, &flat.sky_light, &flat.sky_light_mask, &flat.empty_sky_light_mask),
+                (&compact.light.block, &flat.block_light, &flat.block_light_mask, &flat.empty_block_light_mask),
             ] {
                 for (s, section) in sections.iter().enumerate() {
                     let sent = common::mask_bit_get(mask, s + 1) || common::mask_bit_get(empty, s + 1);

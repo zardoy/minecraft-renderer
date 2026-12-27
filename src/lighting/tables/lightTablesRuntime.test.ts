@@ -1,12 +1,20 @@
 import { describe, expect, it } from 'vitest'
 import MinecraftData from 'minecraft-data'
-import { buildLightTables, compareMcVersions, statePropsAt, supportsRuntimeLightTables, type LightBlockData } from './lightTablesRuntime'
+import {
+  buildLightTables,
+  compareMcVersions,
+  FACE_DIRECTIONS,
+  facesOfOctants,
+  statePropsAt,
+  supportsRuntimeLightTables,
+  type LightBlockData
+} from './lightTablesRuntime'
 import { createHash } from 'node:crypto'
 
 const blocksOf = (version: string) => MinecraftData(version).blocksArray as unknown as LightBlockData[]
 
 /** Table value of the state with the given properties (others default), or of the default state. */
-function lookup(version: string, table: Uint8Array, name: string, props: Record<string, string | number | boolean> = {}): number {
+function lookup(version: string, table: Uint8Array | Uint32Array, name: string, props: Record<string, string | number | boolean> = {}): number {
   const block = blocksOf(version).find(b => b.name === name)
   if (!block) throw new Error(`${name} does not exist in ${version}`)
   const lo = block.minStateId ?? block.defaultState!
@@ -29,13 +37,12 @@ describe('compareMcVersions', () => {
 describe('buildLightTables for 1.17.1', () => {
   const runtime = buildLightTables('1.17.1', blocksOf('1.17.1'))
 
-  it('is exactly the vanilla 1.17.1 tables', () => {
-    // sha256 of emission + opacity + occupancy. Verified equal, for every one of the 20342 state ids, to the tables
-    // generated from vanilla's Blocks.java (commit 72447031d70fca0cfc9087de2704da83bc12fa79, world version 2730) before
-    // that artifact and its generator were removed. A different hash means the light data changed: check it on purpose.
+  it('has not changed by accident', () => {
+    // A different hash means the light data changed: check it on purpose. The values were first taken from vanilla's Blocks.java, then
+    // corrected where a real server disagreed (water in blocks takes a level, barriers do not), see serverLight.test.ts.
     const hash = createHash('sha256').update(runtime.emission).update(runtime.opacity).update(runtime.occupancy).digest('hex')
     expect(runtime.emission.length).toBe(20342)
-    expect(hash).toBe('69c69b28757ade56bad59d3b645c1b1c1a6c7f23acc12932c8f78bc40e2fda60')
+    expect(hash).toBe('00c2ccf31a07cbdddce2090b89d86ac361f956d448df54b3e688ed0b894ef36d')
   })
 
   it('lit blocks that vanilla defines with Properties.copy() emit like the block they copy', () => {
@@ -77,10 +84,21 @@ describe('buildLightTables for 1.17.1', () => {
     expect(lookup('1.17.1', runtime.emission, 'soul_campfire', { lit: false })).toBe(0)
   })
 
+  it('water in a block takes one level of light', () => {
+    const { opacity } = runtime
+    for (const name of ['oak_trapdoor', 'stone_brick_wall', 'oak_fence', 'oak_stairs', 'oak_slab', 'chest', 'fire_coral', 'sea_pickle', 'conduit']) {
+      expect(lookup('1.17.1', opacity, name, { waterlogged: true }), `${name} with water`).toBe(1)
+      expect(lookup('1.17.1', opacity, name, { waterlogged: false }), `${name} without water`).toBe(0)
+    }
+    for (const waterlogged of [true, false]) {
+      expect(lookup('1.21.4', buildLightTables('1.21.4', blocksOf('1.21.4')).opacity, 'mangrove_roots', { waterlogged })).toBe(1)
+    }
+  })
+
   it('stores raw getLightBlock opacity, slabs and stairs depend on state', () => {
     const { opacity, occupancy } = runtime
     expect(lookup('1.17.1', opacity, 'tinted_glass')).toBe(15)
-    expect(lookup('1.17.1', opacity, 'barrier')).toBe(1)
+    expect(lookup('1.17.1', opacity, 'barrier')).toBe(0)
     expect(lookup('1.17.1', opacity, 'snow', { layers: 8 })).toBe(15)
     expect(lookup('1.17.1', opacity, 'snow', { layers: 3 })).toBe(0)
     expect(lookup('1.17.1', opacity, 'piston', { extended: true })).toBe(0)
@@ -92,6 +110,55 @@ describe('buildLightTables for 1.17.1', () => {
     expect(lookup('1.17.1', occupancy, 'oak_stairs', { facing: 'north', half: 'top', shape: 'straight', waterlogged: false })).toBe(0xf3)
     expect(lookup('1.17.1', occupancy, 'snow', { layers: 8 })).toBe(0xff)
     for (const name of ['stone', 'glass', 'air', 'oak_leaves']) expect(lookup('1.17.1', occupancy, name), name).toBe(0)
+  })
+})
+
+describe('solid quarters of the faces', () => {
+  const { faces } = buildLightTables('1.17.1', blocksOf('1.17.1'))
+  /** Quarters per direction as text, e.g. `down 1111`, bit 0 first. Open faces are left out. */
+  const facesOf = (name: string, props: Record<string, string | number | boolean> = {}) => {
+    const value = lookup('1.17.1', faces, name, props)
+    return FACE_DIRECTIONS.map((direction, index) => [direction, (value >> (index * 4)) & 15] as const)
+      .filter(([, quarters]) => quarters)
+      .map(([direction, quarters]) => `${direction} ${[...quarters.toString(2).padStart(4, '0')].reverse().join('')}`)
+      .join(', ')
+  }
+
+  it('of single octants are the three outer sides of that octant', () => {
+    // x + 2 * z + 4 * y, so octant 6 is west, south and up
+    const all = (octants: number) => Array.from({ length: 24 }, (_, bit) => bit).filter(bit => (facesOfOctants(octants) >> bit) & 1)
+    expect(all(1 << 6)).toEqual([4 + 3, 8 + 2, 16 + 2])
+    expect(all(1 << 0)).toEqual([4 + 0, 12 + 0, 20 + 0])
+    expect(facesOfOctants(0xff)).toBe(0xff_ff_ff)
+  })
+
+  it('slabs and everything of about half a block close the bottom and the lower half of the sides', () => {
+    const lowerHalf = 'east 1100, west 1100, down 1111, south 1100, north 1100'
+    expect(facesOf('oak_slab', { type: 'bottom' })).toBe(lowerHalf)
+    for (const name of ['farmland', 'dirt_path', 'enchanting_table', 'end_portal_frame', 'stonecutter', 'sculk_sensor'])
+      expect(facesOf(name), name).toBe(lowerHalf)
+    expect(facesOf('oak_slab', { type: 'top' })).toBe('east 0011, west 0011, up 1111, south 0011, north 0011')
+  })
+
+  it('stairs are open where the step is missing', () => {
+    // the step is in the north
+    expect(facesOf('oak_stairs', { facing: 'north', half: 'bottom', shape: 'straight' })).toBe(
+      'east 1110, west 1110, up 1100, down 1111, south 1100, north 1111'
+    )
+  })
+
+  it('snow layers, pistons and blocks with only a closed bottom', () => {
+    expect(facesOf('snow', { layers: 1 })).toBe('down 1111')
+    expect(facesOf('snow', { layers: 5 })).toBe('east 1100, west 1100, down 1111, south 1100, north 1100')
+    expect(facesOf('snow', { layers: 8 })).toBe('east 1111, west 1111, up 1111, down 1111, south 1111, north 1111')
+    expect(facesOf('lectern')).toBe('down 1111')
+    expect(facesOf('piston_head', { facing: 'west' })).toBe('west 1111')
+    expect(facesOf('piston', { facing: 'up', extended: true })).toBe('east 1100, west 1100, down 1111, south 1100, north 1100')
+    expect(facesOf('piston', { facing: 'up', extended: false })).toBe('')
+  })
+
+  it('all other blocks have none, their light block value decides alone', () => {
+    for (const name of ['air', 'stone', 'glass', 'oak_leaves', 'oak_fence', 'oak_trapdoor', 'chest', 'water']) expect(facesOf(name), name).toBe('')
   })
 })
 

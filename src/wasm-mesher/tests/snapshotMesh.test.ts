@@ -63,7 +63,7 @@ const makeWorlds = (version: string, seed: number, missing: string[]) => {
   const Chunk = Chunks(version) as any
   const cellBiomes = MinecraftData(version).isNewerOrEqualTo('1.15')
   const world = new WorldWithEqualDark(version)
-  const store = new wasm.WorldStore(0, HEIGHT, true)
+  const store = new wasm.WasmWorld(0, HEIGHT, true, true, false, new Uint8Array(), new Uint8Array(), new Uint32Array(), new Uint16Array())
   const columns: Column[] = []
   for (const x of [-16, 0, 16]) {
     for (const z of [-16, 0, 16]) {
@@ -89,7 +89,7 @@ const makeWorlds = (version: string, seed: number, missing: string[]) => {
       }
       world.columns[`${x},${z}`] = chunk
       const flat = convertChunkToWasm(chunk, version, x, z, 0, HEIGHT)
-      store.loadColumn(x / 16, z / 16, flat.blockStates, biomeIds, flat.blockLight, flat.skyLight)
+      store.loadColumn(x / 16, z / 16, flat.blockStates, biomeIds, flat.blockLight, flat.skyLight, 0)
       columns.push({ x, z, flat })
     }
   }
@@ -133,7 +133,7 @@ const meshColumns = (version: string, columns: Column[], y: number) => {
   ) as WasmGeometryOutput
 }
 
-const takeSnapshot = (store: InstanceType<typeof wasm.WorldStore>, sx: number, sy: number, sz: number): MeshSnapshot => {
+const takeSnapshot = (store: InstanceType<typeof wasm.WasmWorld>, sx: number, sy: number, sz: number): MeshSnapshot => {
   const { revision, states, light, biomes, missingColumns } = store.snapshot(sx, sy, sz)!
   return { sx, sy, sz, revision, states, light, biomes, missingColumns }
 }

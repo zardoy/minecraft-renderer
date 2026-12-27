@@ -9,7 +9,7 @@
 //!
 //! Cell order everywhere: x + z * 16 + y * 256, snapshots the same with 18.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::chunk::BlockView;
@@ -83,6 +83,15 @@ impl Blocks {
                 Self::Nibbles { palette, cells: packed }
             }
             _ => Self::Bytes { palette, cells },
+        }
+    }
+
+    /// Whether a block with this property may be in the section. A palette can still list states that were replaced since.
+    pub fn uses(&self, mut property: impl FnMut(u16) -> bool) -> bool {
+        match self {
+            Self::Uniform(state) => property(*state),
+            Self::Nibbles { palette, .. } | Self::Bytes { palette, .. } => palette.iter().any(|&state| property(state)),
+            Self::Wide(states) => states.iter().any(|&state| property(state)),
         }
     }
 
@@ -188,6 +197,22 @@ pub enum Light {
 }
 
 impl Light {
+    /// The same layer (x + z * 16, packed) on all 16 heights.
+    fn from_layer(layer: [u8; LIGHT_LAYER_BYTES]) -> Self {
+        let mut cells = Box::new([0u8; LIGHT_SECTION_BUFFER_BYTES]);
+        cells.chunks_exact_mut(LIGHT_LAYER_BYTES).for_each(|out| out.copy_from_slice(&layer));
+        let mut light = Self::Packed(cells);
+        light.compact();
+        light
+    }
+
+    fn lowest_layer(&self) -> [u8; LIGHT_LAYER_BYTES] {
+        match self {
+            Self::Uniform(value) => [value | (value << 4); LIGHT_LAYER_BYTES],
+            Self::Packed(cells) => std::array::from_fn(|index| cells[index]),
+        }
+    }
+
     /// `None` when the length is wrong.
     pub fn from_packed(packed: &[u8]) -> Option<Self> {
         if packed.len() != LIGHT_SECTION_BUFFER_BYTES {
@@ -243,13 +268,53 @@ impl Light {
     }
 }
 
+const LIGHT_LAYER_BYTES: usize = LIGHT_SECTION_BUFFER_BYTES / 16;
+
+/// Light of a column as a server sends it, from the bottom of the world. `None`: the packet says nothing about the section.
+#[derive(Clone, Debug, Default)]
+pub struct ServerLight {
+    pub block: Vec<Option<Light>>,
+    pub sky: Vec<Option<Light>>,
+    /// The section above the world, needed to complete the sky light below it.
+    pub sky_above: Option<Light>,
+}
+
+impl ServerLight {
+    /// Some servers send the packet without any light in it.
+    pub fn is_empty(&self) -> bool {
+        self.block.iter().chain(&self.sky).all(Option::is_none)
+    }
+
+    pub fn move_into(self, sections: &mut [SectionData]) {
+        for (section, (block, sky)) in sections.iter_mut().zip(self.block.into_iter().zip(self.sky)) {
+            section.block_light = block;
+            section.sky_light = sky;
+        }
+    }
+
+    /// Fills in what the server left out, like the vanilla client: no block light, and for sky light the lowest layer of the next
+    /// section above that has light, or full light if there is none.
+    pub fn complete(&mut self) {
+        for section in &mut self.block {
+            section.get_or_insert(Light::Uniform(0));
+        }
+        let mut above = self.sky_above.as_ref().map(Light::lowest_layer);
+        for section in self.sky.iter_mut().rev() {
+            match section {
+                Some(light) => above = Some(light.lowest_layer()),
+                None => *section = Some(above.map_or(Light::Uniform(FULL_SKY), Light::from_layer)),
+            }
+        }
+    }
+}
+
 #[inline]
 fn nibble(cells: &[u8], index: usize) -> u8 {
     (cells[index >> 1] >> ((index & 1) * 4)) & 15
 }
 
 #[inline]
-fn set_nibble(cells: &mut [u8], index: usize, value: u8) {
+pub(crate) fn set_nibble(cells: &mut [u8], index: usize, value: u8) {
     let shift = (index & 1) * 4;
     let byte = &mut cells[index >> 1];
     *byte = (*byte & !(15 << shift)) | (value << shift);
@@ -363,9 +428,29 @@ impl SectionData {
 }
 
 #[derive(Clone, Debug)]
-struct Section {
-    data: SectionData,
-    revision: u32,
+pub(crate) struct Section {
+    pub(crate) data: SectionData,
+    pub(crate) revision: u32,
+    /// Changed since its last mesh job.
+    pub(crate) dirty: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Column {
+    /// From the bottom of the world, always all of them.
+    pub(crate) sections: Vec<Section>,
+    pub(crate) dirty_count: usize,
+    /// The light solver made this light. Light from a server is never questioned, it only changes with the blocks.
+    pub(crate) calculated: bool,
+    /// Sides (see `light_solver`) on which a column with light was unloaded: this column still has the light it got from there.
+    pub(crate) orphan_sides: u8,
+}
+
+impl Column {
+    /// All light is known.
+    pub(crate) fn is_lit(&self, has_sky_light: bool) -> bool {
+        self.sections.iter().all(|section| section.data.block_light.is_some() && (!has_sky_light || section.data.sky_light.is_some()))
+    }
 }
 
 /// What a mesh job needs: a section and one block around it. Geometry is a pure function of this.
@@ -430,7 +515,7 @@ pub const fn neighbour_bit(dx: i32, dy: i32, dz: i32) -> u32 {
     1 << ((dx + 1) * 9 + (dy + 1) * 3 + dz + 1)
 }
 
-const ALL_NEIGHBOURS: u32 = (1 << 27) - 1;
+pub(crate) const ALL_NEIGHBOURS: u32 = (1 << 27) - 1;
 
 /// Which sections see this cell in their 18³: the own one and those it touches.
 #[inline]
@@ -453,9 +538,10 @@ pub struct ColumnStore {
     min_section: i32,
     section_count: usize,
     has_sky_light: bool,
-    columns: HashMap<(i32, i32), Vec<Section>>,
+    pub(crate) columns: HashMap<(i32, i32), Column>,
     next_revision: u32,
-    dirty: HashSet<SectionKey>,
+    /// While set, every section that gets a new revision is also put into this list.
+    pub(crate) touched: Option<Vec<SectionKey>>,
 }
 
 impl ColumnStore {
@@ -467,7 +553,7 @@ impl ColumnStore {
             has_sky_light,
             columns: HashMap::new(),
             next_revision: 1,
-            dirty: HashSet::new(),
+            touched: None,
         }
     }
 
@@ -477,6 +563,10 @@ impl ColumnStore {
 
     pub fn section_count(&self) -> usize {
         self.section_count
+    }
+
+    pub fn has_sky_light(&self) -> bool {
+        self.has_sky_light
     }
 
     pub fn column_count(&self) -> usize {
@@ -495,7 +585,7 @@ impl ColumnStore {
         if !self.in_height(sy) {
             return None;
         }
-        self.columns.get(&(sx, sz)).map(|column| &column[(sy - self.min_section) as usize])
+        self.columns.get(&(sx, sz)).map(|column| &column.sections[(sy - self.min_section) as usize])
     }
 
     fn section_mut(&mut self, (sx, sy, sz): SectionKey) -> Option<&mut Section> {
@@ -503,7 +593,7 @@ impl ColumnStore {
             return None;
         }
         let index = (sy - self.min_section) as usize;
-        self.columns.get_mut(&(sx, sz)).map(|column| &mut column[index])
+        self.columns.get_mut(&(sx, sz)).map(|column| &mut column.sections[index])
     }
 
     pub fn revision(&self, key: SectionKey) -> Option<u32> {
@@ -518,36 +608,41 @@ impl ColumnStore {
         sections.resize_with(self.section_count, SectionData::air);
         let old = self.columns.remove(&(cx, cz));
         let changed: Vec<u32> = match &old {
-            Some(old) => old.iter().zip(&sections).map(|(old, new)| changed_neighbours(&old.data, new)).collect(),
+            Some(old) => old.sections.iter().zip(&sections).map(|(old, new)| changed_neighbours(&old.data, new)).collect(),
             None => vec![ALL_NEIGHBOURS; self.section_count],
         };
-        let revisions = old.map(|old| old.iter().map(|section| section.revision).collect::<Vec<_>>());
-        let column = sections
+        let orphan_sides = old.as_ref().map_or(0, |old| old.orphan_sides);
+        let dirty_count = old.as_ref().map_or(0, |old| old.dirty_count);
+        let states = old.map(|old| old.sections.iter().map(|section| (section.revision, section.dirty)).collect::<Vec<_>>());
+        let sections = sections
             .into_iter()
             .enumerate()
-            .map(|(index, data)| Section { data, revision: revisions.as_ref().map_or(0, |list| list[index]) })
+            .map(|(index, data)| {
+                let (revision, dirty) = states.as_ref().map_or((0, false), |list| list[index]);
+                Section { data, revision, dirty }
+            })
             .collect();
-        self.columns.insert((cx, cz), column);
+        self.columns.insert((cx, cz), Column { sections, dirty_count, calculated: false, orphan_sides });
         for (index, mask) in changed.into_iter().enumerate() {
-            self.touch((cx, self.min_section + index as i32, cz), mask);
+            self.touch((cx, self.min_section + index as i32, cz), mask, true);
         }
     }
 
     /// Fills light that is missing in `sections` from the loaded column: before 1.18 blocks and light come in different packets.
     pub fn keep_light(&self, cx: i32, cz: i32, sections: &mut [SectionData]) {
-        for (section, old) in sections.iter_mut().zip(self.columns.get(&(cx, cz)).into_iter().flatten()) {
+        for (section, old) in sections.iter_mut().zip(self.columns.get(&(cx, cz)).into_iter().flat_map(|column| &column.sections)) {
             section.block_light = section.block_light.take().or_else(|| old.data.block_light.clone());
             section.sky_light = section.sky_light.take().or_else(|| old.data.sky_light.clone());
         }
     }
 
+    /// The neighbours are not put on the dirty list: what they show was made with this column and is better than a new mesh without it.
     pub fn remove_column(&mut self, cx: i32, cz: i32) -> bool {
         if self.columns.remove(&(cx, cz)).is_none() {
             return false;
         }
-        self.dirty.retain(|&(sx, _, sz)| sx != cx || sz != cz);
         for index in 0..self.section_count {
-            self.touch((cx, self.min_section + index as i32, cz), ALL_NEIGHBOURS);
+            self.touch((cx, self.min_section + index as i32, cz), ALL_NEIGHBOURS, false);
         }
         true
     }
@@ -557,9 +652,23 @@ impl ColumnStore {
         let key = section_of(x, y, z);
         let old = self.section_mut(key)?.data.blocks.set(cell_index(x, y, z), state);
         if old != state {
-            self.touch(key, neighbours_seeing_cell(local(x), local(y), local(z)));
+            self.touch(key, neighbours_seeing_cell(local(x), local(y), local(z)), true);
         }
         Some(old)
+    }
+
+    /// Light from the server. Sections it says nothing about keep theirs.
+    pub fn set_server_light(&mut self, cx: i32, cz: i32, light: ServerLight) {
+        for (channel, sections) in [(Channel::Block, light.block), (Channel::Sky, light.sky)] {
+            for (index, section) in sections.into_iter().enumerate() {
+                if section.is_some() {
+                    self.set_section_light((cx, self.min_section + index as i32, cz), channel, section);
+                }
+            }
+        }
+        if let Some(column) = self.columns.get_mut(&(cx, cz)) {
+            column.calculated = false;
+        }
     }
 
     /// Changes one cell of light that is already known. Returns the value that was there.
@@ -567,7 +676,7 @@ impl ColumnStore {
         let key = section_of(x, y, z);
         let old = channel_mut(&mut self.section_mut(key)?.data, channel).as_mut()?.set(cell_index(x, y, z), value);
         if old != value & 15 {
-            self.touch(key, neighbours_seeing_cell(local(x), local(y), local(z)));
+            self.touch(key, neighbours_seeing_cell(local(x), local(y), local(z)), true);
         }
         Some(old)
     }
@@ -580,27 +689,33 @@ impl ColumnStore {
         let current = channel_mut(&mut section.data, channel);
         let changed = changed_light(current.as_ref(), light.as_ref());
         *current = light;
-        self.touch(key, changed);
+        self.touch(key, changed, true);
         true
     }
 
     /// New revision for the neighbours of `key` in `mask` that are loaded, and onto the dirty list with them.
-    fn touch(&mut self, (sx, sy, sz): SectionKey, mask: u32) {
+    pub(crate) fn touch(&mut self, (sx, sy, sz): SectionKey, mask: u32, dirty: bool) {
         if mask == 0 {
             return;
         }
         for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    if mask & neighbour_bit(dx, dy, dz) == 0 {
+            for dz in -1..=1 {
+                if mask & (neighbour_bit(dx, -1, dz) | neighbour_bit(dx, 0, dz) | neighbour_bit(dx, 1, dz)) == 0 {
+                    continue;
+                }
+                let Some(column) = self.columns.get_mut(&(sx + dx, sz + dz)) else { continue };
+                for dy in (-1..=1).filter(|&dy| mask & neighbour_bit(dx, dy, dz) != 0) {
+                    let Some(section) = usize::try_from(sy + dy - self.min_section).ok().and_then(|index| column.sections.get_mut(index)) else {
                         continue;
+                    };
+                    section.revision = self.next_revision;
+                    self.next_revision += 1;
+                    if dirty && !section.dirty {
+                        section.dirty = true;
+                        column.dirty_count += 1;
                     }
-                    let key = (sx + dx, sy + dy, sz + dz);
-                    let revision = self.next_revision;
-                    if let Some(section) = self.section_mut(key) {
-                        section.revision = revision;
-                        self.next_revision += 1;
-                        self.dirty.insert(key);
+                    if let Some(touched) = &mut self.touched {
+                        touched.push((sx + dx, sy + dy, sz + dz));
                     }
                 }
             }
@@ -623,17 +738,44 @@ impl ColumnStore {
         self.section(section_of(x, y, z)).map(|section| section.data.biomes.at(local(x), local(y), local(z)))
     }
 
+    pub fn blocks(&self, key: SectionKey) -> Option<&Blocks> {
+        self.section(key).map(|section| &section.data.blocks)
+    }
+
+    /// The light of the column was made by the solver, not by a server.
+    pub fn is_calculated(&self, cx: i32, cz: i32) -> bool {
+        self.columns.get(&(cx, cz)).is_some_and(|column| column.calculated)
+    }
+
+    pub fn has_dirty(&self, cx: i32, cz: i32) -> bool {
+        self.columns.get(&(cx, cz)).is_some_and(|column| column.dirty_count > 0)
+    }
+
+    /// Section y of the changed sections of a column.
+    pub fn dirty_in_column(&self, cx: i32, cz: i32) -> Vec<i32> {
+        let sections = self.columns.get(&(cx, cz)).into_iter().flat_map(|column| column.sections.iter().enumerate());
+        sections.filter(|(_, section)| section.dirty).map(|(index, _)| self.min_section + index as i32).collect()
+    }
+
     pub fn dirty_count(&self) -> usize {
-        self.dirty.len()
+        self.columns.values().map(|column| column.dirty_count).sum()
     }
 
     /// Takes a section off the dirty list. The caller picks the order (distance, player edits first).
-    pub fn take_dirty(&mut self, key: SectionKey) -> bool {
-        self.dirty.remove(&key)
+    pub fn take_dirty(&mut self, (sx, sy, sz): SectionKey) -> bool {
+        let Some(column) = self.columns.get_mut(&(sx, sz)) else {
+            return false;
+        };
+        let Some(section) = usize::try_from(sy - self.min_section).ok().and_then(|index| column.sections.get_mut(index)) else {
+            return false;
+        };
+        let dirty = std::mem::take(&mut section.dirty);
+        column.dirty_count -= dirty as usize;
+        dirty
     }
 
     pub fn dirty_sections(&self) -> impl Iterator<Item = SectionKey> + '_ {
-        self.dirty.iter().copied()
+        self.columns.keys().flat_map(|&(cx, cz)| self.dirty_in_column(cx, cz).into_iter().map(move |sy| (cx, sy, cz)))
     }
 
     /// Everything a mesh job needs, `None` when the section is not loaded.
@@ -666,7 +808,7 @@ impl ColumnStore {
                     if !self.in_height(sy) {
                         continue; // above and below the world: air in full sky light
                     }
-                    let data = &column[(sy - self.min_section) as usize].data;
+                    let data = &column.sections[(sy - self.min_section) as usize].data;
                     copy_blocks(&mut snapshot.states, dx, dy, dz, &data.blocks);
                     copy_light(&mut snapshot.light, dx, dy, dz, data, no_sky);
                     if data.block_light.is_none() {
@@ -683,7 +825,7 @@ impl ColumnStore {
 
     /// Makes light that became uniform small again. Cheap enough to call when nothing else is to do.
     pub fn compact_column(&mut self, cx: i32, cz: i32) {
-        for section in self.columns.get_mut(&(cx, cz)).into_iter().flatten() {
+        for section in self.columns.get_mut(&(cx, cz)).into_iter().flat_map(|column| &mut column.sections) {
             for light in [&mut section.data.block_light, &mut section.data.sky_light].into_iter().flatten() {
                 light.compact();
             }
@@ -694,7 +836,7 @@ impl ColumnStore {
     pub fn memory_bytes(&self) -> usize {
         self.columns
             .values()
-            .flatten()
+            .flat_map(|column| &column.sections)
             .map(|section| {
                 let data = &section.data;
                 std::mem::size_of::<Section>()
@@ -731,14 +873,14 @@ fn biome_cell(x: usize, y: usize, z: usize) -> usize {
     (x >> 2) | (z >> 2) << 2 | (y >> 2) << 4
 }
 
-fn channel_ref(data: &SectionData, channel: Channel) -> &Option<Light> {
+pub(crate) fn channel_ref(data: &SectionData, channel: Channel) -> &Option<Light> {
     match channel {
         Channel::Block => &data.block_light,
         Channel::Sky => &data.sky_light,
     }
 }
 
-fn channel_mut(data: &mut SectionData, channel: Channel) -> &mut Option<Light> {
+pub(crate) fn channel_mut(data: &mut SectionData, channel: Channel) -> &mut Option<Light> {
     match channel {
         Channel::Block => &mut data.block_light,
         Channel::Sky => &mut data.sky_light,
@@ -763,11 +905,21 @@ fn changed_blocks(old: &Blocks, new: &Blocks) -> u32 {
     }
 }
 
-fn changed_light(old: Option<&Light>, new: Option<&Light>) -> u32 {
+pub(crate) fn changed_light(old: Option<&Light>, new: Option<&Light>) -> u32 {
     match (old, new) {
         (None, None) => 0,
         (None, Some(_)) | (Some(_), None) => ALL_NEIGHBOURS,
         (Some(Light::Uniform(old)), Some(Light::Uniform(new))) => if old == new { 0 } else { ALL_NEIGHBOURS },
+        (Some(Light::Packed(old)), Some(Light::Packed(new))) => {
+            let mut mask = 0;
+            for (byte, (old, new)) in old.iter().zip(new.iter()).enumerate().filter(|(_, (old, new))| old != new) {
+                for half in (0..2).filter(|half| (old ^ new) >> (half * 4) & 15 != 0) {
+                    let index = byte * 2 + half;
+                    mask |= neighbours_seeing_cell(index & 15, index >> 8, (index >> 4) & 15);
+                }
+            }
+            mask
+        }
         (Some(old), Some(new)) => neighbours_of_cells(|index| old.get(index) != new.get(index)),
     }
 }

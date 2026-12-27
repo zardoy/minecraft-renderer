@@ -8,11 +8,13 @@ mod column_store;
 mod dump_parser;
 mod geometry;
 mod light_engine;
+mod light_solver;
 mod lighting;
 mod mesher;
 mod parser_v18plus;
 mod parser_v16_v17;
 mod utils;
+mod world;
 mod world_store_js;
 
 use std::collections::HashSet;
