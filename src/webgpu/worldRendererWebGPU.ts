@@ -131,7 +131,8 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   readonly sceneOrigin: SceneOrigin
   /** Yaw, pitch and roll go on the container (CameraShake); view bobbing and the third-person offset on the camera inside it. */
   readonly cameraContainer = new THREE.Object3D()
-  readonly cameraGroupVr: THREE.Object3D | undefined = undefined
+  /** Set during a VR session: the head looks around, the game only turns the player (`CameraShake`). */
+  cameraGroupVr: THREE.Object3D | undefined = undefined
   readonly cameraShake: CameraShake
   /** Per-frame callbacks (CameraShake), called with the frame time in seconds. */
   readonly onRender: Array<(deltaTime: number) => void> = []
@@ -672,8 +673,8 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.documentRenderer.setSkyLevel(skyLevel)
   }
 
-  /** Called by the backend once per animation frame, before the GPU frame is submitted. */
-  render(): void {
+  /** Called by the backend once per animation frame, before the GPU frame is submitted. `draw`: to the screen, or in VR to the eyes. */
+  render(draw: () => void = this.drawToScreen): void {
     this.currentRenderedFrames++
     const start = performance.now()
     const deltaTime = this.lastRenderTime > 0 ? Math.min(Math.max((start - this.lastRenderTime) / 1000, 0), 0.1) : 1 / 60
@@ -701,18 +702,12 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     // from where the third-person camera is, not the player: it can see sections around a corner that the player cannot
     if (this.playerStateUtils.isThirdPerson()) from.add(camera.getWorldPosition(this._cameraOffset))
     this.documentRenderer.updateOcclusion(this.isSmartCullEnabled(), Math.floor(from.x / 16), Math.floor(from.y / 16), Math.floor(from.z / 16))
-    this.documentRenderer.depthCulling = this.worldRendererConfig.depthCulling
+    // it would need a depth pyramid per eye
+    this.documentRenderer.depthCulling = this.cameraGroupVr ? 'off' : this.worldRendererConfig.depthCulling
     this.blockAnimations?.update(this.atlasFrames, start, this.worldRendererConfig.animatedTextures)
     this.syncEffects(start)
-    const post = this.postProcessing.begin(this.postEffects)
-    this.documentRenderer.renderFrame(() => {
-      this.documentRenderer.sunShadows.update(this.worldRendererConfig, start, this.cameraWorldPos, this._sectionOriginRel, this._cameraOriginFrac)
-    })
-    if (post) this.postProcessing.afterWorld(updatePostFrameInfo(this.postFrameInfo, this, camera))
-    this.renderHands()
-    this.waypoints.render()
+    draw()
     this.fireworks.update()
-    if (post) this.postProcessing.end()
     this.documentRenderer.endFrame()
 
     const totalTime = performance.now() - start
@@ -721,11 +716,24 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.renderTimeMax = Math.max(this.renderTimeMax, totalTime)
   }
 
+  private readonly drawToScreen = (): void => {
+    const { documentRenderer, postProcessing } = this
+    const post = postProcessing.begin(this.postEffects)
+    documentRenderer.renderFrame(() => {
+      documentRenderer.sunShadows.update(this.worldRendererConfig, this.lastRenderTime, this.cameraWorldPos, this._sectionOriginRel, this._cameraOriginFrac)
+    })
+    if (post) postProcessing.afterWorld(updatePostFrameInfo(this.postFrameInfo, this, documentRenderer.camera))
+    this.renderHands()
+    this.waypoints.render()
+    if (post) postProcessing.end()
+  }
+
   /** Effect settings of this frame, for the block shaders and the post effects. */
   private syncEffects(now: number): void {
     const config = this.worldRendererConfig
     const { effects, sunShadows } = this.documentRenderer
-    sunShadows.setEnabled(config.sunShadows !== 'off')
+    // like on WebGL no shadow map in VR, the frame is drawn twice already
+    sunShadows.setEnabled(config.sunShadows !== 'off' && !this.cameraGroupVr)
     effects.sync(config, now, this._sectionOriginRel)
     this.documentRenderer.updateFade(config, this.worldSizeParams.minY, now)
     const post = this.postEffects

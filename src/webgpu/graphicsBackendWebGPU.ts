@@ -25,6 +25,7 @@ import { cutoutTilesOfAtlas } from './cutoutTiles'
 import { WorldRendererWebGPU } from './worldRendererWebGPU'
 import { createPageHost, type FrameStatsPanel, type WebGPUBackendHost } from './backendHost'
 import { getShaderCubeResources } from '../wasm-mesher/bridge/shaderCubeBridge'
+import { WebGpuVr } from './xr/webGpuVr'
 
 /** Nearest-filtered, non-flipped atlas texture, like the WebGL path's. */
 function textureFromBitmap(bitmap: ImageBitmap): THREE.Texture {
@@ -137,6 +138,8 @@ class WebGPUBackend implements GraphicsBackend {
   private pixelRatio = 0
   private rendering = true
   private frameRequest: number | undefined
+  /** Only on the page: a worker has no headset. */
+  private vr: WebGpuVr | undefined
 
   constructor(
     private readonly initOptions: GraphicsInitOptions,
@@ -231,7 +234,20 @@ class WebGPUBackend implements GraphicsBackend {
     ;(globalThis as any).world = this.worldRenderer
     await this.worldRenderer.worldReadyPromise
 
+    this.startLoop()
+    if (typeof document !== 'undefined') {
+      this.vr = new WebGpuVr(this.worldRenderer, { pause: () => this.stopLoop(), resume: () => this.startLoop(), isRendering: () => this.rendering })
+    }
+  }
+
+  private startLoop(): void {
+    this.stopLoop()
     this.frameRequest = requestAnimationFrame(this.tick)
+  }
+
+  private stopLoop(): void {
+    if (this.frameRequest !== undefined) cancelAnimationFrame(this.frameRequest)
+    this.frameRequest = undefined
   }
 
   updateCamera(pos: Vec3 | null, yaw: number, pitch: number, options?: UpdateCameraOptions): void {
@@ -274,8 +290,9 @@ class WebGPUBackend implements GraphicsBackend {
   }
 
   disconnect(): void {
-    if (this.frameRequest !== undefined) cancelAnimationFrame(this.frameRequest)
-    this.frameRequest = undefined
+    this.vr?.dispose()
+    this.vr = undefined
+    this.stopLoop()
     this.stopTuning?.()
     this.stopTuning = undefined
     this.worldRenderer?.destroy()

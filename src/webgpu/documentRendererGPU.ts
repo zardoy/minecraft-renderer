@@ -31,6 +31,7 @@ import { SKY_PLANE_RENDER_ORDER } from '../three/skyboxRenderer'
 import { BlockEffectsGPU } from './blockEffectsGPU'
 import { SunShadowsGPU } from './sunShadowsGPU'
 import { SectionFadeGPU } from './sectionFadeGPU'
+import { hasWebGpuXr } from './xr/xrSource'
 
 export type DocumentRendererGPUOptions = {
   canvas: HTMLCanvasElement | OffscreenCanvas
@@ -251,7 +252,10 @@ export class DocumentRendererGPU {
         maxStorageBuffersPerShaderStage: support.limits.maxStorageBuffersPerShaderStage
       }
     } as any)
+    // three asks for the adapter by this flag: only a device made for it can draw into a headset. The session itself is ours (`xr/`)
+    renderer.xr.enabled = hasWebGpuXr()
     await renderer.init()
+    renderer.xr.enabled = false
     // shaders output display values already (same as the WebGL path)
     renderer.outputColorSpace = THREE.LinearSRGBColorSpace
     useWebGLViewports(renderer)
@@ -347,9 +351,9 @@ export class DocumentRendererGPU {
 
   /**
    * Renders one frame into the canvas or the bound render target. Synchronous: three queues the GPU work, nothing here awaits it.
-   * `beforeWorld` runs once the frame's geometry is queued for upload.
+   * `beforeWorld` runs once the frame's geometry is queued for upload. `camera`: an eye of a headset, culled and sorted for on its own.
    */
-  renderFrame(beforeWorld?: () => void): FrameStats {
+  renderFrame(beforeWorld?: () => void, camera: THREE.PerspectiveCamera = this.camera): FrameStats {
     if (this.disposed) return this.lastStats
     const t0 = performance.now()
 
@@ -357,21 +361,21 @@ export class DocumentRendererGPU {
     for (const pass of this.fadePasses) pass.prepare(false)
 
     // the camera sits in a container (yaw / pitch / roll) inside the scene: parents first
-    this.camera.updateWorldMatrix(true, false)
-    updateFrustumPlanes(this.frustumPlanes, this.camera, (this.camera as any).reversedDepth === true)
-    this.cullUniforms.cameraOffset.value.setFromMatrixPosition(this.camera.matrixWorld)
+    camera.updateWorldMatrix(true, false)
+    updateFrustumPlanes(this.frustumPlanes, camera, (camera as any).reversedDepth === true)
+    this.cullUniforms.cameraOffset.value.setFromMatrixPosition(camera.matrixWorld)
     this.gpuTimer.beginFrame()
     beforeWorld?.()
     // the hand pass after the world turns autoClear off; the world always starts from a cleared frame
     this.renderer.autoClear = true
     if (this.depthCullGate.isActive(this.depthCulling)) {
-      this.drawInTwoSteps()
+      this.drawInTwoSteps(camera)
     } else {
       for (const pass of this.passes) pass.cullAndFinalize(this.computeList)
       if (this.fading) for (const pass of this.fadePasses) pass.cullAndFinalize(this.computeList)
       runCompute(this.renderer, this.computeList)
       this.gpuTimer.enter('world')
-      this.renderer.render(this.scene, this.camera)
+      this.renderer.render(this.scene, camera)
     }
     this.gpuTimer.enter('overlay')
 
@@ -396,8 +400,8 @@ export class DocumentRendererGPU {
    * The opaque blocks that were in sight in the last frame, then everything else: by then their depth tells which of the other sections
    * are hidden (`DepthCull`). The camera of both is this frame's, so what comes into sight is never a frame late.
    */
-  private drawInTwoSteps(): void {
-    const { renderer, scene, camera, cullUniforms, passes, blendPass } = this
+  private drawInTwoSteps(camera: THREE.PerspectiveCamera): void {
+    const { renderer, scene, cullUniforms, passes, blendPass } = this
     cullUniforms.toClip.value.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
     for (const pass of passes) if (pass !== blendPass) pass.cullKnown(this.computeList)
     runCompute(renderer, this.computeList)
