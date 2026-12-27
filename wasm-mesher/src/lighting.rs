@@ -1,4 +1,4 @@
-use crate::chunk::WorldView;
+use crate::chunk::BlockView;
 
 /// Face directions (same as elemFaces in models.ts)
 pub const FACE_DIRS: [[i32; 3]; 6] = [
@@ -34,7 +34,7 @@ const FACE_MASK2: [[i32; 3]; 6] = [
 /// Returns AO value (0-3, where 0 = darkest, 3 = brightest)
 #[inline(always)]
 pub fn calculate_ao(
-    world: &WorldView<'_>,
+    world: &impl BlockView,
     x: i32,
     y: i32,
     z: i32,
@@ -68,7 +68,7 @@ pub fn calculate_ao(
 }
 
 #[inline(always)]
-fn is_solid(world: &WorldView<'_>, x: i32, y: i32, z: i32) -> bool {
+fn is_solid(world: &impl BlockView, x: i32, y: i32, z: i32) -> bool {
     let state = world.get_block_state(x, y, z);
     state != 0
 }
@@ -82,7 +82,7 @@ fn brighten_light_nibble(v: f32) -> f32 {
 /// Returns (block_avg 0-15, sky_avg 0-15).
 #[inline(always)]
 fn calculate_light_channels_inner(
-    world: &WorldView<'_>,
+    world: &impl BlockView,
     x: i32,
     y: i32,
     z: i32,
@@ -165,7 +165,7 @@ pub fn pack_light_nibbles(sky_avg: f32, block_avg: f32) -> u8 {
 /// Returns ((block_f32, sky_f32) normalized 0-1, nibble-packed byte).
 #[inline(always)]
 pub fn calculate_light_channels(
-    world: &WorldView<'_>,
+    world: &impl BlockView,
     x: i32,
     y: i32,
     z: i32,

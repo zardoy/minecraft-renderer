@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::chunk::BlockView;
 use crate::chunk_parser_common::{Container, BIOME_SECTION_VOLUME, BLOCK_SECTION_VOLUME, LIGHT_SECTION_BUFFER_BYTES};
 
 pub const SNAPSHOT_SIZE: usize = 18;
@@ -347,6 +348,43 @@ pub struct Snapshot {
     /// Bit per neighbour that is loaded but has no light yet, per channel. Its cells hold the default.
     pub missing_block_light: u32,
     pub missing_sky_light: u32,
+}
+
+/// Reads a snapshot in world coordinates.
+pub struct SnapshotView<'a> {
+    snapshot: &'a Snapshot,
+    first: [i32; 3],
+}
+
+impl<'a> SnapshotView<'a> {
+    pub fn new(snapshot: &'a Snapshot) -> Self {
+        let (sx, sy, sz) = snapshot.key;
+        Self { snapshot, first: [sx * 16 - 1, sy * 16 - 1, sz * 16 - 1] }
+    }
+
+    #[inline(always)]
+    fn index(&self, x: i32, y: i32, z: i32) -> usize {
+        let (x, y, z) = ((x - self.first[0]) as usize, (y - self.first[1]) as usize, (z - self.first[2]) as usize);
+        debug_assert!(x < SNAPSHOT_SIZE && y < SNAPSHOT_SIZE && z < SNAPSHOT_SIZE, "a mesh job reads outside of its snapshot");
+        x + z * SNAPSHOT_SIZE + y * SNAPSHOT_SIZE * SNAPSHOT_SIZE
+    }
+}
+
+impl BlockView for SnapshotView<'_> {
+    #[inline(always)]
+    fn get_block_state(&self, x: i32, y: i32, z: i32) -> u16 {
+        self.snapshot.states[self.index(x, y, z)]
+    }
+
+    #[inline(always)]
+    fn get_block_light(&self, x: i32, y: i32, z: i32) -> u8 {
+        self.snapshot.light[self.index(x, y, z)] & 15
+    }
+
+    #[inline(always)]
+    fn get_sky_light(&self, x: i32, y: i32, z: i32) -> u8 {
+        self.snapshot.light[self.index(x, y, z)] >> 4
+    }
 }
 
 /// Bit of a neighbouring section in the masks, offsets -1..=1. Same order as the light engine.

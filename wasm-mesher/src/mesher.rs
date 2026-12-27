@@ -1,4 +1,5 @@
-use crate::chunk::{ChunkData, WorldView};
+use crate::chunk::{BlockView, ChunkData, WorldView};
+use crate::column_store::{Snapshot, SnapshotView};
 use crate::lighting::{calculate_light_channels, FACE_DIRS};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -175,7 +176,7 @@ impl Mesher {
         }
     }
 
-    fn generate_with_world(&self, world: &WorldView<'_>, meta: &MetaMaps) -> GeometryOutput {
+    fn generate_with_world(&self, world: &impl BlockView, meta: &MetaMaps) -> GeometryOutput {
         // Pre-allocate with estimated capacity
         let estimated_blocks = ((self.section_height * 16 * 16) / 4) as usize; // Rough estimate
         let mut blocks = Vec::with_capacity(estimated_blocks);
@@ -251,7 +252,7 @@ impl Mesher {
                             let corner_offset = [corner[0] * 2 - 1, corner[1] * 2 - 1, corner[2] * 2 - 1];
 
                             face_ao[corner_idx] = calculate_ao_with_set(
-                                &world,
+                                world,
                                 x,
                                 y,
                                 z,
@@ -263,7 +264,7 @@ impl Mesher {
 
                             if self.enable_lighting {
                                 let ((block_f, sky_f), packed) = calculate_light_channels(
-                                    &world,
+                                    world,
                                     x,
                                     y,
                                     z,
@@ -385,9 +386,38 @@ impl Mesher {
     }
 }
 
+/// Which blocks hide faces and shade corners, per block state id.
+#[derive(Clone, Copy)]
+pub struct BlockLists<'a> {
+    pub invisible: &'a [u16],
+    pub transparent: &'a [u16],
+    pub no_ao: &'a [u16],
+    pub cull_identical: &'a [u16],
+    pub occluding: &'a [u16],
+}
+
+/// Geometry of one section. Depends on nothing but the arguments.
+pub fn generate_from_snapshot(snapshot: &Snapshot, lists: BlockLists<'_>, enable_lighting: bool, smooth_lighting: bool) -> GeometryOutput {
+    let (sx, sy, sz) = snapshot.key;
+    let mesher = Mesher {
+        section_x: sx * 16,
+        section_y: sy * 16,
+        section_z: sz * 16,
+        section_height: 16,
+        section_data_start_y: 0, // these four are only read when a `WorldView` is built
+        world_min_y: 0,
+        world_max_y: 0,
+        sky_light_value: 0,
+        enable_lighting,
+        smooth_lighting,
+    };
+    let meta = get_meta(lists.invisible, lists.transparent, lists.no_ao, lists.cull_identical, lists.occluding);
+    mesher.generate_with_world(&SnapshotView::new(snapshot), meta.as_ref())
+}
+
 /// Calculate AO with no_ao_blocks set support
 fn calculate_ao_with_set(
-    world: &WorldView<'_>,
+    world: &impl BlockView,
     x: i32,
     y: i32,
     z: i32,

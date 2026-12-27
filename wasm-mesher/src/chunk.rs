@@ -53,6 +53,13 @@ impl<'a> ChunkData<'a> {
     }
 }
 
+/// What the mesher reads: one section and one block around it. World coordinates.
+pub trait BlockView {
+    fn get_block_state(&self, x: i32, y: i32, z: i32) -> u16;
+    fn get_block_light(&self, x: i32, y: i32, z: i32) -> u8;
+    fn get_sky_light(&self, x: i32, y: i32, z: i32) -> u8;
+}
+
 /// Fast block lookup across multiple chunks
 pub struct WorldView<'a> {
     chunks: Vec<ChunkData<'a>>,
@@ -124,5 +131,22 @@ impl<'a> WorldView<'a> {
         self.get_chunk(x, z)
             .map(|chunk| chunk.get_biome(x, y, z))
             .unwrap_or(0)
+    }
+}
+
+impl BlockView for WorldView<'_> {
+    #[inline(always)]
+    fn get_block_state(&self, x: i32, y: i32, z: i32) -> u16 {
+        WorldView::get_block_state(self, x, y, z)
+    }
+
+    #[inline(always)]
+    fn get_block_light(&self, x: i32, y: i32, z: i32) -> u8 {
+        WorldView::get_block_light(self, x, y, z)
+    }
+
+    #[inline(always)]
+    fn get_sky_light(&self, x: i32, y: i32, z: i32) -> u8 {
+        WorldView::get_sky_light(self, x, y, z)
     }
 }
