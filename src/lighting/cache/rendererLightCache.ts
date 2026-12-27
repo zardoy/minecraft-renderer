@@ -61,13 +61,24 @@ export type RendererLightIngestResult = {
   changedSections?: Array<{ sx: number; sy: number; sz: number }>
 }
 
+const uniformSections = new Map<number, Uint8Array>()
+
+/** Stored sections are replaced, never written, so sections with one value everywhere (open sky, solid ground: most of them) share one array. */
+const shareIfUniform = (section: Uint8Array): Uint8Array | undefined => {
+  const first = section[0]!
+  for (let i = 1; i < section.length; i++) if (section[i] !== first) return undefined
+  let shared = uniformSections.get(first)
+  if (!shared) uniformSections.set(first, (shared = new Uint8Array(RENDERER_LIGHT_BYTES_PER_SECTION).fill(first)))
+  return shared
+}
+
+/** sky 15, block 0 in every cell: what the mesher uses for a section it has no light for */
+const MESHER_ASSUMED_MISSING_LIGHT = new Uint8Array(RENDERER_LIGHT_BYTES_PER_SECTION).fill(0x0f)
+
 /**
  * Main-thread packed block/sky light for entity sampling.
  * Absent sections stay fullbright; present raw-zero gets the project +2 floor.
  */
-/** sky 15, block 0 in every cell: what the mesher uses for a section it has no light for */
-const MESHER_ASSUMED_MISSING_LIGHT = new Uint8Array(RENDERER_LIGHT_BYTES_PER_SECTION).fill(0x0f)
-
 export class RendererLightCache {
   private readonly sections = new Map<string, Uint8Array>()
   private readonly columnHashes = new Map<string, number>()
@@ -114,7 +125,7 @@ export class RendererLightCache {
   }
 
   getAllocatedBytes(): number {
-    return this.sections.size * RENDERER_LIGHT_BYTES_PER_SECTION
+    return new Set(this.sections.values()).size * RENDERER_LIGHT_BYTES_PER_SECTION
   }
 
   getGlobalRevision(): number {
@@ -172,7 +183,7 @@ export class RendererLightCache {
       }
       // republishing the same light is common (the client light engine publishes a section again on every step that touches it): nothing to store
       if (prev && !differs) continue
-      this.sections.set(key, scratch.slice())
+      this.sections.set(key, shareIfUniform(scratch) ?? scratch.slice())
       touchedColumns.add(columnKey(sx, sz))
       if (differs) changedSections.push({ sx, sy, sz })
     }
@@ -249,7 +260,7 @@ export class RendererLightCache {
     for (let sy = syStart; sy < this.worldMaxY; sy += 16) {
       pos.set(0, sy, 0)
       if (!hasChunkSection(chunk, pos)) continue
-      const data = new Uint8Array(RENDERER_LIGHT_BYTES_PER_SECTION)
+      const data = this.scratchSection
       for (let ly = 0; ly < 16; ly++) {
         pos.y = sy + ly
         for (let lz = 0; lz < 16; lz++) {
@@ -262,7 +273,7 @@ export class RendererLightCache {
           }
         }
       }
-      packed.set(sectionKey(sx, sy, sz), data)
+      packed.set(sectionKey(sx, sy, sz), shareIfUniform(data) ?? data.slice())
     }
 
     const hash = hashBytes(packed)

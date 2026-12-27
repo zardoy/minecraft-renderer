@@ -7,7 +7,7 @@ import {
   type ParsedUpdateLight,
   type UpdateLightColumnCache
 } from './mesherWasmLightMerge'
-import { unpackPackedLightSection } from '../../mesher-shared/lightNibblePack'
+import { lightSectionFromPacked } from './lightColumn'
 
 export type OwnerPackedSection = {
   sx: number
@@ -32,7 +32,7 @@ export function ownerDeltaSectionWorldYs(sections: Array<{ sx: number; sy: numbe
   return ys
 }
 
-/** Write owner packed 2048-byte channels into the worker's unpacked column cache. */
+/** Write owner packed 2048-byte channels into the worker's column cache. */
 export function applyPackedOwnerSectionsToLightCache(
   cache: UpdateLightColumnCache | undefined,
   sections: OwnerPackedSection[],
@@ -48,13 +48,10 @@ export function applyPackedOwnerSectionsToLightCache(
     if (section.sx !== colSx || section.sz !== colSz) continue
     const sectionIndex = Math.floor((section.sy - worldMinY) / 16)
     if (sectionIndex < 0 || sectionIndex >= next.numSections) continue
-    const start = sectionIndex * 4096
-    const block = unpackPackedLightSection(section.blockLight)
-    next.blockLight.set(block, start)
+    next.blockLight.setSection(sectionIndex, lightSectionFromPacked(section.blockLight))
     maskBitSet(next.blockPresent, worldSectionMaskBit(sectionIndex))
     if (section.skyLight) {
-      const sky = unpackPackedLightSection(section.skyLight)
-      next.skyLight.set(sky, start)
+      next.skyLight.setSection(sectionIndex, lightSectionFromPacked(section.skyLight))
       maskBitSet(next.skyPresent, worldSectionMaskBit(sectionIndex))
     }
   }

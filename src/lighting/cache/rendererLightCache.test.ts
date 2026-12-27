@@ -123,6 +123,24 @@ describe('RendererLightCache', () => {
     expect(cache.getLight(24, 64, 40)).toEqual({ block: 0, sky: 1 })
     expect(cache.getGlobalRevision()).toBeGreaterThan(globalBefore)
   })
+
+  it('stores sections with the same light everywhere once, and changing one leaves the others alone', () => {
+    const cache = new RendererLightCache(VERSION)
+    cache.setWorldBounds(0, 256)
+    const dark = new Uint8Array(2048)
+    const bright = new Uint8Array(2048).fill(0xff)
+    cache.ingestPackedSections([0, 16, 32, 48].map(sy => ({ sx: 0, sy, sz: 0, blockLight: dark, skyLight: bright })))
+    expect(cache.getAllocatedSectionCount()).toBe(4)
+    expect(cache.getAllocatedBytes()).toBe(RENDERER_LIGHT_BYTES_PER_SECTION)
+
+    const torch = new Uint8Array(2048)
+    torch[0] = 14
+    cache.ingestPackedSections([{ sx: 0, sy: 16, sz: 0, blockLight: torch, skyLight: bright }])
+    expect(cache.getAllocatedBytes()).toBe(2 * RENDERER_LIGHT_BYTES_PER_SECTION)
+    expect(cache.getRawLight(0, 16, 0)).toEqual({ block: 14, sky: 15 })
+    expect(cache.getRawLight(1, 16, 0)).toEqual({ block: 0, sky: 15 })
+    expect(cache.getRawLight(0, 0, 0)).toEqual({ block: 0, sky: 15 })
+  })
 })
 
 describe('RendererLightCache 1.18+', () => {
