@@ -73,6 +73,7 @@ export class WorldClient {
   // ── what the renderer tells ──
 
   setWorkerCount(count: number) {
+    if (this.failure) return
     if (!this.world) this.startWorldWorker()
     while (this.meshers.length > Math.max(1, count)) {
       this.meshers.pop()!.terminate()
@@ -188,6 +189,8 @@ export class WorldClient {
     console.error(`[renderer] mesh worker ${index} broke:`, reason)
     this.meshers[index]!.terminate()
     if (this.mayRestart(reason)) this.startMesher(index)
+    // the others do its jobs
+    else this.toWorld({ type: 'meshWorkerGone', index })
   }
 
   private replaceWorldWorker(reason: string) {
