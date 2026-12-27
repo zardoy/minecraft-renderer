@@ -182,7 +182,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
       : 'WebGPU'
 
     this.scene = this.documentRenderer.scene
-    this.atlasFrames = createAtlasFrameWriter(this.documentRenderer.renderer)
+    this.atlasFrames = createAtlasFrameWriter(this.documentRenderer.renderer, this.documentRenderer.effects)
     this.postProcessing = new PostProcessingGPU(this.documentRenderer.renderer)
     this.postFrameInfo = createPostFrameInfo(this.documentRenderer.camera)
     this.scene.background = new THREE.Color(this.initOptions.config.sceneBackground)

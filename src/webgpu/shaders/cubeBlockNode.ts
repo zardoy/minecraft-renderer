@@ -54,6 +54,7 @@ import type { BlockEffectsGPU } from '../blockEffectsGPU'
 import { DRAW_CHUNK_QUADS, VISIBLE_SENTINEL, listPlace } from '../cullCompute'
 import type { SectionFadeGPU } from '../sectionFadeGPU'
 import { blendFading, fadeIn } from './sectionFadeNode'
+import { loadMipmap, mipmapLevel } from './mipmapNode'
 import { DEFAULT_LIGHTMAP_PARAMS, type BlockLightmapParams } from '../../lib/blockEntityLighting'
 
 /** Uniforms mirrored from the GLSL material, exposed for the renderer to drive. */
@@ -156,6 +157,8 @@ export function createCubeBlockNodeMaterial(
   const tilesPerRow = Math.max(1, Math.round((res.atlas.image as { width: number }).width / 16))
   const fx = opts.casterMatrix ? undefined : opts.effects
   const casterMatrix = opts.casterMatrix && node(uniform(opts.casterMatrix))
+  // textures with holes have no smaller versions
+  const mipmaps = fx?.switches.mipmaps && !opts.cutout ? fx.mipmaps : undefined
   const shadows = !!fx && fx.switches.sunShadows !== 'off' && !!fx.shadowMap
 
   const faceWordsBuf = storageTyped(res.faceWords, 'uvec4', res.faceWords.count).toReadOnly()
@@ -287,7 +290,18 @@ export function createCubeBlockNodeMaterial(
     // Pixelated atlas sample (texelFetch equivalent, no filtering).
     if (casterMatrix && !opts.cutout) return vec4(1)
     const texel = vTileOrigin.add(clamp(ivec2n(vUv.mul(16)), ivec2n(0), ivec2n(15)))
-    const baseColor = texture(res.atlas).load(texel).toVar()
+    const baseColor = (mipmaps ? vec4(1) : node(texture(res.atlas).load(texel))).toVar()
+    /** At full size whatever the distance: decides what glows. */
+    let sharpColor: any = baseColor
+    if (fx && mipmaps) {
+      const level = mipmapLevel(vUv.mul(16), fx.uniforms.mipmapLevels)
+      if (fx.switches.blockEmission) sharpColor = texture(res.atlas).load(texel).toVar()
+      If(level.greaterThan(int(0)), () => {
+        baseColor.assign(loadMipmap(mipmaps, texel, level))
+      }).Else(() => {
+        baseColor.assign(fx.switches.blockEmission ? sharpColor : texture(res.atlas).load(texel))
+      })
+    }
 
     if (opts.cutout) {
       If(baseColor.a.lessThan(0.01), () => {
@@ -304,7 +318,7 @@ export function createCubeBlockNodeMaterial(
     const aoFactor = mix(vAo.mul(0.8).add(0.2), vAo, u.shadingTheme)
 
     // full cubes are opaque; with bloom on, alpha carries how much they glow
-    const alpha = fx?.switches.blockEmission ? emissionAlpha(vTileOrigin.div(int(16)), baseColor.rgb.mul(vTintShade), fx) : float(1)
+    const alpha = fx?.switches.blockEmission ? emissionAlpha(vTileOrigin.div(int(16)), sharpColor.rgb.mul(vTintShade), fx) : float(1)
     const lit = baseColor.rgb.mul(vTintShade).mul(Lm.mul(aoFactor))
     const out = vec4(fx?.switches.colorGrading ? colorGrade(lit, fx.uniforms) : lit, alpha).toVar()
 
