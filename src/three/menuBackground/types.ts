@@ -4,7 +4,8 @@ import { MENU_BACKGROUND_OPTION_DEFAULTS } from './config'
 
 export type { V2CameraId, V2SceneId, MinecraftBlockGroupId } from './v2'
 
-export type MenuBackgroundMode = 'classic' | 'v2' | 'worldBlocks'
+/** The tunnel styles need a WebGPU renderer, with WebGL V2 is shown instead. */
+export type MenuBackgroundMode = 'classic' | 'v2' | 'worldBlocks' | 'tunnel' | 'tunnelCalm'
 
 export interface MenuBackgroundOptions {
   /** Visual style. Defaults to {@link MENU_BACKGROUND_OPTION_DEFAULTS.mode}, or `worldBlocks` in single-file build. */
@@ -19,6 +20,8 @@ export interface MenuBackgroundOptions {
   v2CameraSpeed?: number
   /** Block fly-through + sky drift speed (1 = 100%). */
   v2BlockSpeed?: number
+  /** Tunnel styles: a still picture. `AppViewer` sets it from the system's setting (a render worker cannot read that). */
+  reducedMotion?: boolean
   /**
    * Optional shared resource manager (e.g. appViewer.resourcesManager).
    * Caller should run `updateAssetsData` after mcData is loaded when using textured cubes.

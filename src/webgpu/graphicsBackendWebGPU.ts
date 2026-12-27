@@ -18,9 +18,10 @@ import { setSectionTraceEnabled } from '../lib/sectionTrace'
 import { getEffectMethods } from '../three/effectMethods'
 import { FrameTuning, startWorldTuning } from '../three/frameTuning'
 import { detectGpuRenderer, detectGpuRendererInWorker, isWeakMobileGpu } from '../graphicsBackend/gpuTier'
-import type { MenuBackgroundOptions } from '../three/menuBackground/types'
+import { resolveMenuBackgroundMode, type MenuBackgroundOptions } from '../three/menuBackground/types'
 import { createWebGPURenderer, DocumentRendererGPU } from './documentRendererGPU'
 import { MenuBackgroundGPU } from './menuBackgroundGPU'
+import type { TunnelBackground } from './tunnelBackground'
 import { detectWebGpuSupport } from './capabilities'
 import { cutoutTilesOfAtlas } from './cutoutTiles'
 import { WorldRendererWebGPU } from './worldRendererWebGPU'
@@ -127,7 +128,7 @@ class WebGPUBackend implements GraphicsBackend {
 
   private documentRenderer: DocumentRendererGPU | undefined
   private worldRenderer: WorldRendererWebGPU | undefined
-  private menu: MenuBackgroundGPU | undefined
+  private menu: MenuBackgroundGPU | TunnelBackground | undefined
   /** Settles once the last `startMenuBackground` is done with the canvas, whether it was still wanted or not. */
   private menuStart: Promise<void> = Promise.resolve()
   /** Counts `disconnect` calls: a menu start that finds another number is no longer wanted. */
@@ -215,27 +216,41 @@ class WebGPUBackend implements GraphicsBackend {
       if (!support.supported) throw new Error(support.reason)
       if (session !== this.session) return
       const canvas = this.host.openCanvas()
-      const renderer = await createWebGPURenderer(canvas, support)
+      const menu = (await this.openTunnel(canvas, options)) ?? new MenuBackgroundGPU(await createWebGPURenderer(canvas, support), options)
       if (session !== this.session) {
-        renderer.dispose()
+        menu.dispose()
         return
       }
-      this.menu = new MenuBackgroundGPU(renderer, options)
+      this.menu = menu
       this.stats = this.host.createStats(this.initOptions.config.statsVisible)
       this.applySize()
       this.host.onResize = () => {
         this.sizeChanged = true
       }
       this.startLoop()
-      await this.menu.start()
+      if (menu instanceof MenuBackgroundGPU) await menu.start()
     } catch (err) {
       console.error('[webgpu] no menu background', err)
       if (session === this.session) this.disconnect()
     }
   }
 
+  /** The tunnel has a small WebGPU device of its own, without three. Undefined for the other styles, or if it can't start. */
+  private async openTunnel(canvas: HTMLCanvasElement | OffscreenCanvas, options: MenuBackgroundOptions): Promise<TunnelBackground | undefined> {
+    const mode = resolveMenuBackgroundMode(options)
+    if (mode !== 'tunnel' && mode !== 'tunnelCalm') return undefined
+    try {
+      // about 30 KB nobody else has to load
+      const { createTunnelBackground } = await import('./tunnelBackground')
+      return await createTunnelBackground(canvas, { calm: mode === 'tunnelCalm', reducedMotion: options.reducedMotion })
+    } catch (err) {
+      console.warn('[webgpu] the menu tunnel did not start, showing V2', err)
+      return undefined
+    }
+  }
+
   getMenuBackground(): MenuBackgroundGPU | undefined {
-    return this.menu
+    return this.menu instanceof MenuBackgroundGPU ? this.menu : undefined
   }
 
   /** Builds the renderer from the world's resources (the atlas exists only once they loaded). */

@@ -63,12 +63,13 @@ export class MenuBackgroundRenderer {
 
   private createImplementation(options: MenuBackgroundOptions): MenuBackgroundView {
     switch (this.mode) {
-      case 'v2':
-        return new V2MenuBackground(this.documentRenderer, v2OptionsFrom(options), this.abortController.signal)
       case 'worldBlocks':
         return new WorldBlocksMenuBackground(this.documentRenderer, this.options, this.abortController.signal)
-      default:
+      case 'classic':
         return new ClassicMenuBackground(this.documentRenderer)
+      // V2, also for the tunnel styles: they need WebGPU
+      default:
+        return new V2MenuBackground(this.documentRenderer, v2OptionsFrom(options), this.abortController.signal)
     }
   }
 

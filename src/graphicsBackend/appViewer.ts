@@ -261,6 +261,7 @@ export class AppViewer {
     if (this.currentDisplay === 'menu') return
 
     const merged: MenuBackgroundOptions = {
+      reducedMotion: globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches,
       ...this.menuBackgroundOptions,
       ...menuBackgroundOptions,
       resourcesManager: menuBackgroundOptions?.resourcesManager ?? this.resourcesManager
