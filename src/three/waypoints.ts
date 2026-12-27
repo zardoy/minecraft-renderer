@@ -68,8 +68,10 @@ export class WaypointsRenderer {
           this.worldRenderer.sceneOrigin.toSceneY(waypoint.y),
           this.worldRenderer.sceneOrigin.toSceneZ(waypoint.z)
         )
-        // Ensure camera-based update each frame
-        waypoint.sprite.updateForCamera(this.worldRenderer.getCameraPosition(), this.worldRenderer.camera, sizeVec.width, sizeVec.height)
+        // the sprite is placed relative to the scene origin, so the camera has to be as well
+        const { sceneOrigin } = this.worldRenderer
+        const cameraInScene = new THREE.Vector3(sceneOrigin.toSceneX(playerPos.x), sceneOrigin.toSceneY(playerPos.y), sceneOrigin.toSceneZ(playerPos.z))
+        waypoint.sprite.updateForCamera(cameraInScene, this.worldRenderer.camera, sizeVec.width, sizeVec.height)
       }
     }
   }
