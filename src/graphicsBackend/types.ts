@@ -154,7 +154,7 @@ export interface GraphicsBackend {
   backendMethods?: any
   getDebugOverlay?(): { entitiesString?: string; left?: Record<string, string>; right?: Record<string, string> }
   /** Active main-menu background, when `currentDisplay === 'menu'`. */
-  getMenuBackground?(): MenuBackgroundRenderer | undefined
+  getMenuBackground?(): Pick<MenuBackgroundRenderer, 'v2' | 'scene' | 'camera'> | undefined
 }
 
 /** Graphics backend loader function type */

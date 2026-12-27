@@ -11,6 +11,7 @@ import type { DisplayWorldOptions, GraphicsInitOptions } from '../graphicsBacken
 import type { UpdateCameraOptions } from '../graphicsBackend/types'
 import { createWorkerProxy, restoreTransferred } from '../lib/workerProxy'
 import { ResourcesManager } from '../resourcesManager'
+import type { MenuBackgroundOptions } from '../three/menuBackground/types'
 import { WorldViewWorker } from '../worldView'
 import { WorkerFrameReporter } from '../three/documentRenderer'
 import { detectWebGpuSupport } from './capabilities'
@@ -67,6 +68,9 @@ const workerProxy = createWorkerProxy({
   updateSizeExternal(width: number, height: number, pixelRatio: number) {
     size = { width, height, pixelRatio }
     host?.onResize?.()
+  },
+  async startMenuBackground(optionsArg?: MenuBackgroundOptions) {
+    await backend?.startMenuBackground(restoreTransferred(optionsArg ?? {}, [ResourcesManager], globalThis as unknown as Worker))
   },
   async startWorld(optionsArg: DisplayWorldOptions): Promise<WorkerCallResult> {
     try {

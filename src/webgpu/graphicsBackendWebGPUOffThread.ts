@@ -36,8 +36,7 @@ const createGraphicsBackendWebGPUOffThread: GraphicsBackendLoader = async (initO
   const { backend, worker, proxy, initResult } = createOffThreadBackend(initOptions, {
     id: 'webgpu-off-thread',
     displayName: 'WebGPU Offscreen',
-    startWorker: onMessage => initMesherWorker(onMessage, WORKER_SCRIPT),
-    noMenuBackground: true
+    startWorker: onMessage => initMesherWorker(onMessage, WORKER_SCRIPT)
   })
 
   // a missing worker script (the app did not copy it) only shows as an error event; WebGPU can also be missing in workers alone

@@ -41,7 +41,7 @@ Measured on an Apple M5 Mac in Chrome, render distance 16 (1089 chunks), same wo
 
 The WebGPU numbers include its default effects (waving plants, warm colours, sun shadows). Loading: three runs on WebGPU, one on WebGL. The first frame is left out, shaders are compiled there (up to 270 ms on WebGPU).
 
-**Which renderer is used:** `createGraphicsBackendAuto` picks WebGPU when the browser and the graphics card support it, and WebGL otherwise. Browsers on VR headsets get WebGL, because VR is only implemented there. `resolveAutoBackend()` tells you the choice and the reason. To force one, use `createGraphicsBackendWebGPU` or one of the WebGL backends.
+**Which renderer is used:** `createGraphicsBackendAuto` picks WebGPU when the browser and the graphics card support it, and WebGL otherwise. Browsers on VR headsets get WebGL: VR on WebGPU is new and not tried on a headset yet. `resolveAutoBackend()` tells you the choice and the reason. To force one, use `createGraphicsBackendWebGPU` or one of the WebGL backends.
 
 **In a worker (experimental):** `createGraphicsBackendWebGPUOffThread` runs the same WebGPU renderer in a worker with an OffscreenCanvas, off the main thread. Auto never picks it. The app has to serve `dist/webgpuWorker.js` next to the mesher workers (`bundlePrepareMesherWorkers` copies it). A single file build has to inline it as `<script id="webgpuWorker-worker-code">`, like the mesher workers.
 
@@ -49,7 +49,11 @@ The WebGPU numbers include its default effects (waving plants, warm colours, sun
 
 **Automatic settings** (both renderers): the resolution goes down while the graphics card cannot keep 50 FPS and back up when it can. On WebGPU the measured GPU time decides whether it really is the graphics card. _Auto smoothness_ (experimental, off by default) caps the frame rate at 60 and lowers the render distance while the game stutters. Effects are never switched automatically, because Safari compiles shaders while the picture stands still.
 
-**Not on WebGPU yet:** menu background and VR. See-through faces are sorted per 16x16x16 section, not inside one.
+**Mipmap levels** (`mipmapLevels`, 0-4, WebGPU only): far blocks read smaller versions of their textures, so surfaces do not flicker while you move. Textures with holes (leaves, plants) stay at full size.
+
+**VR on WebGPU:** needs a browser with `XRGPUBinding` (Safari 26.2 on visionOS, experimental in Chrome and the Quest browser). Without it, but with a headset, the VR button says to switch to WebGL. It shows the world, entities, waypoints, controllers and, where the browser has HTML-in-Canvas, the HUD and menus on a panel. The hand, sun shadows and post effects are left out. Tested with an emulated Quest 3 only, not on a real headset. `?vrStandIn` in the page's address shows two eyes side by side without a headset, `?vrScale=0.25..1` sets the resolution (0.75). Not in the off-thread backend.
+
+**Different on WebGPU:** the menu background has no `worldBlocks` style (a library option, not in the settings; V2 is shown instead). See-through faces are sorted per 16x16x16 section, not inside one.
 
 ### Browser support
 

@@ -1,5 +1,11 @@
 import * as THREE from 'three'
 
+/** What the scenes need of the renderer that draws them: both the WebGL and the WebGPU one fit. */
+export interface MenuBackgroundHost {
+  readonly canvas: { width: number; height: number }
+  readonly renderer: { setClearColor(color: THREE.ColorRepresentation): void }
+}
+
 /** Contract for a main-menu background implementation (classic cubemap, v2 scene, etc.). */
 export interface MenuBackgroundView {
   readonly scene: THREE.Scene

@@ -47,6 +47,7 @@ import { SECTION_META_STRIDE } from '../globalBlockBufferGPU'
 import { DRAW_CHUNK_QUADS, VISIBLE_SENTINEL, listPlace } from '../cullCompute'
 import type { SectionFadeGPU } from '../sectionFadeGPU'
 import { blendFading, fadeIn } from './sectionFadeNode'
+import { loadMipmap, mipmapLevel } from './mipmapNode'
 import { DEFAULT_LIGHTMAP_PARAMS } from '../../lib/blockEntityLighting'
 
 export type LegacyBlockUniforms = ReturnType<typeof createLegacyBlockUniforms>
@@ -172,12 +173,27 @@ export function createLegacyBlockNodeMaterial(
 
   material.fragmentNode = Fn(() => {
     const baseColor = texture(atlas, vUv).toVar()
+    const { width, height } = atlas.image as { width: number; height: number }
+    const mipmaps = fx?.switches.mipmaps ? fx.mipmaps : undefined
+    const texels = vUv.mul(vec2(width, height))
+    const level = fx && mipmaps && mipmapLevel(texels, fx.uniforms.mipmapLevels)
 
     If(baseColor.a.lessThan(opts.transparent ? float(0.01) : u.alphaTest), () => {
       Discard()
     })
 
     if (casterMatrix) return vec4(1)
+
+    /** At full size whatever the distance: decides what glows. */
+    const sharpColor = level ? baseColor.rgb.toVar() : baseColor.rgb
+    if (mipmaps && level) {
+      If(level.greaterThan(int(0)), () => {
+        const small = loadMipmap(mipmaps, ivec2n(texels), level).toVar()
+        If(small.a.greaterThan(0), () => {
+          baseColor.assign(small)
+        })
+      })
+    }
 
     let sky: any = min(vSky, u.skyLevel)
     if (fx && vShadowCoord && vRelativePos) sky = quadSkyLight(sky, vShadowCoord, vRelativePos, fx)
@@ -190,8 +206,7 @@ export function createLegacyBlockNodeMaterial(
     const lit = baseColor.rgb.mul(vColor).mul(brightness)
     // with bloom on, the alpha of opaque pixels carries how much they glow
     const glows = !opts.transparent && fx?.switches.blockEmission
-    const { width, height } = atlas.image as { width: number; height: number }
-    const alpha = glows ? emissionAlpha(ivec2n(vUv.mul(vec2(width / 16, height / 16))), baseColor.rgb.mul(vColor), fx) : baseColor.a
+    const alpha = glows ? emissionAlpha(ivec2n(vUv.mul(vec2(width / 16, height / 16))), sharpColor.mul(vColor), fx) : baseColor.a
     const out = vec4(fx?.switches.colorGrading ? colorGrade(lit, fx.uniforms) : lit, alpha).toVar()
 
     If(u.fogEnabled.greaterThan(0.5), () => {

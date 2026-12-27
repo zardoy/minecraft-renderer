@@ -12,6 +12,7 @@
  * as unsupported here and sent down the WebGL path.
  */
 
+import { HEADSET_BROWSER } from './headsetBrowser'
 import type { GraphicsBackend, GraphicsBackendLoader, GraphicsInitOptions } from '../graphicsBackend'
 import { detectWebGpuSupport } from './capabilities'
 import { createGraphicsBackendWebGPU } from './graphicsBackendWebGPU'
@@ -30,18 +31,14 @@ export function getAutoBackendChoice(): AutoBackendChoice | undefined {
 }
 
 /**
- * Browsers that run on a headset (Quest, Pico, Wolvic). VR is only implemented on the WebGL backends, so there it wins.
- * Not `navigator.xr.isSessionSupported('immersive-vr')`: Chrome says yes on plenty of ordinary Android phones.
- */
-const HEADSET_BROWSER = /OculusBrowser|PicoBrowser|Wolvic/i
-
-/**
  * Resolves which backend would be used, without constructing one.
  * Exposed so an app can show the choice (or warn about a software adapter) up front.
  */
 export async function resolveAutoBackend(): Promise<AutoBackendChoice> {
+  // WebGL VR works in all of them, VR on WebGPU is new and needs a browser with XRGPUBinding.
+  // Not `navigator.xr.isSessionSupported('immersive-vr')`: Chrome says yes on plenty of ordinary Android phones.
   if (HEADSET_BROWSER.test(globalThis.navigator?.userAgent ?? '')) {
-    return { backend: 'threejs', reason: 'headset browser, and VR needs a WebGL renderer' }
+    return { backend: 'threejs', reason: 'headset browser, where VR is safest on WebGL' }
   }
   const support = await detectWebGpuSupport()
 

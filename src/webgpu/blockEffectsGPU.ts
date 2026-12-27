@@ -10,6 +10,7 @@ import { uniform } from 'three/tsl'
 import type { WorldRendererConfig } from '../graphicsBackend'
 import { buildTileFlags, swayOriginMod, wrapSwayTime, type SunShadowsMode } from '../three/blockEffects'
 import { COLOR_GRADING_PRESETS } from '../three/colorGrading'
+import { AtlasMipmaps, MAX_MIPMAP_LEVELS } from './atlasMipmaps'
 
 export type BlockEffectSwitches = {
   readonly wavingFoliage: boolean
@@ -17,9 +18,12 @@ export type BlockEffectSwitches = {
   readonly blockEmission: boolean
   readonly sunShadows: SunShadowsMode
   readonly futuristicReveal: boolean
+  readonly mipmaps: boolean
 }
 
 const createUniforms = () => ({
+  /** Smallest version of a texture the shaders may use, 1..4. */
+  mipmapLevels: uniform(MAX_MIPMAP_LEVELS),
   swayTime: uniform(0),
   /** Camera section origin modulo the wind's period. */
   swayOriginMod: uniform(new THREE.Vector3()),
@@ -44,15 +48,27 @@ export type BlockEffectUniforms = ReturnType<typeof createUniforms>
 
 export class BlockEffectsGPU {
   readonly uniforms = createUniforms()
-  switches: BlockEffectSwitches = { wavingFoliage: false, colorGrading: false, blockEmission: false, sunShadows: 'off', futuristicReveal: false }
+  switches: BlockEffectSwitches = {
+    wavingFoliage: false,
+    colorGrading: false,
+    blockEmission: false,
+    sunShadows: 'off',
+    futuristicReveal: false,
+    mipmaps: false
+  }
   /** Changes when the block materials have to be built again. */
   version = 0
   /** One texel per 16 px atlas tile, see `buildTileFlags`. */
   readonly tileFlags: THREE.DataTexture | undefined
   /** Set by `SunShadowsGPU` while shadows are on. */
   shadowMap: THREE.DepthTexture | undefined
+  /** Built when first needed. */
+  mipmaps: AtlasMipmaps | undefined
 
-  constructor(atlas: Parameters<typeof buildTileFlags>[0]) {
+  constructor(
+    atlas: Parameters<typeof buildTileFlags>[0],
+    readonly atlasTexture?: THREE.Texture
+  ) {
     const flags = buildTileFlags(atlas)
     if (!flags) return
     this.tileFlags = new THREE.DataTexture(flags.data as Uint8Array<ArrayBuffer>, flags.width, flags.height)
@@ -61,15 +77,18 @@ export class BlockEffectsGPU {
 
   /** Once per frame, before the world passes are prepared. */
   sync(config: WorldRendererConfig, now: number, cameraSection: THREE.Vector3): void {
-    const { colorGrading } = config
+    const { colorGrading, mipmapLevels } = config
+    if (mipmapLevels > 0 && !this.mipmaps && this.atlasTexture) this.mipmaps = AtlasMipmaps.of(this.atlasTexture)
     this.setSwitches({
       wavingFoliage: config.wavingGrass,
       colorGrading: colorGrading !== 'off',
       blockEmission: config.bloom && !!this.tileFlags,
       sunShadows: this.shadowMap ? config.sunShadows : 'off',
-      futuristicReveal: config.futuristicReveal
+      futuristicReveal: config.futuristicReveal,
+      mipmaps: mipmapLevels > 0 && !!this.mipmaps
     })
     const u = this.uniforms
+    u.mipmapLevels.value = Math.min(mipmapLevels, MAX_MIPMAP_LEVELS)
     u.swayTime.value = wrapSwayTime(now)
     u.swayOriginMod.value.set(swayOriginMod(cameraSection.x * 16), swayOriginMod(cameraSection.y * 16), swayOriginMod(cameraSection.z * 16))
     if (colorGrading === 'off') return
@@ -92,5 +111,6 @@ export class BlockEffectsGPU {
 
   dispose(): void {
     this.tileFlags?.dispose()
+    this.mipmaps?.dispose()
   }
 }
