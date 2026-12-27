@@ -90,6 +90,11 @@ export class LightColumn {
 /** Writes one byte per block for a section. `out` is the column buffer as 32-bit words. */
 export function unpackLightSection(section: LightSection, out: Uint32Array, sectionIndex: number): void {
   let o = sectionIndex * (LIGHT_BLOCKS_PER_SECTION / 4)
+  const value = section[0]! & 15
+  if (section === uniformSections[value]) {
+    out.fill(value * 0x01_01_01_01, o, o + LIGHT_BLOCKS_PER_SECTION / 4)
+    return
+  }
   for (let i = 0; i < WORDS_PER_SECTION; i++) {
     const word = section[i]!
     let low = word & 0xff_ff
