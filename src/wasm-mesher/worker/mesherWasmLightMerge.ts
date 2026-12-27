@@ -1,5 +1,6 @@
-/** 16³ unpacked light values per section. */
-export const LIGHT_BLOCKS_PER_SECTION = 4096
+import { LIGHT_BLOCKS_PER_SECTION, LightColumn, packLightSection, uniformLightSection, unpackLightSection, type LightSection } from './lightColumn'
+
+export { LIGHT_BLOCKS_PER_SECTION } from './lightColumn'
 
 export type ParsedUpdateLight = {
   x: number
@@ -21,14 +22,14 @@ export type ParsedUpdateLight = {
 export type UpdateLightColumnCache = {
   numSections: number
   trustEdges: boolean
-  skyLight: Uint8Array
-  blockLight: Uint8Array
+  skyLight: LightColumn
+  blockLight: LightColumn
   skyPresent: Uint32Array
   blockPresent: Uint32Array
-  skyBelow?: Uint8Array
-  skyAbove?: Uint8Array
-  blockBelow?: Uint8Array
-  blockAbove?: Uint8Array
+  skyBelow?: LightSection
+  skyAbove?: LightSection
+  blockBelow?: LightSection
+  blockAbove?: LightSection
 }
 
 export function worldSectionMaskBit(sectionIndex: number): number {
@@ -64,48 +65,34 @@ export function isLightSectionPresent(present: Uint32Array, maskBit: number): bo
 }
 
 export function createEmptyLightCache(numSections: number): UpdateLightColumnCache {
-  const worldBytes = numSections * LIGHT_BLOCKS_PER_SECTION
   const words = lightMaskWordCount(numSections)
   return {
     numSections,
     trustEdges: false,
-    skyLight: new Uint8Array(worldBytes),
-    blockLight: new Uint8Array(worldBytes),
+    skyLight: LightColumn.empty(numSections),
+    blockLight: LightColumn.empty(numSections),
     skyPresent: new Uint32Array(words),
     blockPresent: new Uint32Array(words)
   }
 }
 
-function copySection(dest: Uint8Array, src: Uint8Array, sectionIndex: number, value?: number) {
-  const start = sectionIndex * LIGHT_BLOCKS_PER_SECTION
-  const end = start + LIGHT_BLOCKS_PER_SECTION
-  if (value !== undefined) {
-    dest.fill(value, start, end)
-    return
-  }
-  if (src.length < end) return
-  dest.set(src.subarray(start, end), start)
-}
-
-function mergePadding(hasData: boolean, incoming?: Uint8Array): Uint8Array {
-  if (hasData && incoming && incoming.length === LIGHT_BLOCKS_PER_SECTION) {
-    return new Uint8Array(incoming)
-  }
-  return new Uint8Array(LIGHT_BLOCKS_PER_SECTION)
+function mergePadding(hasData: boolean, incoming?: Uint8Array): LightSection {
+  if (hasData && incoming && incoming.length === LIGHT_BLOCKS_PER_SECTION) return packLightSection(incoming, 0)
+  return uniformLightSection(0)
 }
 
 function mergeChannel(
-  destValues: Uint8Array,
+  destValues: LightColumn,
   destPresent: Uint32Array,
   srcValues: Uint8Array,
   dataMask: Uint32Array,
   emptyMask: Uint32Array,
   numSections: number,
-  destBelow: Uint8Array | undefined,
-  destAbove: Uint8Array | undefined,
+  destBelow: LightSection | undefined,
+  destAbove: LightSection | undefined,
   incomingBelow: Uint8Array | undefined,
   incomingAbove: Uint8Array | undefined
-): { below?: Uint8Array; above?: Uint8Array } {
+): { below?: LightSection; above?: LightSection } {
   let below = destBelow
   let above = destAbove
   const totalBits = numSections + 2
@@ -126,8 +113,9 @@ function mergeChannel(
     }
 
     const sectionIndex = bit - 1
-    if (hasData) copySection(destValues, srcValues, sectionIndex)
-    else copySection(destValues, srcValues, sectionIndex, 0)
+    const start = sectionIndex * LIGHT_BLOCKS_PER_SECTION
+    if (!hasData) destValues.setSection(sectionIndex, uniformLightSection(0))
+    else if (srcValues.length >= start + LIGHT_BLOCKS_PER_SECTION) destValues.setSection(sectionIndex, packLightSection(srcValues, start))
     maskBitSet(destPresent, bit)
   }
   return { below, above }
@@ -173,16 +161,11 @@ export function mergeUpdateLight(cache: UpdateLightColumnCache | undefined, pars
 
 export function cloneLightCache(cache: UpdateLightColumnCache): UpdateLightColumnCache {
   return {
-    numSections: cache.numSections,
-    trustEdges: cache.trustEdges,
-    skyLight: new Uint8Array(cache.skyLight),
-    blockLight: new Uint8Array(cache.blockLight),
+    ...cache,
+    skyLight: cache.skyLight.clone(),
+    blockLight: cache.blockLight.clone(),
     skyPresent: new Uint32Array(cache.skyPresent),
-    blockPresent: new Uint32Array(cache.blockPresent),
-    skyBelow: cache.skyBelow ? new Uint8Array(cache.skyBelow) : undefined,
-    skyAbove: cache.skyAbove ? new Uint8Array(cache.skyAbove) : undefined,
-    blockBelow: cache.blockBelow ? new Uint8Array(cache.blockBelow) : undefined,
-    blockAbove: cache.blockAbove ? new Uint8Array(cache.blockAbove) : undefined
+    blockPresent: new Uint32Array(cache.blockPresent)
   }
 }
 
@@ -194,15 +177,19 @@ export function displayLightColumn(cache: UpdateLightColumnCache, channel: 'sky'
 
 /** Overlay the current display into a reusable conversion buffer. */
 export function overlayDisplayLight(cache: UpdateLightColumnCache, channel: 'sky' | 'block', out: Uint8Array, fill = channel === 'sky' ? 15 : 0): void {
+  if (out.byteOffset % 4 !== 0) {
+    out.set(displayLightColumn(cache, channel, fill))
+    return
+  }
   const src = channel === 'sky' ? cache.skyLight : cache.blockLight
   const present = channel === 'sky' ? cache.skyPresent : cache.blockPresent
+  const words = new Uint32Array(out.buffer, out.byteOffset, out.byteLength >> 2)
   for (let s = 0; s < cache.numSections; s++) {
-    const start = s * LIGHT_BLOCKS_PER_SECTION
-    const end = start + LIGHT_BLOCKS_PER_SECTION
     if (maskBitGet(present, worldSectionMaskBit(s))) {
-      out.set(src.subarray(start, end), start)
+      unpackLightSection(src.getSection(s), words, s)
     } else {
-      out.fill(fill, start, end)
+      const start = s * LIGHT_BLOCKS_PER_SECTION
+      out.fill(fill, start, start + LIGHT_BLOCKS_PER_SECTION)
     }
   }
 }

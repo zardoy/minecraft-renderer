@@ -9,6 +9,7 @@ import {
   type ParsedUpdateLight,
   type UpdateLightColumnCache
 } from './mesherWasmLightMerge'
+import { uniformLightSection, type LightColumn } from './lightColumn'
 
 const NUM_SECTIONS = 16
 const WORLD_BYTES = NUM_SECTIONS * LIGHT_BLOCKS_PER_SECTION
@@ -44,13 +45,12 @@ function writeWorldSection(column: Uint8Array, sectionIndex: number, value: numb
   column.fill(value, start, start + LIGHT_BLOCKS_PER_SECTION)
 }
 
-function sectionSlice(column: Uint8Array, sectionIndex: number): Uint8Array {
+function sectionAll(column: Uint8Array | LightColumn, sectionIndex: number, value: number): boolean {
   const start = sectionIndex * LIGHT_BLOCKS_PER_SECTION
-  return column.subarray(start, start + LIGHT_BLOCKS_PER_SECTION)
-}
-
-function sectionAll(column: Uint8Array, sectionIndex: number, value: number): boolean {
-  return sectionSlice(column, sectionIndex).every(v => v === value)
+  for (let i = start; i < start + LIGHT_BLOCKS_PER_SECTION; i++) {
+    if ((column instanceof Uint8Array ? column[i] : column.get(i)) !== value) return false
+  }
+  return true
 }
 
 describe('mergeUpdateLight', () => {
@@ -164,7 +164,7 @@ describe('mergeUpdateLight', () => {
 
     expect(isLightSectionPresent(cache.skyPresent, 0)).toBe(true)
     expect(cache.skyBelow).toBeDefined()
-    expect(cache.skyBelow!.every(v => v === 9)).toBe(true)
+    expect(cache.skyBelow).toBe(uniformLightSection(9))
     expect(sectionAll(cache.skyLight, 0, 0)).toBe(true)
     expect(isLightSectionPresent(cache.skyPresent, worldSectionMaskBit(0))).toBe(false)
   })
@@ -197,7 +197,7 @@ describe('mergeUpdateLight', () => {
 describe('displayLightColumn', () => {
   it('fills only absent world sections and leaves explicit zeros', () => {
     const cache: UpdateLightColumnCache = createEmptyLightCache(NUM_SECTIONS)
-    writeWorldSection(cache.blockLight, 2, 0)
+    cache.blockLight.setSection(2, uniformLightSection(0))
     cache.blockPresent = maskWithBits(worldSectionMaskBit(2))
 
     const displayed = displayLightColumn(cache, 'block', 0)
