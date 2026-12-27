@@ -429,7 +429,7 @@ mod tests {
             for index in 0..common::BLOCK_SECTION_VOLUME {
                 let at = s * common::BLOCK_SECTION_VOLUME + index;
                 let (x, z, y) = (index & 15, (index >> 4) & 15, index >> 8);
-                let biome = section.biomes.get(x >> 2 | (z >> 2) << 2 | (y >> 2) << 4);
+                let biome = section.biomes.at(x, y, z);
                 assert_eq!((section.blocks.get(index), biome as u8), (flat.block_states[at], flat.biomes[at]), "{name}: section {s} cell {index}");
             }
             assert!(section.block_light.is_none() && section.sky_light.is_none(), "this packet has no light");

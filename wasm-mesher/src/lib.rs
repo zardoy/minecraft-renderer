@@ -3,7 +3,7 @@ use wasm_bindgen::JsCast;
 
 mod chunk;
 mod chunk_parser_common;
-#[allow(dead_code)] // the world worker will use it, see docs in the module
+#[allow(dead_code)] // the light engine will use the rest
 mod column_store;
 mod dump_parser;
 mod geometry;
@@ -13,6 +13,7 @@ mod mesher;
 mod parser_v18plus;
 mod parser_v16_v17;
 mod utils;
+mod world_store_js;
 
 use std::collections::HashSet;
 

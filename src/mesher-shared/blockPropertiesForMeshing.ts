@@ -1,7 +1,7 @@
 import { Vec3 } from 'vec3'
 import type { WorldBlockProvider } from 'mc-assets/dist/worldBlockProvider'
 import legacyJson from '../lib/preflatMap.json'
-import type { World, WorldBlock as Block } from './world'
+import type { MesherWorld as World, WorldBlock as Block } from './world'
 
 const calculatedBlocksEntries = Object.entries(legacyJson.clientCalculatedBlocks)
 

@@ -10,6 +10,7 @@
 //! Cell order everywhere: x + z * 16 + y * 256, snapshots the same with 18.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::chunk::BlockView;
 use crate::chunk_parser_common::{Container, BIOME_SECTION_VOLUME, BLOCK_SECTION_VOLUME, LIGHT_SECTION_BUFFER_BYTES};
@@ -264,11 +265,16 @@ pub enum Channel {
 // Biomes
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// One biome per 4³ blocks, order x + z * 4 + y * 16.
+const BIOME_COLUMNS: usize = 16 * 16;
+
+/// Biomes of a section. Every constructor picks the first form that fits, so equal biomes compare equal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Biomes {
     Uniform(u16),
+    /// 1.15+: one per 4³ blocks, order x + z * 4 + y * 16.
     Cells(Box<[u16; BIOME_SECTION_VOLUME]>),
+    /// Before 1.15: one per block column, order x + z * 16. The sections of a chunk share it.
+    Columns(Rc<[u16; BIOME_COLUMNS]>),
 }
 
 impl Biomes {
@@ -290,11 +296,40 @@ impl Biomes {
         Self::from_cells(&cells)
     }
 
+    /// One entry per block, x + z * 16 + y * 256.
+    pub fn from_blocks(blocks: &[u8]) -> Self {
+        assert_eq!(blocks.len(), BLOCK_SECTION_VOLUME, "a section has 4096 blocks");
+        let mut cells = [0u16; BIOME_SECTION_VOLUME];
+        for (cell, biome) in cells.iter_mut().enumerate() {
+            *biome = blocks[(cell & 3) * 4 + (cell >> 2 & 3) * 4 * 16 + (cell >> 4) * 4 * 256] as u16;
+        }
+        let fits_cells = blocks.iter().enumerate().all(|(index, &biome)| cells[biome_cell(index & 15, index >> 8, index >> 4 & 15)] == biome as u16);
+        if fits_cells {
+            return Self::from_cells(&cells);
+        }
+        let mut columns = [0u16; BIOME_COLUMNS];
+        for (biome, &block) in columns.iter_mut().zip(blocks) {
+            *biome = block as u16;
+        }
+        Self::Columns(Rc::new(columns))
+    }
+
+    /// Local coordinates, 0-15.
     #[inline]
-    pub fn get(&self, cell: usize) -> u16 {
+    pub fn at(&self, x: usize, y: usize, z: usize) -> u16 {
         match self {
             Self::Uniform(biome) => *biome,
-            Self::Cells(cells) => cells[cell],
+            Self::Cells(cells) => cells[biome_cell(x, y, z)],
+            Self::Columns(columns) => columns[x + z * 16],
+        }
+    }
+
+    /// For a snapshot: 1, 64 or 256 entries, the length says which form it is.
+    fn to_vec(&self) -> Vec<u16> {
+        match self {
+            Self::Uniform(biome) => vec![*biome],
+            Self::Cells(cells) => cells.to_vec(),
+            Self::Columns(columns) => columns.to_vec(),
         }
     }
 
@@ -302,6 +337,7 @@ impl Biomes {
         match self {
             Self::Uniform(_) => 0,
             Self::Cells(_) => BIOME_SECTION_VOLUME * 2,
+            Self::Columns(columns) => BIOME_COLUMNS * 2 / Rc::strong_count(columns),
         }
     }
 }
@@ -341,7 +377,8 @@ pub struct Snapshot {
     pub states: Vec<u16>,
     /// The same cells, block light in the low half, sky light in the high half.
     pub light: Vec<u8>,
-    /// 64 biome cells of the section itself (the mesher does not blend biomes).
+    /// Biomes of the section itself (the mesher does not blend them): 1 entry for all, 64 per 4³ blocks (x + z * 4 + y * 16)
+    /// or 256 per block column (x + z * 16).
     pub biomes: Vec<u16>,
     /// Bit per neighbour (see `neighbour_bit`) whose column is not loaded: its cells are air.
     pub missing_columns: u32,
@@ -434,6 +471,10 @@ impl ColumnStore {
         }
     }
 
+    pub fn min_section(&self) -> i32 {
+        self.min_section
+    }
+
     pub fn section_count(&self) -> usize {
         self.section_count
     }
@@ -489,6 +530,14 @@ impl ColumnStore {
         self.columns.insert((cx, cz), column);
         for (index, mask) in changed.into_iter().enumerate() {
             self.touch((cx, self.min_section + index as i32, cz), mask);
+        }
+    }
+
+    /// Fills light that is missing in `sections` from the loaded column: before 1.18 blocks and light come in different packets.
+    pub fn keep_light(&self, cx: i32, cz: i32, sections: &mut [SectionData]) {
+        for (section, old) in sections.iter_mut().zip(self.columns.get(&(cx, cz)).into_iter().flatten()) {
+            section.block_light = section.block_light.take().or_else(|| old.data.block_light.clone());
+            section.sky_light = section.sky_light.take().or_else(|| old.data.sky_light.clone());
         }
     }
 
@@ -571,7 +620,7 @@ impl ColumnStore {
     }
 
     pub fn biome(&self, x: i32, y: i32, z: i32) -> Option<u16> {
-        self.section(section_of(x, y, z)).map(|section| section.data.biomes.get(biome_cell(local(x), local(y), local(z))))
+        self.section(section_of(x, y, z)).map(|section| section.data.biomes.at(local(x), local(y), local(z)))
     }
 
     pub fn dirty_count(&self) -> usize {
@@ -599,7 +648,7 @@ impl ColumnStore {
             revision: center.revision,
             states: vec![0; SNAPSHOT_VOLUME],
             light: vec![no_sky << 4; SNAPSHOT_VOLUME],
-            biomes: (0..BIOME_SECTION_VOLUME).map(|cell| center.data.biomes.get(cell)).collect(),
+            biomes: center.data.biomes.to_vec(),
             missing_columns: 0,
             missing_block_light: 0,
             missing_sky_light: 0,
@@ -724,7 +773,7 @@ fn changed_light(old: Option<&Light>, new: Option<&Light>) -> u32 {
 }
 
 fn changed_neighbours(old: &SectionData, new: &SectionData) -> u32 {
-    let biomes = if (0..BIOME_SECTION_VOLUME).all(|cell| old.biomes.get(cell) == new.biomes.get(cell)) {
+    let biomes = if old.biomes == new.biomes {
         0
     } else {
         neighbour_bit(0, 0, 0) // only the section itself reads its biomes

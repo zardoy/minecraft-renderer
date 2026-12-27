@@ -59,7 +59,11 @@ fn random_light(random: &mut Random) -> Option<Vec<u8>> {
 fn random_section(random: &mut Random) -> PlainSection {
     PlainSection {
         states: random_states(random),
-        biomes: if random.next(2) == 0 { vec![7; BIOME_SECTION_VOLUME] } else { (0..BIOME_SECTION_VOLUME).map(|_| random.next(70) as u16).collect() },
+        biomes: match random.next(3) {
+            0 => vec![7],
+            1 => (0..BIOME_SECTION_VOLUME).map(|_| random.next(70) as u16).collect(),
+            _ => (0..256).map(|_| random.next(70) as u16).collect(),
+        },
         block: random_light(random),
         sky: random_light(random),
     }
@@ -73,7 +77,11 @@ fn pack(light: &[u8]) -> Light {
 fn data_of(plain: &PlainSection) -> SectionData {
     SectionData {
         blocks: Blocks::from_states(&plain.states),
-        biomes: Biomes::from_cells(&plain.biomes),
+        biomes: match plain.biomes.len() {
+            1 => Biomes::Uniform(plain.biomes[0]),
+            64 => Biomes::from_cells(&plain.biomes),
+            _ => Biomes::from_blocks(&(0..BLOCK_SECTION_VOLUME).map(|index| plain.biomes[index % 256] as u8).collect::<Vec<u8>>()),
+        },
         block_light: plain.block.as_deref().map(pack),
         sky_light: plain.sky.as_deref().map(pack),
     }
@@ -150,6 +158,26 @@ fn a_full_palette_forgets_states_that_are_gone() {
         blocks.set(0, state); // always replaces the one before
     }
     assert!(matches!(blocks, Blocks::Nibbles { .. }), "one changing block must not make the section grow");
+}
+
+#[test]
+fn biomes_keep_the_resolution_of_every_version() {
+    let mut random = Random(5);
+    let per_cell: Vec<u8> = (0..64).map(|_| random.next(60) as u8).collect();
+    let per_column: Vec<u8> = (0..256).map(|_| random.next(60) as u8).collect();
+    let local = |index: usize| (index & 15, index >> 8, index >> 4 & 15);
+    let blocks = |biome: &dyn Fn(usize, usize, usize) -> u8| (0..BLOCK_SECTION_VOLUME).map(|index| { let (x, y, z) = local(index); biome(x, y, z) }).collect::<Vec<u8>>();
+    let uniform = blocks(&|_, _, _| 9);
+    let cells = blocks(&|x, y, z| per_cell[x / 4 + z / 4 * 4 + y / 4 * 16]);
+    let columns = blocks(&|x, _, z| per_column[x + z * 16]);
+    for (blocks, entries) in [(uniform, 1), (cells, 64), (columns, 256)] {
+        let biomes = Biomes::from_blocks(&blocks);
+        assert_eq!(biomes.to_vec().len(), entries);
+        for index in 0..BLOCK_SECTION_VOLUME {
+            let (x, y, z) = local(index);
+            assert_eq!(biomes.at(x, y, z), blocks[index] as u16);
+        }
+    }
 }
 
 #[test]

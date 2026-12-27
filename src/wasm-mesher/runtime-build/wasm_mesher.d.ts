@@ -16,6 +16,70 @@ export class JsLightEngine {
   readonly fallbackRelights: number;
 }
 
+export class WorldSnapshot {
+  private constructor();
+  free(): void;
+  [Symbol.dispose](): void;
+  readonly missingColumns: number;
+  readonly missingSkyLight: number;
+  readonly missingBlockLight: number;
+  /**
+   * The same cells: block light in the low half, sky light in the high half.
+   */
+  readonly light: Uint8Array;
+  /**
+   * 1, 64 or 256 entries, see `Snapshot::biomes`.
+   */
+  readonly biomes: Uint16Array;
+  /**
+   * 18³ block states, x + z * 18 + y * 324, starting one block before the section.
+   */
+  readonly states: Uint16Array;
+  readonly revision: number;
+}
+
+export class WorldStore {
+  free(): void;
+  [Symbol.dispose](): void;
+  takeDirty(sx: number, sy: number, sz: number): boolean;
+  /**
+   * All other sources: one entry per block, x + z * 16 + y * 256 from the bottom of the world.
+   * Empty light arrays: the light is not known.
+   */
+  loadColumn(cx: number, cz: number, states: Uint16Array, biomes: Uint8Array, block_light: Uint8Array, sky_light: Uint8Array): void;
+  unloadColumn(cx: number, cz: number): boolean;
+  /**
+   * Sections whose surroundings changed since they were taken with `takeDirty`: sx, sy, sz, sx, ...
+   */
+  dirtySections(): Int32Array;
+  /**
+   * 1.16 and 1.17: the raw `update_light` packet. False when the column is not loaded, the caller has to keep the packet then.
+   */
+  updateLightV17(packet: Uint8Array): boolean;
+  /**
+   * 1.16 and 1.17: the section data of `map_chunk`. Light that is already known for the column is kept.
+   */
+  loadSectionsV16V17(cx: number, cz: number, chunk_data: Uint8Array, bit_map: Uint32Array, block_bits: number, biomes?: Int32Array | null): void;
+  /**
+   * 1.18+: the raw `map_chunk` packet, light included. Returns the chunk coordinates.
+   */
+  loadMapChunkV18Plus(packet: Uint8Array, protocol: number, block_bits: number, biome_bits: number): Int32Array;
+  constructor(world_min_y: number, world_height: number, has_sky_light: boolean);
+  /**
+   * 0 when the section is not loaded.
+   */
+  revision(sx: number, sy: number, sz: number): number;
+  /**
+   * Section coordinates (blocks / 16). Undefined when the section is not loaded.
+   */
+  snapshot(sx: number, sy: number, sz: number): WorldSnapshot | undefined;
+  /**
+   * The state that was there, -1 when the place is not loaded.
+   */
+  setBlock(x: number, y: number, z: number, state: number): number;
+  readonly memoryBytes: number;
+}
+
 /**
  * Compute wireframe edge positions from a triangle mesh.
  *
@@ -126,6 +190,11 @@ export function generateGeometryFromParsedV16V17Multi(chunk_data_list: Array<any
 export function generate_geometry(section_x: number, section_y: number, section_z: number, section_height: number, world_min_y: number, world_max_y: number, section_data_start_y: number, block_states: Uint16Array, block_light: Uint8Array, sky_light: Uint8Array, biomes: Uint8Array, invisible_blocks: Uint16Array, transparent_blocks: Uint16Array, no_ao_blocks: Uint16Array, cull_identical_blocks: Uint16Array, occluding_blocks: Uint16Array, enable_lighting: boolean, smooth_lighting: boolean, sky_light_value: number): any;
 
 export function generate_geometry_multi(section_x: number, section_y: number, section_z: number, section_height: number, world_min_y: number, world_max_y: number, section_data_start_y: number, chunk_xs: Int32Array, chunk_zs: Int32Array, block_states: Uint16Array, block_light: Uint8Array, sky_light: Uint8Array, biomes: Uint8Array, invisible_blocks: Uint16Array, transparent_blocks: Uint16Array, no_ao_blocks: Uint16Array, cull_identical_blocks: Uint16Array, occluding_blocks: Uint16Array, enable_lighting: boolean, smooth_lighting: boolean, sky_light_value: number): any;
+
+/**
+ * Faces of a section from a snapshot, the same result type as `generate_geometry`.
+ */
+export function meshSnapshot(sx: number, sy: number, sz: number, states: Uint16Array, light: Uint8Array, invisible_blocks: Uint16Array, transparent_blocks: Uint16Array, no_ao_blocks: Uint16Array, cull_identical_blocks: Uint16Array, occluding_blocks: Uint16Array, enable_lighting: boolean, smooth_lighting: boolean): any;
 
 /**
  * Parse a 1.18+ Minecraft chunk dump (column.dump() output).
@@ -242,6 +311,8 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
   readonly memory: WebAssembly.Memory;
   readonly __wbg_jslightengine_free: (a: number, b: number) => void;
+  readonly __wbg_worldsnapshot_free: (a: number, b: number) => void;
+  readonly __wbg_worldstore_free: (a: number, b: number) => void;
   readonly computeWireframeEdges: (a: number, b: number, c: number, d: number) => [number, number];
   readonly computeWireframeEdgesU16: (a: number, b: number, c: number, d: number) => [number, number];
   readonly generateGeometryFromDump118: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number, u: number, v: number, w: number, x: number, y: number, z: number, a1: number, b1: number, c1: number, d1: number, e1: number, f1: number, g1: number, h1: number, i1: number, j1: number, k1: number) => any;
@@ -261,6 +332,7 @@ export interface InitOutput {
   readonly jslightengine_setOcclusionTable: (a: number, b: number, c: number) => void;
   readonly jslightengine_setSkyLightEnabled: (a: number, b: number) => void;
   readonly jslightengine_step: (a: number, b: number) => number;
+  readonly meshSnapshot: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number) => [number, number, number];
   readonly parseChunkDump118: (a: number, b: number, c: number, d: number, e: number) => any;
   readonly parseChunkDump118FullColumn: (a: number, b: number, c: number, d: number, e: number) => any;
   readonly parseChunkDump118FullColumnAll: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number) => any;
@@ -269,12 +341,32 @@ export interface InitOutput {
   readonly parseMapChunkV18Plus: (a: number, b: number, c: number, d: number, e: number, f: number) => any;
   readonly parseUpdateLightV17: (a: number, b: number, c: number) => any;
   readonly unpackLightSection118: (a: number, b: number) => [number, number];
+  readonly worldsnapshot_biomes: (a: number) => [number, number];
+  readonly worldsnapshot_light: (a: number) => [number, number];
+  readonly worldsnapshot_missingBlockLight: (a: number) => number;
+  readonly worldsnapshot_missingColumns: (a: number) => number;
+  readonly worldsnapshot_missingSkyLight: (a: number) => number;
+  readonly worldsnapshot_revision: (a: number) => number;
+  readonly worldsnapshot_states: (a: number) => [number, number];
+  readonly worldstore_dirtySections: (a: number) => [number, number];
+  readonly worldstore_loadColumn: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number];
+  readonly worldstore_loadMapChunkV18Plus: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+  readonly worldstore_loadSectionsV16V17: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number];
+  readonly worldstore_memoryBytes: (a: number) => number;
+  readonly worldstore_new: (a: number, b: number, c: number) => [number, number, number];
+  readonly worldstore_revision: (a: number, b: number, c: number, d: number) => number;
+  readonly worldstore_setBlock: (a: number, b: number, c: number, d: number, e: number) => number;
+  readonly worldstore_snapshot: (a: number, b: number, c: number, d: number) => number;
+  readonly worldstore_takeDirty: (a: number, b: number, c: number, d: number) => number;
+  readonly worldstore_unloadColumn: (a: number, b: number, c: number) => number;
+  readonly worldstore_updateLightV17: (a: number, b: number, c: number) => [number, number, number];
   readonly __wbindgen_malloc: (a: number, b: number) => number;
   readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
   readonly __wbindgen_exn_store: (a: number) => void;
   readonly __externref_table_alloc: () => number;
   readonly __wbindgen_externrefs: WebAssembly.Table;
   readonly __wbindgen_free: (a: number, b: number, c: number) => void;
+  readonly __externref_table_dealloc: (a: number) => void;
   readonly __wbindgen_start: () => void;
 }
 

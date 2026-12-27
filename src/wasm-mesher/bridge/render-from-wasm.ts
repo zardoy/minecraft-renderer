@@ -24,7 +24,7 @@ import type { ExportedWorldGeometry, ExportedSection } from '../../mesher-shared
 import type { MesherGeometryOutput } from '../../mesher-shared/shared'
 import { bakeLegacyVertexColors } from '../../lib/bakeLegacyLight'
 import { SECTION_HEIGHT } from '../../mesher-shared/shared'
-import type { World } from '../../mesher-shared/world'
+import type { MesherWorld as World } from '../../mesher-shared/world'
 import { resolveBlockPropertiesForMeshing } from '../../mesher-shared/blockPropertiesForMeshing'
 import { isSemiTransparentBlockName } from '../../mesher-shared/models'
 import { faceIsCulled } from '../../mesher-shared/faceOcclusion'

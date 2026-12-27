@@ -227,6 +227,12 @@ function passStringToWasm0(arg, malloc, realloc) {
     return ptr;
 }
 
+function takeFromExternrefTable0(idx) {
+    const value = wasm.__wbindgen_externrefs.get(idx);
+    wasm.__externref_table_dealloc(idx);
+    return value;
+}
+
 let cachedTextDecoder = new TextDecoder('utf-8', { ignoreBOM: true, fatal: true });
 cachedTextDecoder.decode();
 const MAX_SAFARI_DECODE_BYTES = 2146435072;
@@ -259,6 +265,14 @@ let WASM_VECTOR_LEN = 0;
 const JsLightEngineFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_jslightengine_free(ptr >>> 0, 1));
+
+const WorldSnapshotFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_worldsnapshot_free(ptr >>> 0, 1));
+
+const WorldStoreFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_worldstore_free(ptr >>> 0, 1));
 
 export class JsLightEngine {
     __destroy_into_raw() {
@@ -356,6 +370,264 @@ export class JsLightEngine {
     }
 }
 if (Symbol.dispose) JsLightEngine.prototype[Symbol.dispose] = JsLightEngine.prototype.free;
+
+/**
+ * One mesh job. The arrays are copies, reading a property twice copies twice.
+ */
+export class WorldSnapshot {
+    static __wrap(ptr) {
+        ptr = ptr >>> 0;
+        const obj = Object.create(WorldSnapshot.prototype);
+        obj.__wbg_ptr = ptr;
+        WorldSnapshotFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        WorldSnapshotFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_worldsnapshot_free(ptr, 0);
+    }
+    /**
+     * @returns {number}
+     */
+    get missingColumns() {
+        const ret = wasm.worldsnapshot_missingColumns(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @returns {number}
+     */
+    get missingSkyLight() {
+        const ret = wasm.worldsnapshot_missingSkyLight(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @returns {number}
+     */
+    get missingBlockLight() {
+        const ret = wasm.worldsnapshot_missingBlockLight(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * The same cells: block light in the low half, sky light in the high half.
+     * @returns {Uint8Array}
+     */
+    get light() {
+        const ret = wasm.worldsnapshot_light(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * 1, 64 or 256 entries, see `Snapshot::biomes`.
+     * @returns {Uint16Array}
+     */
+    get biomes() {
+        const ret = wasm.worldsnapshot_biomes(this.__wbg_ptr);
+        var v1 = getArrayU16FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 2, 2);
+        return v1;
+    }
+    /**
+     * 18³ block states, x + z * 18 + y * 324, starting one block before the section.
+     * @returns {Uint16Array}
+     */
+    get states() {
+        const ret = wasm.worldsnapshot_states(this.__wbg_ptr);
+        var v1 = getArrayU16FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 2, 2);
+        return v1;
+    }
+    /**
+     * @returns {number}
+     */
+    get revision() {
+        const ret = wasm.worldsnapshot_revision(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+}
+if (Symbol.dispose) WorldSnapshot.prototype[Symbol.dispose] = WorldSnapshot.prototype.free;
+
+export class WorldStore {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        WorldStoreFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_worldstore_free(ptr, 0);
+    }
+    /**
+     * @param {number} sx
+     * @param {number} sy
+     * @param {number} sz
+     * @returns {boolean}
+     */
+    takeDirty(sx, sy, sz) {
+        const ret = wasm.worldstore_takeDirty(this.__wbg_ptr, sx, sy, sz);
+        return ret !== 0;
+    }
+    /**
+     * All other sources: one entry per block, x + z * 16 + y * 256 from the bottom of the world.
+     * Empty light arrays: the light is not known.
+     * @param {number} cx
+     * @param {number} cz
+     * @param {Uint16Array} states
+     * @param {Uint8Array} biomes
+     * @param {Uint8Array} block_light
+     * @param {Uint8Array} sky_light
+     */
+    loadColumn(cx, cz, states, biomes, block_light, sky_light) {
+        const ptr0 = passArray16ToWasm0(states, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArray8ToWasm0(biomes, wasm.__wbindgen_malloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passArray8ToWasm0(block_light, wasm.__wbindgen_malloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ptr3 = passArray8ToWasm0(sky_light, wasm.__wbindgen_malloc);
+        const len3 = WASM_VECTOR_LEN;
+        const ret = wasm.worldstore_loadColumn(this.__wbg_ptr, cx, cz, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * @returns {number}
+     */
+    get memoryBytes() {
+        const ret = wasm.worldstore_memoryBytes(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @param {number} cx
+     * @param {number} cz
+     * @returns {boolean}
+     */
+    unloadColumn(cx, cz) {
+        const ret = wasm.worldstore_unloadColumn(this.__wbg_ptr, cx, cz);
+        return ret !== 0;
+    }
+    /**
+     * Sections whose surroundings changed since they were taken with `takeDirty`: sx, sy, sz, sx, ...
+     * @returns {Int32Array}
+     */
+    dirtySections() {
+        const ret = wasm.worldstore_dirtySections(this.__wbg_ptr);
+        var v1 = getArrayI32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
+     * 1.16 and 1.17: the raw `update_light` packet. False when the column is not loaded, the caller has to keep the packet then.
+     * @param {Uint8Array} packet
+     * @returns {boolean}
+     */
+    updateLightV17(packet) {
+        const ptr0 = passArray8ToWasm0(packet, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.worldstore_updateLightV17(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] !== 0;
+    }
+    /**
+     * 1.16 and 1.17: the section data of `map_chunk`. Light that is already known for the column is kept.
+     * @param {number} cx
+     * @param {number} cz
+     * @param {Uint8Array} chunk_data
+     * @param {Uint32Array} bit_map
+     * @param {number} block_bits
+     * @param {Int32Array | null} [biomes]
+     */
+    loadSectionsV16V17(cx, cz, chunk_data, bit_map, block_bits, biomes) {
+        const ptr0 = passArray8ToWasm0(chunk_data, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArray32ToWasm0(bit_map, wasm.__wbindgen_malloc);
+        const len1 = WASM_VECTOR_LEN;
+        var ptr2 = isLikeNone(biomes) ? 0 : passArray32ToWasm0(biomes, wasm.__wbindgen_malloc);
+        var len2 = WASM_VECTOR_LEN;
+        const ret = wasm.worldstore_loadSectionsV16V17(this.__wbg_ptr, cx, cz, ptr0, len0, ptr1, len1, block_bits, ptr2, len2);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * 1.18+: the raw `map_chunk` packet, light included. Returns the chunk coordinates.
+     * @param {Uint8Array} packet
+     * @param {number} protocol
+     * @param {number} block_bits
+     * @param {number} biome_bits
+     * @returns {Int32Array}
+     */
+    loadMapChunkV18Plus(packet, protocol, block_bits, biome_bits) {
+        const ptr0 = passArray8ToWasm0(packet, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.worldstore_loadMapChunkV18Plus(this.__wbg_ptr, ptr0, len0, protocol, block_bits, biome_bits);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v2 = getArrayI32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v2;
+    }
+    /**
+     * @param {number} world_min_y
+     * @param {number} world_height
+     * @param {boolean} has_sky_light
+     */
+    constructor(world_min_y, world_height, has_sky_light) {
+        const ret = wasm.worldstore_new(world_min_y, world_height, has_sky_light);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        this.__wbg_ptr = ret[0] >>> 0;
+        WorldStoreFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * 0 when the section is not loaded.
+     * @param {number} sx
+     * @param {number} sy
+     * @param {number} sz
+     * @returns {number}
+     */
+    revision(sx, sy, sz) {
+        const ret = wasm.worldstore_revision(this.__wbg_ptr, sx, sy, sz);
+        return ret >>> 0;
+    }
+    /**
+     * Section coordinates (blocks / 16). Undefined when the section is not loaded.
+     * @param {number} sx
+     * @param {number} sy
+     * @param {number} sz
+     * @returns {WorldSnapshot | undefined}
+     */
+    snapshot(sx, sy, sz) {
+        const ret = wasm.worldstore_snapshot(this.__wbg_ptr, sx, sy, sz);
+        return ret === 0 ? undefined : WorldSnapshot.__wrap(ret);
+    }
+    /**
+     * The state that was there, -1 when the place is not loaded.
+     * @param {number} x
+     * @param {number} y
+     * @param {number} z
+     * @param {number} state
+     * @returns {number}
+     */
+    setBlock(x, y, z, state) {
+        const ret = wasm.worldstore_setBlock(this.__wbg_ptr, x, y, z, state);
+        return ret;
+    }
+}
+if (Symbol.dispose) WorldStore.prototype[Symbol.dispose] = WorldStore.prototype.free;
 
 /**
  * Compute wireframe edge positions from a triangle mesh.
@@ -808,6 +1080,44 @@ export function generate_geometry_multi(section_x, section_y, section_z, section
 }
 
 /**
+ * Faces of a section from a snapshot, the same result type as `generate_geometry`.
+ * @param {number} sx
+ * @param {number} sy
+ * @param {number} sz
+ * @param {Uint16Array} states
+ * @param {Uint8Array} light
+ * @param {Uint16Array} invisible_blocks
+ * @param {Uint16Array} transparent_blocks
+ * @param {Uint16Array} no_ao_blocks
+ * @param {Uint16Array} cull_identical_blocks
+ * @param {Uint16Array} occluding_blocks
+ * @param {boolean} enable_lighting
+ * @param {boolean} smooth_lighting
+ * @returns {any}
+ */
+export function meshSnapshot(sx, sy, sz, states, light, invisible_blocks, transparent_blocks, no_ao_blocks, cull_identical_blocks, occluding_blocks, enable_lighting, smooth_lighting) {
+    const ptr0 = passArray16ToWasm0(states, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passArray8ToWasm0(light, wasm.__wbindgen_malloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passArray16ToWasm0(invisible_blocks, wasm.__wbindgen_malloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ptr3 = passArray16ToWasm0(transparent_blocks, wasm.__wbindgen_malloc);
+    const len3 = WASM_VECTOR_LEN;
+    const ptr4 = passArray16ToWasm0(no_ao_blocks, wasm.__wbindgen_malloc);
+    const len4 = WASM_VECTOR_LEN;
+    const ptr5 = passArray16ToWasm0(cull_identical_blocks, wasm.__wbindgen_malloc);
+    const len5 = WASM_VECTOR_LEN;
+    const ptr6 = passArray16ToWasm0(occluding_blocks, wasm.__wbindgen_malloc);
+    const len6 = WASM_VECTOR_LEN;
+    const ret = wasm.meshSnapshot(sx, sy, sz, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5, ptr6, len6, enable_lighting, smooth_lighting);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
  * Parse a 1.18+ Minecraft chunk dump (column.dump() output).
  *
  * Returns an object: { blockStates: Uint16Array, biomes: Uint8Array, bytesRead: number }.
@@ -1057,6 +1367,13 @@ function __wbg_get_imports() {
     imports.wbg.__wbg_Error_52673b7de5a0ca89 = function(arg0, arg1) {
         const ret = Error(getStringFromWasm0(arg0, arg1));
         return ret;
+    };
+    imports.wbg.__wbg_String_8f0eb39a4a4c2f66 = function(arg0, arg1) {
+        const ret = String(arg1);
+        const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        getDataViewMemory0().setInt32(arg0 + 4 * 1, len1, true);
+        getDataViewMemory0().setInt32(arg0 + 4 * 0, ptr1, true);
     };
     imports.wbg.__wbg___wbindgen_boolean_get_dea25b33882b895b = function(arg0) {
         const v = arg0;

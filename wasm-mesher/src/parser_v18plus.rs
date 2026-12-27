@@ -455,7 +455,7 @@ mod tests {
                 for index in 0..common::BLOCK_SECTION_VOLUME {
                     let at = s * common::BLOCK_SECTION_VOLUME + index;
                     let (x, z, y) = (index & 15, (index >> 4) & 15, index >> 8);
-                    let biome = section.biomes.get(x >> 2 | (z >> 2) << 2 | (y >> 2) << 4);
+                    let biome = section.biomes.at(x, y, z);
                     let block_light = section.block_light.as_ref().map_or(0, |light| light.get(index));
                     let sky_light = section.sky_light.as_ref().map_or(0, |light| light.get(index));
                     assert_eq!(
