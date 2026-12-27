@@ -175,7 +175,7 @@ export class DocumentRendererGPU {
     opts: DocumentRendererGPUOptions
   ) {
     this.gpuTimer = new GpuTimer(renderer)
-    this.effects = new BlockEffectsGPU(opts.atlasJson)
+    this.effects = new BlockEffectsGPU(opts.atlasJson, opts.atlas)
     const { limits } = support
     this.cutoutTiles = opts.cutoutTiles
     this.atlas = opts.atlas

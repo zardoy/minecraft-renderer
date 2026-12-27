@@ -159,6 +159,7 @@ export function applyRendererOptions(appViewer: AppViewer, o: RendererStorageOpt
   cfg.enableEntityLighting = o.entityLighting
   cfg.enableClientLight = clientLightUrlOverride() ?? o.clientLighting
   cfg.animatedTextures = o.animatedTextures
+  cfg.mipmapLevels = o.mipmapLevels
   applyStatsVisible(appViewer, o, ctx)
   applyFpsLimit(appViewer, o, ctx.windowFocused !== false)
   applyRenderResolution(appViewer, o)

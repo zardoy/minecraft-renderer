@@ -45,6 +45,8 @@ export const defaultWorldRendererConfig = {
    * `smooth` also blends frames of animations that request it (command blocks, magma...) like vanilla.
    */
   animatedTextures: 'smooth' as 'off' | 'basic' | 'smooth',
+  /** Smaller versions of block textures for far blocks, against flicker: 0 = off, 4 = down to one colour per block (WebGPU only). */
+  mipmapLevels: 4,
   addChunksBatchWaitTime: 200,
   _experimentalSmoothChunkLoading: true,
   _renderByChunks: false,
