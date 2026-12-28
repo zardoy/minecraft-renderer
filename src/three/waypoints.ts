@@ -44,8 +44,9 @@ export class WaypointsRenderer {
   /** Every frame: the scene moves with the camera, so a waypoint that skips one jumps. */
   private updateWaypoints() {
     const playerPos = this.worldRenderer.getCameraPosition()
-    // the sprites are placed in the scene, whose origin follows the player
-    const cameraInScene = new THREE.Vector3().setFromMatrixPosition(this.worldRenderer.camera.matrixWorld)
+    // the sprites are placed relative to the scene origin, so the camera has to be as well
+    const { sceneOrigin } = this.worldRenderer
+    const cameraInScene = new THREE.Vector3(sceneOrigin.toSceneX(playerPos.x), sceneOrigin.toSceneY(playerPos.y), sceneOrigin.toSceneZ(playerPos.z))
     const sizeVec = this.worldRenderer.renderer.getSize(new THREE.Vector2())
 
     for (const waypoint of this.waypoints.values()) {
@@ -57,11 +58,7 @@ export class WaypointsRenderer {
 
       if (visible) {
         // Update position
-        waypoint.sprite.setPosition(
-          this.worldRenderer.sceneOrigin.toSceneX(waypoint.x),
-          this.worldRenderer.sceneOrigin.toSceneY(waypoint.y),
-          this.worldRenderer.sceneOrigin.toSceneZ(waypoint.z)
-        )
+        waypoint.sprite.setPosition(sceneOrigin.toSceneX(waypoint.x), sceneOrigin.toSceneY(waypoint.y), sceneOrigin.toSceneZ(waypoint.z))
         waypoint.sprite.updateForCamera(cameraInScene, this.worldRenderer.camera, sizeVec.width, sizeVec.height)
       }
     }
