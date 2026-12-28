@@ -13,7 +13,11 @@ import {
   Loop,
   atomicAdd,
   cameraProjectionMatrix,
+  clamp,
   float,
+  floor,
+  fwidth,
+  hash,
   instanceIndex,
   int,
   length,
@@ -47,6 +51,13 @@ import { Beyond, MAX_TILES, RING_TILES, TILES_PER_LEVEL, TILE_CELLS, TOTAL_CELLS
 const WATER_DROP = 1 - 8 / 9
 /** Moves the far land back a little: where it lies in a real face (while a chunk fades in), the real one is in front. */
 const DEPTH_PUSH = 1 - 1 / 2048
+
+/** Corners and the feet of walls are shaded like those of real blocks up to here (blocks); farther away it is too small to see. */
+const CORNERS_UNTIL = 256
+/** How much brighter or darker the pixels, the 4 x 4 pixel spots and the cells get, so that near land does not look flat. */
+const GRAIN = { pixel: 0.1, spot: 0.07, cell: 0.04 }
+/** Water has less of it. */
+const WATER_GRAIN = 0.35
 
 const FACE = { up: 0, east: 2, west: 3, south: 4, north: 5 }
 
@@ -142,6 +153,24 @@ function sideBottom(res: FarLandResources, tile: Tile, x: any, z: any, face: any
     bottom.assign(node(max)(bottom, select(next.y.equal(uint(0)), surface.sub(VOID_WALL), height)))
   })
   return bottom
+}
+
+/** Whether the column at `x`, `z` (-1..16 in the tile) is higher than `surface`. Not known, so no, across a corner of the tile. */
+function isHigher(res: FarLandResources, tile: Tile, x: any, z: any, surface: any): any {
+  const tileX = node(x.shiftRight(int(4))).toVar()
+  const tileZ = node(z.shiftRight(int(4))).toVar()
+  const wrappedX = uint(x.bitAnd(int(15))).toVar()
+  const wrappedZ = uint(z.bitAnd(int(15))).toVar()
+  const direction = select(tileX.notEqual(int(0)), select(tileX.greaterThan(int(0)), uint(0), uint(1)), select(tileZ.greaterThan(int(0)), uint(2), uint(3)))
+  const along = node(select(tileX.notEqual(int(0)), wrappedZ, wrappedX)).shiftRight(uint(4).sub(tile.level))
+  const edge = tile.edges.shiftRight(node(direction).mul(uint(4)).add(along).mul(uint(2))).bitAnd(uint(3))
+  const inside = tileX.equal(int(0)).and(tileZ.equal(int(0)))
+  const known = node(select(inside, tile.mask.shiftRight(chunkInTile(tile.level, wrappedX, wrappedZ)).bitAnd(uint(1)), edge))
+    .notEqual(uint(0))
+    .and(tileX.equal(int(0)).or(tileZ.equal(int(0))))
+  const next = readCell(res, tile.level, tile.x.add(tileX), tile.z.add(tileZ), wrappedX, wrappedZ)
+  // half a block: water is a bit lower than its block
+  return node(select(known.and(next.y.notEqual(uint(0))).and(surfaceOf(next).greaterThan(surface.add(0.5))), float(1), float(0)))
 }
 
 /** The corner of a tile relative to the camera's section, in blocks. */
@@ -282,7 +311,25 @@ export function createFarLandCull(
   })().computeKernel([TILE_CELLS, 1, 1])
 }
 
-/** Lit like a full block without corner shading, with the same fog. One colour per face, so all but the fog is done per vertex. */
+/** Brightness of a corner, `open`: 0 (closed in) .. 3, as in the shader of the blocks. */
+const cornerShade = (open: any, block: CubeBlockUniforms): any => {
+  const ao = node(open).add(1).div(4)
+  return mix(ao.mul(0.8).add(0.2), ao, block.shadingTheme)
+}
+
+/** Around 0: one value per whole step of `place`, repeated after `wrap` + 1 of them; none where a step is smaller than a pixel of the screen. */
+const pixelNoise = (place: any, wrap: number, strength: number): any => {
+  const step = node(fwidth(place))
+  const visible = float(1).sub(smoothstep(0.4, 1, node(max)(step.x, step.y)))
+  const at = node(floor(place))
+  const id = uint(int(at.x).bitAnd(int(wrap))).add(uint(int(at.y).bitAnd(int(wrap))).mul(uint(wrap + 1)))
+  return node(hash(id))
+    .sub(0.5)
+    .mul(2 * strength)
+    .mul(visible)
+}
+
+/** Lit like a full block, with the same fog. The data has one colour per cell; near ones get shaded corners and a grain in the size of texture pixels. */
 export function createFarLandMaterial(res: FarLandResources, u: FarLandUniforms, block: CubeBlockUniforms, effects: BlockEffectsGPU): THREE.NodeMaterial {
   const material = new THREE.NodeMaterial()
   material.name = 'farLandNodeMaterial'
@@ -294,6 +341,10 @@ export function createFarLandMaterial(res: FarLandResources, u: FarLandUniforms,
   const visible = storageTyped(res.visible, 'uint', res.visible.count).toReadOnly()
   const vColor = vec3(0).toVar('vColor').toVarying()
   const vFogDepth = float(0).toVar('vFogDepth').toVarying()
+  /** Place on the face in blocks. */
+  const vPlace = vec2(0).toVar('vPlace').toVarying()
+  /** x: shading of the corners of a top, y: blocks above the foot of a wall, z: how much of the shading of walls and of the grain (less on water). */
+  const vDetail = vec3(1).toVar('vDetail').toVarying()
 
   material.vertexNode = Fn(() => {
     const listed = visible
@@ -330,9 +381,21 @@ export function createFarLandMaterial(res: FarLandResources, u: FarLandUniforms,
     const x = tileCorner(tile, 'x', block).add(int(place.x).add(edgeX).mul(size))
     const z = tileCorner(tile, 'z', block).add(int(place.z).add(edgeZ).mul(size))
     const y = surface.toVar()
-    If(isTop.not().and(second.equal(int(0))), () => {
-      y.assign(sideBottom(res, tile, place.x, place.z, face, surface, u))
+    const distance = length(vec2(float(x), float(z)).add(node(block.originDelta).xz).sub(node(block.cameraOriginFrac).xz)).toVar()
+    const near = float(1)
+      .sub(smoothstep(CORNERS_UNTIL * 0.7, CORNERS_UNTIL, distance))
+      .toVar()
+    const wall = float(1).toVar()
+    // the upper corners need the foot only for the shading there
+    If(isTop.not().and(second.equal(int(0)).or(near.greaterThan(0))), () => {
+      const bottom = node(sideBottom(res, tile, place.x, place.z, face, surface, u)).toVar()
+      wall.assign(select(second.equal(int(0)), float(0), surface.sub(bottom)))
+      If(second.equal(int(0)), () => {
+        y.assign(bottom)
+      })
     })
+    // from 1 on there is no shading
+    wall.addAssign(float(1).sub(near))
     const relativePos = vec3(float(x), relativeY(y, block), float(z)).add(block.originDelta).sub(block.cameraOriginFrac).toVar()
 
     const blockLight = float(cell.x.shiftRight(uint(24)).bitAnd(uint(15))).div(15)
@@ -342,7 +405,45 @@ export function createFarLandMaterial(res: FarLandResources, u: FarLandUniforms,
       float(cell.x.bitAnd(uint(255))),
       float(cell.x.shiftRight(uint(8)).bitAnd(uint(255))),
       float(cell.x.shiftRight(uint(16)).bitAnd(uint(255)))
-    ).div(255)
+    )
+      .div(255)
+      .toVar()
+    const water = float(cell.y.shiftRight(uint(WATER_BIT)).bitAnd(uint(1))).toVar()
+    const corners = float(1).toVar()
+    If(
+      isTop
+        .and(water.equal(0))
+        .and(tile.level.equal(uint(0)))
+        .and(distance.lessThan(float(CORNERS_UNTIL))),
+      () => {
+        const nextX = int(place.x)
+          .add(first.mul(int(2)).sub(int(1)))
+          .toVar()
+        const nextZ = int(place.z)
+          .add(second.mul(int(2)).sub(int(1)))
+          .toVar()
+        const sideA = isHigher(res, tile, nextX, int(place.z), surface).toVar()
+        const sideB = isHigher(res, tile, int(place.x), nextZ, surface).toVar()
+        const across = isHigher(res, tile, nextX, nextZ, surface).toVar()
+        // 0..3 as the mesher counts it for a block
+        const open = select(sideA.add(sideB).greaterThan(1.5), float(0), float(3).sub(sideA).sub(sideB).sub(across))
+        corners.assign(cornerShade(open, block))
+      }
+    )
+    vDetail.assign(vec3(mix(float(1), corners, near), wall, mix(float(1), float(WATER_GRAIN), water)))
+    // sides: along the wall and up
+    vPlace.assign(select(isTop, vec2(float(x), float(z)), vec2(select(eastWest, float(z), float(x)), relativeY(y, block))))
+    const cellId = uint(tile.x)
+      .mul(uint(73856093))
+      .bitXor(uint(tile.z).mul(uint(19349663)))
+      .bitXor(entry.shiftRight(uint(3)).bitAnd(uint(TILE_CELLS - 1)))
+    color.mulAssign(
+      node(hash(cellId))
+        .sub(0.5)
+        .mul(2 * GRAIN.cell)
+        .mul(float(1).sub(water))
+        .add(1)
+    )
     const lit = color.mul(sideShadingTsl(int(face), block.shadingTheme, block.cardinalLight)).mul(light)
     vColor.assign(effects.switches.colorGrading ? colorGrade(lit, effects.uniforms) : lit)
     vFogDepth.assign(fogDistanceTsl(relativePos, block.fogNear))
@@ -357,7 +458,13 @@ export function createFarLandMaterial(res: FarLandResources, u: FarLandUniforms,
   })()
 
   material.fragmentNode = Fn(() => {
-    const out = vec4(vColor, 1).toVar()
+    // at the foot of a wall like where two blocks meet
+    const foot = mix(cornerShade(float(1), block), float(1), clamp(node(vDetail).y, 0, 1))
+    const grain = pixelNoise(vPlace.mul(16), 15, GRAIN.pixel).add(pixelNoise(vPlace.mul(4), 63, GRAIN.spot))
+    const shade = node(vDetail)
+      .x.mul(mix(float(1), foot, node(vDetail).z))
+      .mul(node(grain).mul(node(vDetail).z).add(1))
+    const out = vec4(node(vColor).mul(shade), 1).toVar()
     If(block.fogEnabled.greaterThan(0.5), () => {
       out.rgb.assign(mix(out.rgb, block.fogColor, smoothstep(block.fogNear, block.fogFar, vFogDepth)))
     })
