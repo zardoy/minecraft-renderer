@@ -264,8 +264,8 @@ console.log(`GPU Memory: ${readable}`) // e.g., "45.32 MB"
 ## Performance Tips
 
 1. **Mesh workers**: Increase `mesherWorkers` on multi-core systems
-3. **Clip World**: Use `clipWorldBelowY` to reduce geometry for surface views
-4. **Disable Lighting**: Set `enableLighting: false` for faster meshing
+2. **Clip World**: Use `clipWorldBelowY` to reduce geometry for surface views
+3. **Disable Lighting**: Set `enableLighting: false` for faster meshing
 
 ## Development
 
