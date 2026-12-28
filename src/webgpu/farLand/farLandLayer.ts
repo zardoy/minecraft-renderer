@@ -26,6 +26,7 @@ type FarLandWorld = Pick<
   | 'worldRendererConfig'
   | 'cameraWorldPos'
   | 'finishedChunks'
+  | 'sectionsWaiting'
   | 'renderUpdateEmitter'
   | 'onWorldSwitched'
   | 'worldMinYRender'
@@ -38,7 +39,7 @@ type FarLandWorld = Pick<
 const COLUMNS_PER_FRAME = 64
 /** While land is arriving the tiles are picked again at most this often. */
 const ARRIVAL_PICK_MS = 100
-/** A finished chunk whose sections did not all get a mesh (an error in one of them) counts as shown after this long. */
+/** A finished chunk where some sections never get a mesh (an error in one of them) counts as shown when nothing came for this long. */
 const INCOMPLETE_CHUNK_MS = 3000
 /** Time constants of the fog moving out and in. */
 const FOG_OUT_SECONDS = 1.5
@@ -47,7 +48,7 @@ const FOG_IN_SECONDS = 0.4
 export class FarLandLayer {
   private source: FarLandSource | undefined
   private gpu: FarLandGPU | undefined
-  /** Real chunks ("x,z" in blocks) that are finished but maybe not on screen or still fading in, and since when (ms). */
+  /** Real chunks ("x,z" in blocks) that are finished but maybe not on screen or still fading in, and when something last came for them (ms). */
   private readonly arriving = new Map<string, number>()
   /** World y of the sections of each real chunk that got a mesh, empty or not. */
   private readonly meshed = new Map<string, Set<number>>()
@@ -101,6 +102,7 @@ export class FarLandLayer {
     const sections = this.meshed.get(key)
     if (sections) sections.add(Number(y))
     else this.meshed.set(key, new Set([Number(y)]))
+    if (this.arriving.has(key)) this.arriving.set(key, performance.now())
   }
 
   /** The blocks of a real chunk are gone. */
@@ -176,19 +178,27 @@ export class FarLandLayer {
 
   /**
    * Every section has its mesh and none is still fading in. `finishedChunks` alone is too early for a chunk that comes back: the mesher
-   * also answers "finished" to requests from before it had the blocks, and the mesh came up to 0.5 s later.
+   * also answers "finished" to requests from before it had the blocks, and on a busy computer the meshes come many seconds later.
    */
   private isCompletelyShown(key: string, since: number, now: number): boolean {
-    const { finishedChunks, documentRenderer, worldMinYRender, worldMaxYRender } = this.world
+    const { finishedChunks, sectionsWaiting, documentRenderer, worldMinYRender, worldMaxYRender } = this.world
     if (!finishedChunks[key]) return false
     const { fade } = documentRenderer
     const [x, z] = key.split(',')
     const done = fade.now(now) - fade.durationSec
     const meshed = this.meshed.get(key)
-    const waitForMeshes = now - since < INCOMPLETE_CHUNK_MS
+    let incomplete = false
     for (let y = worldMinYRender; y < worldMaxYRender; y += this.world.getSectionHeight()) {
-      if ((waitForMeshes && !meshed?.has(y)) || fade.startOf(`${x},${y},${z}`) > done) return false
+      if (fade.startOf(`${x},${y},${z}`) > done) return false
+      if (meshed?.has(y)) continue
+      // without any mesh there is nothing on screen, however long it takes
+      if (!meshed) return false
+      if (sectionsWaiting.has(`${x},${y},${z}`)) {
+        this.arriving.set(key, now)
+        return false
+      }
+      incomplete = true
     }
-    return true
+    return !incomplete || now - since >= INCOMPLETE_CHUNK_MS
   }
 }

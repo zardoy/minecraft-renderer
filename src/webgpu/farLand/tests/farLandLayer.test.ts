@@ -1,5 +1,5 @@
 import { EventEmitter } from 'events'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { SectionFadeGPU } from '../../sectionFadeGPU'
 import type { FarLandGPU } from '../farLandGPU'
@@ -7,7 +7,11 @@ import { FarLandLayer } from '../farLandLayer'
 import { FarLandTiles } from '../farLandTiles'
 import { MadeUpLand } from '../madeUpLand'
 
+afterEach(() => vi.restoreAllMocks())
+
 function setup(config: { farLandDistance: number; cardinalLight: string } = { farLandDistance: 20, cardinalLight: 'default' }) {
+  let now = performance.now()
+  vi.spyOn(performance, 'now').mockImplementation(() => now)
   const fade = new SectionFadeGPU()
   let gpu: FarLandGPU | undefined
   const world = {
@@ -21,6 +25,7 @@ function setup(config: { farLandDistance: number; cardinalLight: string } = { fa
     worldRendererConfig: config,
     cameraWorldPos: { x: 8, y: 70, z: 8 },
     finishedChunks: {} as Record<string, boolean>,
+    sectionsWaiting: new Map<string, number>(),
     renderUpdateEmitter: new EventEmitter(),
     onWorldSwitched: [] as Array<() => void>,
     worldMinYRender: 0,
@@ -39,7 +44,6 @@ function setup(config: { farLandDistance: number; cardinalLight: string } = { fa
     }
     return false
   }
-  let now = performance.now()
   /** The frames of this many milliseconds. */
   const run = (ms: number) => {
     for (const end = now + ms; now < end; now += 16) {
@@ -133,6 +137,30 @@ describe('FarLandLayer', () => {
     test.run(2000)
     expect(test.isDrawn(2, 3)).toBe(true)
     test.run(1500)
+    expect(test.isDrawn(2, 3)).toBe(false)
+  })
+
+  it('keeps a far chunk however long a busy mesher takes', () => {
+    const test = setup()
+    test.layer.setSource(new MadeUpLand(test.layer))
+    test.run(500)
+    test.finish('32,48', [])
+    test.run(20_000)
+    expect(test.isDrawn(2, 3)).toBe(true)
+    // the first mesh is there, the others are still being made
+    for (const y of [16, 32, 48]) test.world.sectionsWaiting.set(`32,${y},48`, 1)
+    test.finish('32,48', [0])
+    test.run(20_000)
+    expect(test.isDrawn(2, 3)).toBe(true)
+    test.world.sectionsWaiting.clear()
+    // nothing asked for, but they keep coming
+    for (const y of [16, 32]) {
+      test.finish('32,48', [y])
+      test.run(2500)
+      expect(test.isDrawn(2, 3)).toBe(true)
+    }
+    test.finish('32,48', [48])
+    test.run(50)
     expect(test.isDrawn(2, 3)).toBe(false)
   })
 
