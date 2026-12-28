@@ -7,8 +7,8 @@ import { DEFAULT_WATER_FOG_COLOR, getWaterFogEnd, waterFogColorToRgb } from './w
 export const DEFAULT_TEMPERATURE = 0.75
 
 /**
- * The planes ignore depth, so they paint over every solid object drawn before them. three orders those by material id,
- * i.e. by who was created first: without an order of their own they covered the block outline.
+ * The sky plane ignores depth, so it paints over every solid object drawn before it. three orders those by material id,
+ * i.e. by who was created first: without an order of its own it covered the block outline.
  */
 export const SKY_PLANE_RENDER_ORDER = -100
 
@@ -25,7 +25,6 @@ export class SkyboxRenderer {
   private texture: THREE.Texture | null = null
   private mesh: THREE.Mesh<THREE.SphereGeometry, THREE.MeshBasicMaterial> | null = null
   private skyMesh: THREE.Mesh | null = null
-  private voidMesh: THREE.Mesh | null = null
 
   // World state
   private worldTime = 0
@@ -171,6 +170,7 @@ export class SkyboxRenderer {
     this.updateSkyColors()
   }
 
+  /** Only the sky above: below the horizon the background shows, in the colour the land fades into. */
   private createGradientSky() {
     const size = 64
     const scale = 256 / size + 2
@@ -190,23 +190,6 @@ export class SkyboxRenderer {
       this.skyMesh = new THREE.Mesh(geometry, material)
       this.skyMesh.renderOrder = SKY_PLANE_RENDER_ORDER
       this.scene.add(this.skyMesh)
-    }
-
-    {
-      const geometry = new THREE.PlaneGeometry(size * scale * 2, size * scale * 2)
-      geometry.rotateX(-Math.PI / 2)
-      geometry.translate(0, -16, 0)
-
-      const material = new THREE.MeshBasicMaterial({
-        color: 0xff_ff_ff,
-        side: THREE.DoubleSide,
-        depthTest: false,
-        depthWrite: false // WebGL implies it, WebGPU would hide everything behind the plane
-      })
-
-      this.voidMesh = new THREE.Mesh(geometry, material)
-      this.voidMesh.renderOrder = SKY_PLANE_RENDER_ORDER
-      this.scene.add(this.voidMesh)
     }
 
     this.updateSkyColors()
@@ -339,12 +322,11 @@ export class SkyboxRenderer {
   }
 
   private updateSkyColors() {
-    if (!this.skyMesh || !this.voidMesh) return
+    if (!this.skyMesh) return
 
     // If default skybox is disabled, hide the skybox meshes
     if (!this.defaultSkybox) {
       this.skyMesh.visible = false
-      this.voidMesh.visible = false
       if (this.mesh) {
         this.mesh.visible = false
       }
@@ -355,7 +337,6 @@ export class SkyboxRenderer {
     const showImage = !!this.mesh && !this.inWater
     if (this.mesh) this.mesh.visible = showImage
     this.skyMesh.visible = !showImage
-    this.voidMesh.visible = !showImage
 
     // Update fog brightness with smooth transition
     this.prevFogBrightness = this.fogBrightness
@@ -369,9 +350,8 @@ export class SkyboxRenderer {
       const fogEnd = Math.min(getWaterFogEnd(this.underwaterSeconds, this.waterBreathing), this.viewDistance * 16 * this.distanceFactor)
       this.applyFog(fogColor, WATER_FOG_NEAR, fogEnd)
 
-      // Looking at the sky or void from below the surface shows the water fog colour.
+      // Looking at the sky from below the surface shows the water fog colour.
       ;(this.skyMesh.material as THREE.MeshBasicMaterial).color.copy(fogColor)
-      ;(this.voidMesh.material as THREE.MeshBasicMaterial).color.copy(fogColor)
       return
     }
 
@@ -400,9 +380,7 @@ export class SkyboxRenderer {
     this.applyFog(this.tempColor, AIR_FOG_NEAR, fogEnd * reach)
     // scaled around the camera like the fog: the sky looks the same
     this.skyMesh.scale.setScalar(reach)
-    this.voidMesh.scale.setScalar(reach)
     ;(this.skyMesh.material as THREE.MeshBasicMaterial).color.setRGB(skyColor.x, skyColor.y, skyColor.z)
-    ;(this.voidMesh.material as THREE.MeshBasicMaterial).color.setRGB(skyColor.x * 0.2 + 0.04, skyColor.y * 0.2 + 0.04, skyColor.z * 0.6 + 0.1)
   }
 
   private applyFog(color: THREE.Color, near: number, far: number) {
@@ -427,11 +405,6 @@ export class SkyboxRenderer {
       this.skyMesh.geometry.dispose()
       ;(this.skyMesh.material as THREE.Material).dispose()
       this.scene.remove(this.skyMesh)
-    }
-    if (this.voidMesh) {
-      this.voidMesh.geometry.dispose()
-      ;(this.voidMesh.material as THREE.Material).dispose()
-      this.scene.remove(this.voidMesh)
     }
   }
 }
