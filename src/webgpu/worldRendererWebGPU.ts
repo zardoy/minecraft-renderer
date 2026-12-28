@@ -58,6 +58,7 @@ import { createAtlasFrameWriter } from './atlasFrameWriter'
 import { PostProcessingGPU } from './postProcessingGPU'
 import type { ItemSpecificContextProperties } from '../playerState/types'
 import { DocumentRendererGPU, type FrameStats } from './documentRendererGPU'
+import { FarLandLayer } from './farLand/farLandLayer'
 import type { GlobalLegacyBufferGPU, LegacySectionGeometry } from './globalLegacyBufferGPU'
 
 type GeometryMessage = {
@@ -156,6 +157,10 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   readonly fireworks: FireworksManager
   /** Videos and images placed in the world. */
   readonly media: ThreeJsMedia
+  /** Coloured columns beyond the render distance (`farLandDistance`). */
+  readonly farLand: FarLandLayer
+  /** Behind the farthest land: hills in front of the sun hide it. */
+  readonly skyBodyScale = 30
   readonly ambientLight = new THREE.AmbientLight(0xcc_cc_cc, LEGACY_TO_PHYSICAL_LIGHT)
   readonly directionalLight = new THREE.DirectionalLight(0xff_ff_ff, 0.5 * LEGACY_TO_PHYSICAL_LIGHT)
   private skyLevel = 1
@@ -200,6 +205,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.cursorBlock = new CursorBlock(this, cursorLinesWebGPU)
     this.sectionBorders = new SectionBorders(this.scene, this.sceneOrigin)
     this.waypoints = new WaypointsRenderer(this)
+    this.farLand = new FarLandLayer(this)
     this.fireworks = new FireworksManager(this.scene, this.sceneOrigin, { look: createFireworkLookGPU() })
     this.entityLightController = new EntityLightController({
       getLight: (x, y, z) => this.rendererLightCache.getLight(x, y, z),
@@ -567,6 +573,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     else if (!wasOnScreen && fromBlockChange) fade.sectionShownWithoutFade(key)
     else if (!wasOnScreen) fade.sectionShown(key)
     if (this.worldRendererConfig.showChunkBorders) this.sectionBorders.set(key, onScreen)
+    this.farLand.realSectionMeshed(key)
   }
 
   removeColumn(x: number, z: number, opts?: { preserveClientLight?: boolean }): void {
@@ -579,6 +586,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
       this.sectionBorders.set(`${x},${y},${z}`, false)
     }
     this.documentRenderer.fade.columnForgotten(x, z)
+    this.farLand.realChunkRemoved(x, z)
     for (const key of [...this.pendingSectionUpdates.keys()]) {
       if (key.startsWith(`${x},`) && key.endsWith(`,${z}`)) this.dropPendingSection(key)
     }
@@ -588,6 +596,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     super.resetWorld()
     this.clearPendingSectionUpdates()
     this.sectionBorders?.clear()
+    this.farLand?.realChunksCleared()
     this.documentRenderer?.clearWorld()
   }
 
@@ -692,6 +701,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
       camera.updateProjectionMatrix()
     }
 
+    this.farLand.update(start, deltaTime)
     this.skyboxRenderer.update(this.getCameraPosition(), this.viewDistance, deltaTime)
     const fog = this.scene.fog as THREE.Fog | null
     if (fog) this.scene.fogNode ??= createSceneFogNode(fog)
@@ -770,6 +780,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.waypoints.clear()
     this.fireworks.clear()
     this.clearPendingSectionUpdates()
+    this.farLand.realChunksCleared()
     this.documentRenderer.clearWorld()
   }
 
@@ -787,6 +798,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.holdingBlockLeft.dispose()
     this.blockAnimations?.dispose()
     this.postProcessing.dispose()
+    this.farLand.dispose()
     super.destroy()
     this.documentRenderer.clearWorld()
   }

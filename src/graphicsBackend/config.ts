@@ -32,6 +32,11 @@ export const defaultWorldRendererConfig = {
    * is the same; `auto` does it while that saves more than it costs. Off by default until it is tested in Safari and on phones.
    */
   depthCulling: 'off' as 'auto' | 'on' | 'off',
+  /**
+   * WebGPU: chunks up to which land beyond the render distance is drawn as coloured columns (at most 62), 0 = off. Needs a source of
+   * that land, see `FarLandLayer`; not in the Nether.
+   */
+  farLandDistance: 0,
 
   // Performance settings
   wasmMesher: true,

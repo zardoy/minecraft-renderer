@@ -32,6 +32,7 @@ import { BlockEffectsGPU } from './blockEffectsGPU'
 import { SunShadowsGPU } from './sunShadowsGPU'
 import { SectionFadeGPU } from './sectionFadeGPU'
 import { wantsXrAdapter } from './xr/xrSource'
+import { FarLandGPU, type FarLandShared } from './farLand/farLandGPU'
 
 export type DocumentRendererGPUOptions = {
   canvas: HTMLCanvasElement | OffscreenCanvas
@@ -110,6 +111,8 @@ export class DocumentRendererGPU {
   private readonly fadePasses: Array<WorldPass<any>>
   readonly fade = new SectionFadeGPU()
   private fading = false
+  private farLand: FarLandGPU | undefined
+  private readonly farLandShared: FarLandShared
 
   /** Waving plants, colour grading, ...: what the block shaders do beyond lighting. */
   readonly effects: BlockEffectsGPU
@@ -226,6 +229,7 @@ export class DocumentRendererGPU {
         this.legacyPass
       )
     ]
+    this.farLandShared = { ...shared, blockUniforms: this.cubeUniforms, pyramid: this.depthPyramid }
     // the light only sees what casts: no water or glass
     this.sunShadows = new SunShadowsGPU(shared, effects, (casterShared, casterMatrix) => [
       new WorldPass('shadowCubesGPU', this.blocks, casterShared, cubeMaterial(false, { casterMatrix })),
@@ -339,6 +343,16 @@ export class DocumentRendererGPU {
     for (const pass of this.fadePasses) pass.mesh.visible = this.fading
   }
 
+  /** Land beyond the render distance. Its buffers exist only while it is on. */
+  setFarLand(on: boolean): FarLandGPU | undefined {
+    if (on) this.farLand ??= new FarLandGPU(this.farLandShared)
+    else {
+      this.farLand?.dispose()
+      this.farLand = undefined
+    }
+    return this.farLand
+  }
+
   setFog(color: THREE.Color | null, near = 1, far = 1000): void {
     for (const u of [this.cubeUniforms, this.legacyUniforms, this.blendUniforms]) {
       u.fogEnabled.value = color ? 1 : 0
@@ -359,6 +373,7 @@ export class DocumentRendererGPU {
 
     for (const pass of this.passes) pass.prepare()
     for (const pass of this.fadePasses) pass.prepare(false)
+    this.farLand?.prepare()
 
     // the camera sits in a container (yaw / pitch / roll) inside the scene: parents first
     camera.updateWorldMatrix(true, false)
@@ -373,6 +388,7 @@ export class DocumentRendererGPU {
     } else {
       for (const pass of this.passes) pass.cullAndFinalize(this.computeList)
       if (this.fading) for (const pass of this.fadePasses) pass.cullAndFinalize(this.computeList)
+      this.farLand?.addCull(this.computeList, false)
       runCompute(this.renderer, this.computeList)
       this.gpuTimer.enter('world')
       this.renderer.render(this.scene, camera)
@@ -419,6 +435,7 @@ export class DocumentRendererGPU {
     this.depthPyramid.build()
     for (const pass of passes) pass.cullRest(this.computeList)
     if (this.fading) for (const pass of this.fadePasses) pass.cullRest(this.computeList)
+    this.farLand?.addCull(this.computeList, true)
     runCompute(renderer, this.computeList)
 
     for (const object of objects) object.visible = !isSky(object)
@@ -463,7 +480,7 @@ export class DocumentRendererGPU {
 
   /** GPU bytes held by the world streams. */
   get gpuBytes(): number {
-    return this.streams.reduce((sum, stream) => sum + stream.gpuBytes, 0)
+    return this.streams.reduce((sum, stream) => sum + stream.gpuBytes, this.farLand?.gpuBytes ?? 0)
   }
 
   /** Drops all world geometry (world switch, reconnect). */
@@ -481,6 +498,7 @@ export class DocumentRendererGPU {
     if (this.disposed) return
     this.disposed = true
     this.sunShadows.dispose()
+    this.setFarLand(false)
     for (const pass of [...this.fadePasses, ...this.passes]) pass.dispose()
     for (const stream of this.streams) stream.dispose()
     this.fade.dispose(this.renderer)
