@@ -26,9 +26,8 @@ afterEach(() => {
 })
 
 const PAGE = {
-  'mesher-worker-code': 'legacy()',
   'mesherWasm-worker-code': 'wasmMesher()',
-  'lightOwnerWorker-worker-code': 'light()',
+  'worldWorker-worker-code': 'world()',
   'mesher-wasm': '"AGFzbQ=="'
 }
 
@@ -59,20 +58,18 @@ describe('inlined workers', () => {
     const renderWorker = await loadThread()
     expect(renderWorker.receiveInlinedWorkers({ type: 'mcData' })).toBe(false)
     expect(renderWorker.receiveInlinedWorkers(worker.postMessage.mock.calls[0]![0])).toBe(true)
-    for (const [name, code] of Object.entries({ 'mesher.js': 'legacy()', 'mesherWasm.js': 'wasmMesher()', 'lightOwnerWorker.js': 'light()' })) {
+    for (const [name, code] of Object.entries({ 'mesherWasm.js': 'wasmMesher()', 'worldWorker.js': 'world()' })) {
       expect(renderWorker.inlinedWorkerUrl(name)).toMatch(/^blob:/)
       expect((await created.at(-1)!.text()).split('\n').at(-1)).toBe(code)
     }
   })
 
-  it('falls back to the legacy mesher for meshers only; a script that is missing says so when it starts', async () => {
-    stubPage({ 'mesher-worker-code': 'legacy()' })
+  it('a script that is missing says so when it starts', async () => {
+    stubPage({ 'worldWorker-worker-code': 'world()' })
     const { inlinedWorkerUrl, isWorkerInlined } = await loadThread()
-    inlinedWorkerUrl('mesherWasm.js')
-    expect(await created[0]!.text()).toBe('legacy()')
     inlinedWorkerUrl('webgpuWorker.js')
-    expect(await created[1]!.text()).toBe('throw new Error("webgpuWorker.js is not inlined in this single file build")')
+    expect(await created[0]!.text()).toBe('throw new Error("webgpuWorker.js is not inlined in this single file build")')
     expect(isWorkerInlined('webgpuWorker.js')).toBe(false)
-    expect(isWorkerInlined('mesher.js')).toBe(true)
+    expect(isWorkerInlined('worldWorker.js')).toBe(true)
   })
 })

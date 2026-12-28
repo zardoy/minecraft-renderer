@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import type { GraphicsBackend, GraphicsBackendLoader, GraphicsInitOptions } from '../graphicsBackend'
 import { useWorkerProxy, deepPrepareForTransfer, findProblemTransfer } from '../lib/workerProxy'
-import { meshersSendMcDataAwait } from '../lib/worldrendererCommon'
+import { sendMcDataToRenderWorker } from '../lib/worldrendererCommon'
 import { handInlinedWorkers } from '../lib/inlinedWorkers'
 import { dynamicMcDataFiles } from '../lib/buildSharedConfig.mjs'
 import { addNewStat, MC_RENDERER_DEBUG_OVERLAY_CLASS, removeStat } from '../lib/ui/newStats'
@@ -100,7 +100,7 @@ export const createOffThreadBackend = (initOptions: GraphicsInitOptions, spec: O
           items: 'itemsArray',
           entities: 'entitiesArray'
         }
-        await meshersSendMcDataAwait([worker], MENU_BACKGROUND_MC_VERSION, workerThreeSendData, mcData)
+        await sendMcDataToRenderWorker(worker, MENU_BACKGROUND_MC_VERSION, workerThreeSendData, mcData)
       }
       const prepared = deepPrepareForTransfer(menuBackgroundStartOptions ?? {}, worker)
       try {
@@ -117,7 +117,7 @@ export const createOffThreadBackend = (initOptions: GraphicsInitOptions, spec: O
       workerSideChannel.onMessage = (data: any) => {
         if (data?.type === 'reloadLoadedChunks') {
           void worldView.reloadLoadedChunks().catch(err => {
-            console.error('[Renderer] Failed to reload chunks after mesher reconfigure:', err)
+            console.error('[Renderer] Failed to reload chunks:', err)
           })
         }
       }
@@ -127,7 +127,7 @@ export const createOffThreadBackend = (initOptions: GraphicsInitOptions, spec: O
         items: 'itemsArray',
         entities: 'entitiesArray'
       }
-      await meshersSendMcDataAwait([worker], options.version, workerThreeSendData, options.resourcesManager.currentResources.mcData)
+      await sendMcDataToRenderWorker(worker, options.version, workerThreeSendData, options.resourcesManager.currentResources.mcData)
       console.log('mc data sent to three worker')
 
       options.inWorldRenderingConfig['__syncToWorker'] = true

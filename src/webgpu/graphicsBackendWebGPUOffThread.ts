@@ -6,8 +6,7 @@
  */
 
 import type { GraphicsBackend, GraphicsBackendLoader, GraphicsInitOptions } from '../graphicsBackend'
-import { isWorkerInlined } from '../lib/inlinedWorkers'
-import { initMesherWorker } from '../lib/worldrendererCommon'
+import { isWorkerInlined, startWorker } from '../lib/inlinedWorkers'
 import { createOffThreadBackend } from '../three/graphicsBackendOffThread'
 import { detectWebGpuSupport } from './capabilities'
 import { createOverlayReader } from './overlayReader'
@@ -36,7 +35,11 @@ const createGraphicsBackendWebGPUOffThread: GraphicsBackendLoader = async (initO
   const { backend, worker, proxy, initResult } = createOffThreadBackend(initOptions, {
     id: 'webgpu-off-thread',
     displayName: 'WebGPU Offscreen',
-    startWorker: onMessage => initMesherWorker(onMessage, WORKER_SCRIPT)
+    startWorker(onMessage) {
+      const worker = startWorker(WORKER_SCRIPT)
+      worker.onmessage = ({ data }) => onMessage(data)
+      return worker
+    }
   })
 
   // a missing worker script (the app did not copy it) only shows as an error event; WebGPU can also be missing in workers alone

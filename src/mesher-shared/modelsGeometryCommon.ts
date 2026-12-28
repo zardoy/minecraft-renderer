@@ -1,4 +1,7 @@
-import { BlockModelPartsResolved } from './world'
+import type { WorldBlockProvider } from 'mc-assets/dist/worldBlockProvider'
+
+/** What is drawn for a block: parts, each with one or more variants to choose from. */
+export type BlockModelPartsResolved = ReturnType<WorldBlockProvider['getAllResolvedModels0_1']>
 
 export type BlockElement = NonNullable<BlockModelPartsResolved[0][0]['elements']>[0]
 

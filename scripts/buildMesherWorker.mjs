@@ -68,20 +68,17 @@ let wasmPlugin = {
 }
 
 const buildOptions = createWorkerBuildOptions({
-  entryPoint: path.join(rootDir, './src/wasm-mesher/worker/mesherWasm.ts'),
+  entryPoint: path.join(rootDir, './src/world-mesher/meshWorker.ts'),
   bundleMcData: mesherMcData,
   versionAgnosticMcData: true,
   watch,
   esbuildOptions: {
     outfile: undefined,
     outdir: path.join(rootDir, './dist'),
-    // Flatten output paths so worker bundles land at dist/mesherWasm.js (web-client contract)
-    // instead of dist/wasm-mesher/worker/mesherWasm.js.
-    entryNames: '[name]',
+    // the names the client copies next to its page (`MESHER_DIST_FILES`)
     entryPoints: [
-      path.join(rootDir, './src/wasm-mesher/worker/mesherWasm.ts'),
-      path.join(rootDir, './src/mesher-legacy/mesher.ts'),
-      path.join(rootDir, './src/lighting/owner/lightOwnerWorker.ts')
+      { in: path.join(rootDir, './src/world-mesher/meshWorker.ts'), out: 'mesherWasm' },
+      { in: path.join(rootDir, './src/world-mesher/worldWorker.ts'), out: 'worldWorker' }
     ],
     plugins: [wasmPlugin]
   }

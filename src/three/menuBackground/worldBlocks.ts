@@ -95,7 +95,7 @@ export class WorldBlocksMenuBackground implements MenuBackgroundView {
       this._camera = this.worldRenderer.camera
     }
 
-    void worldView.init(initPos)
+    await worldView.init(initPos)
     await this.worldRenderer.waitForChunksToRender()
     if (this.abortSignal.aborted) return
 

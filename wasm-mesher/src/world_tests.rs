@@ -1,8 +1,8 @@
 //! The whole life of a world at random, and the promises of world.rs one by one.
 
 use super::*;
-use crate::chunk_parser_common::BLOCK_SECTION_VOLUME;
-use crate::column_store::{Blocks, Channel};
+use crate::column_store::BLOCK_SECTION_VOLUME;
+use crate::column_store::{Blocks, Channel, Light};
 use std::collections::BTreeMap;
 
 struct Random(u64);
@@ -52,6 +52,13 @@ fn random_blocks(random: &mut Random) -> Vec<u16> {
             _ => AIR,
         })
         .collect()
+}
+
+/// Index of a place in the world in the arrays of a snapshot.
+fn cell_in(snapshot: &Snapshot, x: i32, y: i32, z: i32) -> usize {
+    let (sx, sy, sz) = snapshot.key;
+    let local = |world: i32, section: i32| usize::try_from(world - section * 16 + 1).unwrap();
+    local(x, sx) + local(z, sz) * 18 + local(y, sy) * 324
 }
 
 /// The page: keeps the newest result per section and forgets unloaded columns.
@@ -258,9 +265,8 @@ fn a_block_of_the_player_comes_before_everything_else_with_its_light() {
     assert_eq!(world.set_block(3, y, 40, FLOWER, false), Some(AIR));
     let job = world.next_job(now + 1000.0).unwrap().snapshot;
     assert_eq!(job.key, (0, 2, 0));
-    let view = crate::column_store::SnapshotView::new(&job);
-    use crate::chunk::BlockView;
-    assert_eq!((view.get_block_state(3, y, 3), view.get_block_light(3, y, 3), view.get_block_light(5, y, 3)), (TORCH, 14, 12));
+    let light = |x| job.light[cell_in(&job, x, y, 3)] & 15;
+    assert_eq!((job.states[cell_in(&job, 3, y, 3)], light(3), light(5)), (TORCH, 14, 12));
 }
 
 /// All jobs and empty sections of the next group, in the order they are given out.
@@ -305,16 +311,15 @@ fn sections_that_changed_together_are_one_group() {
     }
     assert_ne!(job.group.id, first.id);
     assert!(jobs.iter().any(|job| job.key == (1, 1, 1)), "the section that lost its last block belongs to the group");
-    use crate::chunk::BlockView;
     let sees_block = |job: &&Snapshot| job.key.1 == 0 && (0..=1).contains(&job.key.0) && (0..=1).contains(&job.key.2);
     assert_eq!(jobs.iter().filter(sees_block).count(), 4);
     for job in jobs.iter().filter(sees_block) {
-        assert_eq!(crate::column_store::SnapshotView::new(job).get_block_state(16, 15, 16), STONE);
+        assert_eq!(job.states[cell_in(job, 16, 15, 16)], STONE);
     }
     let (second, later, _) = next_group(&mut world);
     assert_ne!(second.id, job.group.id);
     let changed = later.iter().find(|job| job.key == (1, 0, 1)).unwrap();
-    assert_eq!(crate::column_store::SnapshotView::new(changed).get_block_state(17, 15, 17), AIR);
+    assert_eq!(changed.states[cell_in(changed, 17, 15, 17)], AIR);
 }
 
 #[test]
@@ -350,17 +355,17 @@ fn server_light(block: u8, sky: u8) -> ServerLight {
     ServerLight { block: vec![Some(Light::Uniform(block)); SECTIONS], sky: vec![Some(Light::Uniform(sky)); SECTIONS], sky_above: None }
 }
 
+/// Before 1.18 the light has its own packet. The page sends the whole column again when it is there.
 #[test]
-fn light_packets_may_come_before_or_after_the_column_or_never() {
+fn light_may_come_later_than_the_blocks_or_never() {
     let mut world = world(|options| options.light_has_own_packets = true);
     let stone = || sections_of(&vec![STONE; HEIGHT * 256]);
-    world.server_light((0, 0), server_light(3, 4), 0.0);
-    world.load_column((0, 0), stone(), None, 0.0);
+    world.load_column((0, 0), stone(), Some(server_light(3, 4)), 0.0);
     world.load_column((1, 0), stone(), None, 0.0);
     world.load_column((2, 0), stone(), None, 0.0);
     let light = |world: &World, x: i32| (world.store().light(x, 5, 5, Channel::Block), world.store().light(x, 5, 5, Channel::Sky));
     assert_eq!((light(&world, 5), light(&world, 21)), ((Some(3), Some(4)), (None, None)));
-    world.server_light((1, 0), server_light(5, 6), 10.0);
+    world.load_column((1, 0), stone(), Some(server_light(5, 6)), 10.0);
     assert_eq!(light(&world, 21), (Some(5), Some(6)));
     let Work::WaitUntil(time) = world.work(20.0) else { panic!("the last column has to wait for its light") };
     assert!(time <= 2000.0);
@@ -368,13 +373,12 @@ fn light_packets_may_come_before_or_after_the_column_or_never() {
     while world.work(2000.0) == Work::Done {}
     assert_eq!((light(&world, 37), world.stats.light_gave_up), ((Some(0), Some(0)), 1));
     // late, but better than ours
-    world.server_light((2, 0), server_light(7, 8), 2100.0);
+    world.load_column((2, 0), stone(), Some(server_light(7, 8)), 2100.0);
     assert_eq!(light(&world, 37), (Some(7), Some(8)));
-    // a later packet only changes what it mentions
-    let mut part = server_light(9, 9);
-    (part.block[0], part.sky[1]) = (None, None);
-    world.server_light((2, 0), part, 2200.0);
-    assert_eq!((light(&world, 37), world.store().light(37, 20, 5, Channel::Sky)), ((Some(7), Some(9)), Some(8)));
+    // only the blocks once more: what the server said about the light still counts
+    world.load_column((2, 0), stone(), None, 2200.0);
+    while world.work(9000.0) == Work::Done {}
+    assert_eq!((light(&world, 37), world.stats.light_gave_up), ((Some(7), Some(8)), 1));
 }
 
 #[test]

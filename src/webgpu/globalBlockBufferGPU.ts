@@ -16,7 +16,7 @@
  */
 
 import * as THREE from 'three/webgpu'
-import { WORD0 } from '../three/shaders/cubeBlockShader'
+import { WORD0 } from '../mesher-shared/shaderCubeFormat'
 import { DirtyRanges } from './dirtyRanges'
 import { GpuStorage, type GpuStorageHost } from './gpuStorage'
 

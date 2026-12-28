@@ -3,7 +3,7 @@
  * shader that never discards (see `CubeBlockMaterialOptions.cutout`).
  */
 
-import { WORD2 } from '../three/shaders/cubeBlockShader'
+import { WORD2 } from '../mesher-shared/shaderCubeFormat'
 import { WORDS_PER_FACE } from './globalBlockBufferGPU'
 
 const TILE = 16

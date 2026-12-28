@@ -214,6 +214,5 @@ export class RainModule implements RendererModuleController {
 export const rainManifest: RendererModuleManifest<ModuleHost> = {
   id: 'rain',
   controller: RainModule,
-  enabledDefault: false,
-  requiresHeightmap: true
+  enabledDefault: false
 }

@@ -17,12 +17,7 @@ impl Random {
 const AIR: u16 = 0;
 const STONE: u16 = 1;
 const TORCH: u16 = 2;
-const WATER: u16 = 3;
-const SLAB_BOTTOM: u16 = 4;
-const SLAB_TOP: u16 = 5;
-const STAIRS: u16 = 6;
 const GLOWSTONE: u16 = 7;
-const TINTED: u16 = 8;
 const CANDLE: u16 = 9;
 const STATES: usize = 10;
 
@@ -218,7 +213,7 @@ fn an_edit_that_changes_no_light_only_touches_the_sections_that_see_the_block() 
         }
     }
     let take = |store: &mut ColumnStore| {
-        let mut dirty: Vec<_> = store.dirty_sections().collect();
+        let mut dirty = store.dirty_sections();
         dirty.sort_unstable();
         dirty.iter().for_each(|&key| assert!(store.take_dirty(key)));
         dirty

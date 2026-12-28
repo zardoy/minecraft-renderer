@@ -3,8 +3,10 @@ import { readFileSync } from 'node:fs'
 import { gunzipSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
+import Chunks from 'prismarine-chunk'
 import MinecraftData from 'minecraft-data'
 import { buildLightTables, type LightBlockData } from '../../lighting/tables/lightTablesRuntime'
+import { packColumn } from '../../world-mesher/packColumn'
 
 // 5x5 chunks as a 1.17.1 server sent them. The light we calculate from the blocks alone has to be the light of the server.
 
@@ -13,7 +15,8 @@ const SIZE = 5
 const HEIGHT = 256
 const here = dirname(fileURLToPath(import.meta.url))
 
-type RecordedColumn = { x: number; z: number; bitMap: Uint32Array; blocks: Uint8Array; lightPacket: Uint8Array }
+type Long = [high: number, low: number]
+type RecordedColumn = { x: number; z: number; bitMap: Long[]; blocks: Buffer; lightPacket: Buffer }
 
 const readFixture = (): RecordedColumn[] => {
   const bytes = gunzipSync(readFileSync(join(here, '../../../chunk-packet-fixtures/server-light-1.17.1.bin.gz')))
@@ -21,19 +24,45 @@ const readFixture = (): RecordedColumn[] => {
   const int = () => bytes.readInt32LE((at += 4) - 4)
   const block = () => {
     const length = int()
-    return Uint8Array.from(bytes.subarray(at, (at += length)))
+    return bytes.subarray(at, (at += length))
   }
   return Array.from({ length: int() }, () => {
     const [x, z] = [int(), int()]
-    const bitMap = Uint32Array.from({ length: int() }, int)
+    const bitMap = Array.from({ length: int() / 2 }, (): Long => {
+      const low = int()
+      return [int(), low]
+    })
     return { x, z, bitMap, blocks: block(), lightPacket: block() }
   })
+}
+
+/** Arguments for `loadParsedLight` from the raw `update_light` packet. */
+const readLightPacket = (packet: Buffer) => {
+  let at = 0
+  const varInt = () => {
+    let value = 0
+    for (let shift = 0; ; shift += 7) {
+      const byte = packet[at++]!
+      value |= (byte & 127) << shift
+      if (byte < 128) return value
+    }
+  }
+  const mask = () => Array.from({ length: varInt() }, (): Long => [packet.readInt32BE((at += 8) - 8), packet.readInt32BE(at - 4)])
+  const sections = () =>
+    Array.from({ length: varInt() }, () => {
+      const length = varInt()
+      return packet.subarray(at, (at += length))
+    })
+  for (const _ of ['packet id', 'x', 'z']) varInt()
+  at++ // trust edges
+  const [sky, block, emptySky, emptyBlock] = [mask(), mask(), mask(), mask()]
+  return [sections(), sections(), sky, block, emptySky, emptyBlock]
 }
 
 describe('light calculated from the blocks', () => {
   it('is the light of the server', async () => {
     const wasm = await import('../runtime-build/wasm_mesher.js')
-    wasm.initSync(readFileSync(join(here, '../runtime-build/wasm_mesher_bg.wasm')))
+    wasm.initSync({ module: readFileSync(join(here, '../runtime-build/wasm_mesher_bg.wasm')) })
     const mcData = MinecraftData(VERSION)
     const { emission, opacity, faces } = buildLightTables(VERSION, mcData.blocksArray as unknown as LightBlockData[])
     const none = new Uint8Array()
@@ -42,10 +71,13 @@ describe('light calculated from the blocks', () => {
     const server = new wasm.WasmWorld(0, HEIGHT, true, true, true, none, none, new Uint32Array(), new Uint16Array())
     const columns = readFixture()
     expect(columns).toHaveLength(SIZE * SIZE)
+    const Chunk = Chunks(VERSION) as any
     for (const { x, z, bitMap, blocks, lightPacket } of columns) {
-      calculated.loadSectionsV16V17(x, z, blocks, bitMap, 15, undefined, 0)
-      server.loadSectionsV16V17(x, z, blocks, bitMap, 15, undefined, 0)
-      server.lightPacketV17(lightPacket, 0)
+      const column = new Chunk({ minY: 0, worldHeight: HEIGHT })
+      column.load(blocks, bitMap)
+      calculated.loadColumn(x, z, packColumn(column, 0, HEIGHT), 0)
+      column.loadParsedLight(...readLightPacket(lightPacket))
+      server.loadColumn(x, z, packColumn(column, 0, HEIGHT), 0)
     }
     for (const world of [calculated, server]) {
       world.setCamera(40, 64, 40, 8)

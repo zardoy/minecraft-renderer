@@ -67,8 +67,8 @@ export const VI_FLIPPED: readonly number[] = [0, 3, 2, 0, 1, 3]
 export type FaceUvTerm = 'u' | '1-u' | 'v' | '1-v'
 
 /**
- * Canonical tile-local UV per face for su>0, sv>0. Matches legacy elemFaces
- * (+ implicit +180° on down; see render-from-wasm.ts `r += 180`).
+ * Canonical tile-local UV per face for su>0, sv>0. The same as
+ * the faces of an unrotated full cube model get (cubeFaceUv.test.ts).
  * Index = faceId: UP, DOWN, EAST, WEST, SOUTH, NORTH.
  */
 export const FACE_UV_TERMS: ReadonlyArray<readonly [FaceUvTerm, FaceUvTerm]> = [

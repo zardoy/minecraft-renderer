@@ -15,7 +15,7 @@
 
 import type { PlaygroundContext, PlaygroundModule } from '../types'
 import type { GlobalBlockBufferGPU } from '../../../webgpu/globalBlockBufferGPU'
-import { WORD0, WORD2, WORD3 } from '../../../three/shaders/cubeBlockShader'
+import { WORD0, WORD2, WORD3 } from '../../../mesher-shared/shaderCubeFormat'
 
 export type StressScenario = 'grow' | 'churn' | 'sustained'
 

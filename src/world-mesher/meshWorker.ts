@@ -1,4 +1,4 @@
-import type { MeshJob, MeshToPage, MeshToWorld, PageToMesh } from './messages'
+import { answerPing, type MeshJob, type MeshToPage, type MeshToWorld, type PageToMesh } from './messages'
 import { describeError, isPanic, loadWasm } from './loadWasm'
 import { SectionMesher, transferablesOf } from './sectionMesher'
 
@@ -46,7 +46,7 @@ const useSetup = async (message: Extract<PageToMesh, { type: 'setup' }>) => {
   toWorld({ type: 'ready', setup })
 }
 
-const handleMessage = async (message: PageToMesh | { type: 'mc-web-ping'; t?: number }) => {
+const handleMessage = async (message: PageToMesh) => {
   switch (message.type) {
     case 'world':
       world?.close()
@@ -57,13 +57,10 @@ const handleMessage = async (message: PageToMesh | { type: 'mc-web-ping'; t?: nu
     case 'setup':
       await useSetup(message)
       break
-    case 'mc-web-ping':
-      // `preloadMesherWorkerScript` checks that the script can run
-      scope.postMessage({ type: 'mc-web-pong', workerIndex: 0, t: message.t, recvAt: performance.now() })
-      break
   }
 }
 
 scope.onmessage = ({ data }: MessageEvent) => {
+  if (answerPing(scope, data)) return
   handleMessage(data).catch(error => toPage({ type: 'broken', message: describeError(error) }))
 }

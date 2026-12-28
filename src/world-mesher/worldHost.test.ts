@@ -138,7 +138,7 @@ class Game {
 
 const summary = (geometry: MesherGeometryOutput | 'empty') => {
   // no triangles: the same on the screen, whether it was meshed or not
-  if (geometry === 'empty' || geometry.indicesCount === 0) return 'nothing'
+  if (geometry === 'empty' || (geometry.indices.length === 0 && !geometry.blend)) return 'nothing'
   const { positions, colors, skyLights, blockLights, uvs, indices, blend, visibilitySet } = geometry
   return JSON.stringify([positions, colors, skyLights, blockLights, uvs, indices, blend ?? {}].map(part => Object.values(part)).concat([[visibilitySet]]))
 }
@@ -150,6 +150,22 @@ describe('WorldHost', () => {
   afterEach(() => {
     vi.useRealTimers()
     vi.restoreAllMocks()
+  })
+
+  it('tells the page when all work is done, however short the last piece was', () => {
+    const game = new Game()
+    game.load(0, 0, randomBlocks(makeRandom(1)))
+    game.finish()
+    game.host.handle({ type: 'blocks', blocks: Int32Array.of(3, 5, 3, states.stone!) })
+    game.finish()
+    const stats = game.news.flatMap(message => (message.type === 'stats' ? [message.stats] : []))
+    expect(stats.at(-1)).toMatchObject({ columns: 1, waiting: 0, running: 0 })
+    expect(stats.at(-1)).toEqual(game.host.stats())
+    // and nothing to do means nothing to say
+    game.news.length = 0
+    game.wait(5000)
+    game.finish()
+    expect(game.news).toEqual([])
   })
 
   it.each([1, 2, 3, 4, 5, 6])('in the end the screen shows what the final world gives when it is loaded at once, seed %i', seed => {
@@ -298,12 +314,12 @@ describe('WorldHost', () => {
     expect([heightmap!.cx, heightmap!.cz, heightmap!.heightmap[1 + 3 * 16], heightmap!.heightmap[2 + 3 * 16]]).toEqual([1, 0, 40, 15])
   })
 
-  it('gives custom models only to jobs near them and meshes their section again', () => {
+  it('gives custom models only to jobs in their chunk and meshes their section again', () => {
     const game = loadedGame()
     game.host.handle({ type: 'customModels', cx: 0, cz: 0, sy: 0, models: { '1,15,1': 'gold_block' } })
     game.host.run(10)
     const jobs = game.ports.flatMap(port => port.sent) as MeshJob[]
-    expect(jobs.map(job => [job.snapshot.sx, job.snapshot.sy, job.snapshot.sz, job.customModels])).toEqual([[0, 0, 0, [['0,0', { '1,15,1': 'gold_block' }]]]])
+    expect(jobs.map(job => [job.snapshot.sx, job.snapshot.sy, job.snapshot.sz, job.customModels])).toEqual([[0, 0, 0, { '1,15,1': 'gold_block' }]])
     game.finish()
     game.host.handle({ type: 'blocks', blocks: Int32Array.from([40, 3, 40, 0]) })
     game.host.run(10)

@@ -2,7 +2,7 @@ import * as THREE from 'three'
 import * as nbt from 'prismarine-nbt'
 import { Vec3 } from 'vec3'
 import { MesherGeometryOutput } from '../mesher-shared/shared'
-import { getShaderCubeResources } from '../wasm-mesher/bridge/shaderCubeBridge'
+import { getTintPaletteTexture } from './shaders/tintPalette'
 import {
   createCubeBlockMaterial,
   computeSectionOriginRel,
@@ -33,7 +33,6 @@ import { disposeObject } from './threeJsUtils'
 import { getBannerTexture, createBannerMesh, releaseBannerTexture } from './bannerRenderer'
 import { getSignTexture, releaseSignTexture, disposeAllSignTextures } from './signTextureCache'
 import { BlockEntityLightRegistry } from '../lib/blockEntityLightRegistry'
-import { isClientLightTraceEnabled, recordClientLightTraceGpuSample } from '../lighting/debug/clientLightTrace'
 import { SectionOcclusionCull, hsvToRgb } from './occlusion/sectionOcclusionCull'
 import { createSectionBorder, disposeSectionBorder } from './world/sectionBorder'
 import { SectionFadePass } from './sectionFadePass'
@@ -243,13 +242,7 @@ export class ChunkMeshManager {
     if (!mat) return
     const atlas = (this.material as THREE.MeshBasicMaterial).map ?? null
     mat.uniforms.u_atlas.value = atlas
-    const resources = getShaderCubeResources()
-    if (!resources) return
-    const { tintPalette } = resources
-    if (!tintPalette.isReady()) {
-      tintPalette.createTexture()
-    }
-    mat.uniforms.u_tintPalette.value = tintPalette.getTexture()
+    mat.uniforms.u_tintPalette.value = getTintPaletteTexture()
     mat.uniforms.u_debugMode.value = this.worldRenderer.worldRendererConfig.shaderCubeDebugMode ?? 0
     mat.needsUpdate = true
   }
@@ -471,9 +464,9 @@ export class ChunkMeshManager {
   }
 
   /** Occlusion membership is independent of render geometry (vanilla: ViewArea holds every RenderSection). */
-  registerSectionOcclusion(sectionKey: string, geometryData: MesherGeometryOutput): void {
+  registerSectionOcclusion(sectionKey: string, geometryData: MesherGeometryOutput | undefined): void {
     const sectionHeight = this.worldRenderer.getSectionHeight?.() ?? 16
-    this.sectionOcclusionCull.registerSection(sectionKey, geometryData.visibilitySet, sectionHeight)
+    this.sectionOcclusionCull.registerSection(sectionKey, geometryData?.visibilitySet ?? VISIBILITY_SET_ALL_TRUE, sectionHeight)
     this.markCullDirty()
   }
 
@@ -662,21 +655,6 @@ export class ChunkMeshManager {
       this.sectionFadePass?.update(gb, cubeFading, opaqueBuf, legacyFading)
     } else {
       this.sectionFadePass?.clear()
-    }
-
-    if (isClientLightTraceEnabled()) {
-      const cubeFaces = gb?.getVisibleFaceCount() ?? 0
-      const legacyQuads = (opaqueBuf?.getVisibleQuadCount() ?? 0) + (blendBuf?.getVisibleQuadCount() ?? 0)
-      const drawableFaces = cubeFaces + legacyQuads
-      recordClientLightTraceGpuSample('gpuDrawn', drawableFaces, () => ({
-        phase: 'gpuDrawn',
-        drawableFaces,
-        pendingReplace: !!(gb?.hasPendingReplace() || opaqueBuf?.hasPendingReplace() || blendBuf?.hasPendingReplace()),
-        pendingMove: !!(gb?.getPendingMove() || opaqueBuf?.getPendingMove() || blendBuf?.getPendingMove()),
-        unuploadedRanges:
-          (gb?.getPendingDirtyRanges().length ?? 0) + (opaqueBuf?.getPendingDirtyRanges().length ?? 0) + (blendBuf?.getPendingDirtyRanges().length ?? 0),
-        cullReason: smartCull ? 'frustum+occlusion' : 'frustum'
-      }))
     }
 
     this.lastBufferStateKey = this.bufferStateKey()
@@ -1180,51 +1158,36 @@ export class ChunkMeshManager {
       this.updateBoxHelper(sectionKey, true)
     }
 
-    // Honor "Batch Chunks Display" (`_renderByChunks`): keep this section's
-    // mesh hidden until the whole chunk has finished meshing, so users see a
-    // chunk appear as a single 16xHx16 tile instead of streaming per-section.
-    // Updates to chunks that are already finished bypass batching to avoid
-    // flickering on block changes / lighting updates.
-    // For the WASM column path we force batching ON regardless of the user
-    // setting so the near-first reveal gate has sections to hold.
+    // A chunk is revealed as a whole once all of its sections are there and the chunks nearer to the player are shown (`finishChunkDisplay`),
+    // until then they are hidden. What changes later in a chunk that is shown appears at once.
     const chunkCoords = sectionKey.split(',')
     const chunkKey = `${chunkCoords[0]},${chunkCoords[2]}`
-    const renderByChunks = !!this.worldRenderer.displayOptions?.inWorldRenderingConfig?._renderByChunks
-    const forceBatchForWasm = !!this.worldRenderer.worldRendererConfig?.wasmMesher
-    if ((renderByChunks || forceBatchForWasm) && !this.worldRenderer.finishedChunks[chunkKey]) {
+    if (!this.worldRenderer.finishedChunks[chunkKey] || this.pendingNearReveal.has(chunkKey)) {
       sectionObject.visible = false
       sectionObject._waitingForChunkDisplay = true
       const list = this.waitingChunksToDisplay[chunkKey] ?? (this.waitingChunksToDisplay[chunkKey] = [])
       if (!list.includes(sectionKey)) list.push(sectionKey)
     }
-    // visible now: it fades in (once per load, remeshes keep it shown); a held section fades when its chunk is revealed. A first mesh caused
-    // by a block change shows at once (the stone behind a broken block must not fade in over the sky).
-    const fromBlockChange = this.worldRenderer.blockChangedSections?.delete(sectionKey) ?? false
-    if (!sectionObject._waitingForChunkDisplay) {
-      if (fromBlockChange) this.worldRenderer.blockEffects?.sectionShownWithoutFade(sectionKey)
-      else this.worldRenderer.blockEffects?.sectionShown(sectionKey)
-    }
+    // Sections fade in with their chunk. The first mesh of a section in a chunk that is there already comes from a block change: the stone
+    // behind a broken block must not fade in over the sky.
+    if (!sectionObject._waitingForChunkDisplay) this.worldRenderer.blockEffects?.sectionShownWithoutFade(sectionKey)
 
     this.markCullDirty()
     return sectionObject
   }
 
   /**
-   * Reveal all sections of a chunk that were held invisible by the
-   * "Batch Chunks Display" option. Called from `WorldRendererThree.finishChunk`.
-   *
-   * For the WASM path: if a nearer column is not finished yet, the reveal is deferred (parked in `pendingNearReveal`) and re-checked on
-   * the next chunkFinished / column removal / player move.
+   * All sections of a chunk are there. If a nearer chunk is not finished yet, this one is parked in `pendingNearReveal` and checked again
+   * when the next chunk is finished or removed, and when the player moves.
    */
   finishChunkDisplay(chunkKey: string): void {
     const sectionKeys = this.waitingChunksToDisplay[chunkKey]
     if (!sectionKeys) {
-      // No held sections (empty column / non-batched path) — but the
-      // chunk just transitioned to finished, so re-check pending farther.
+      // an empty chunk, but others may have waited for it
       this.tryRevealPending()
       return
     }
-    if (this.isWasmGateActive() && this.isBlockedByNearer(chunkKey)) {
+    if (this.isBlockedByNearer(chunkKey)) {
       this.pendingNearReveal.set(chunkKey, Date.now())
       this.tryRevealPending()
       return
@@ -1262,10 +1225,6 @@ export class ChunkMeshManager {
     this.pendingNearReveal.delete(chunkKey)
     delete this.waitingChunksToDisplay[chunkKey]
     this.tryRevealPending()
-  }
-
-  private isWasmGateActive(): boolean {
-    return !!this.worldRenderer.worldRendererConfig?.wasmMesher
   }
 
   /** True while a column strictly nearer to the viewer than `chunkKey` is loaded but not finished. */

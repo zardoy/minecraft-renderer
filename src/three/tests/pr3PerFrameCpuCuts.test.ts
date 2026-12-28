@@ -24,14 +24,6 @@ function makeQuadArrays() {
 function makeBlendOnlyGeometry(): MesherGeometryOutput {
   const blend = makeQuadArrays()
   return {
-    sectionYNumber: 0,
-    chunkKey: '0,0',
-    sectionStartY: 0,
-    sectionEndY: 16,
-    sectionStartX: 0,
-    sectionEndX: 16,
-    sectionStartZ: 0,
-    sectionEndZ: 16,
     sx: 8,
     sy: 8,
     sz: 8,
@@ -42,13 +34,9 @@ function makeBlendOnlyGeometry(): MesherGeometryOutput {
     blockLights: new Float32Array(0),
     uvs: new Float32Array(0),
     indices: new Uint32Array(0),
-    indicesCount: 0,
-    using32Array: true,
-    tiles: {},
     heads: {},
     signs: {},
     banners: {},
-    hadErrors: false,
     blocksCount: 1,
     blend: {
       positions: blend.positions,
@@ -65,14 +53,6 @@ function makeBlendOnlyGeometry(): MesherGeometryOutput {
 function makeOpaqueOnlyGeometry(sx = 8, sy = 8, sz = 8): MesherGeometryOutput {
   const opaque = makeQuadArrays()
   return {
-    sectionYNumber: 0,
-    chunkKey: '0,0',
-    sectionStartY: 0,
-    sectionEndY: 16,
-    sectionStartX: 0,
-    sectionEndX: 16,
-    sectionStartZ: 0,
-    sectionEndZ: 16,
     sx,
     sy,
     sz,
@@ -83,13 +63,9 @@ function makeOpaqueOnlyGeometry(sx = 8, sy = 8, sz = 8): MesherGeometryOutput {
     blockLights: opaque.blockLights,
     uvs: opaque.uvs,
     indices: opaque.indices,
-    indicesCount: 6,
-    using32Array: true,
-    tiles: {},
     heads: {},
     signs: {},
     banners: {},
-    hadErrors: false,
     blocksCount: 1
   }
 }
@@ -98,14 +74,6 @@ function makeMixedGeometry(): MesherGeometryOutput {
   const opaque = makeQuadArrays()
   const blend = makeQuadArrays()
   return {
-    sectionYNumber: 0,
-    chunkKey: '0,0',
-    sectionStartY: 0,
-    sectionEndY: 16,
-    sectionStartX: 0,
-    sectionEndX: 16,
-    sectionStartZ: 0,
-    sectionEndZ: 16,
     sx: 8,
     sy: 8,
     sz: 8,
@@ -116,13 +84,9 @@ function makeMixedGeometry(): MesherGeometryOutput {
     blockLights: opaque.blockLights,
     uvs: opaque.uvs,
     indices: opaque.indices,
-    indicesCount: 6,
-    using32Array: true,
-    tiles: {},
     heads: {},
     signs: {},
     banners: {},
-    hadErrors: false,
     blocksCount: 2,
     blend: {
       positions: blend.positions,
@@ -149,6 +113,8 @@ function createManager(): ChunkMeshManager {
     },
     blockEntities: {},
     blockEffects: new BlockEffects(),
+    // the chunk of the test's section is on the screen
+    finishedChunks: { '0,0': true },
     worldRendererConfig: {}
   } as unknown as WorldRendererThree
   return new ChunkMeshManager(worldRenderer, scene, material, 256, 1)

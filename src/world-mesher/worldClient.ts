@@ -1,10 +1,17 @@
 import type { BlockStateModelInfo, CustomBlockModels } from '../mesher-shared/shared'
-import type { MeshSetup, MeshToPage, PageToMesh, PageToWorld, WorldOptions, WorldStats, WorldToPage } from './messages'
+import {
+  MESH_WORKER_SCRIPT,
+  WORLD_WORKER_SCRIPT,
+  type MeshSetup,
+  type MeshToPage,
+  type PageToMesh,
+  type PageToWorld,
+  type WorldOptions,
+  type WorldStats,
+  type WorldToPage
+} from './messages'
 import { SectionResults, type SectionResult } from './sectionResults'
 import { WatchedSections } from './watchedSections'
-
-export const WORLD_WORKER_SCRIPT = 'worldWorker.js'
-export const MESH_WORKER_SCRIPT = 'mesherWasm.js'
 
 export type WorldClientWorker = Pick<Worker, 'postMessage' | 'terminate' | 'onmessage' | 'onerror'>
 
@@ -15,6 +22,7 @@ export type WorldClientHost = {
   show: (results: SectionResult[]) => void
   onHeightmap: (cx: number, cz: number, heightmap: Int16Array) => void
   onModelInfo: (info: Record<string, BlockStateModelInfo>) => void
+  onStats?: (stats: WorldStats) => void
   /** The world worker had to be replaced and knows nothing: all chunks have to come again. */
   reloadChunks: () => void
 }
@@ -87,6 +95,11 @@ export class WorldClient {
     this.setup = { ...setup, type: 'setup', setup: (this.setup?.setup ?? 0) + 1 }
     for (const mesher of this.meshers) this.toMesher(mesher, this.setup)
     this.toWorld({ type: 'setup', setup: this.setup.setup })
+  }
+
+  /** Everything is meshed again as it is, to check that the screen shows what the world is. */
+  meshAllAgain() {
+    if (this.setup) this.toWorld({ type: 'setup', setup: this.setup.setup })
   }
 
   /** Forgets everything, the chunks have to come again. */
@@ -248,6 +261,7 @@ export class WorldClient {
         break
       case 'stats':
         this.stats = message.stats
+        this.host.onStats?.(message.stats)
         break
     }
   }

@@ -1,0 +1,96 @@
+import MinecraftData from 'minecraft-data'
+import PrismarineBlockLoader from 'prismarine-block'
+import moreBlockData from '../lib/moreBlockDataGenerated.json'
+import legacyBlocks from '../lib/preflatMap.json'
+
+/** Bits, the same as in `faces.rs`. */
+export const BlockTrait = {
+  /** Never drawn, like air. */
+  invisible: 1,
+  transparent: 2,
+  /** Darkens the corners next to it. */
+  shadesCorners: 4,
+  /** Two of the same kind hide the faces between them, like glass. */
+  joinsItsLike: 8,
+  /** An opaque full cube, nothing behind it can be seen. */
+  occluding: 16,
+  /** The collision boxes are one whole block. */
+  fullCube: 32
+} as const
+
+type Block = import('prismarine-block').Block
+type VersionBlocks = { fromState: (state: number) => Block; isLegacy: boolean; lastState: number }
+
+const { invisibleBlocks, noOcclusions } = moreBlockData as Record<'invisibleBlocks' | 'noOcclusions', object>
+const legacyNames = legacyBlocks.blocks as Record<string, string>
+
+/** The block of 1.13+ for a number of 1.12 and older, "oak_log[axis=y]". */
+const legacyBlockText = (type: number, metadata: number): string | undefined => legacyNames[`${type}:${metadata}`] ?? firstOfType[type]
+
+const firstOfType: Record<number, string> = {}
+for (const [key, text] of Object.entries(legacyNames)) firstOfType[Number(key.split(':')[0])] ??= text
+
+export const blocksOf = (version: string): VersionBlocks => {
+  const { blocksArray, supportFeature } = MinecraftData(version) as unknown as {
+    blocksArray: Array<{ maxStateId: number }>
+    supportFeature: (name: string) => boolean
+  }
+  const BlockClass = PrismarineBlockLoader(version)
+  return {
+    fromState: state => BlockClass.fromStateId(state, 0),
+    isLegacy: !supportFeature('blockStateId'),
+    lastState: Math.max(...blocksArray.map(block => block.maxStateId))
+  }
+}
+
+export type BlockProperties = Readonly<Record<string, unknown>>
+
+/** Of any version, the way 1.13 and later say it. */
+export const describeBlock = (block: Block, isLegacy: boolean): { name: string; properties: () => BlockProperties } => {
+  if (!isLegacy) return { name: block.name, properties: () => block.getProperties() }
+  const text = legacyBlockText(block.type, block.metadata)
+  if (!text) return { name: block.name, properties: () => ({}) }
+  const [name, list] = text.replace(']', '').split('[') as [string, string?]
+  return { name, properties: () => Object.fromEntries((list?.split(',') ?? []).map(entry => entry.split('='))) }
+}
+
+/** What is behind it can be seen although it may fill the whole block. The list is of 1.20, the names after it are newer. */
+export const isSeeThrough = (name: string, transparent: boolean): boolean =>
+  name in noOcclusions || (transparent && /glass|ice|leaves|copper_grate|spawner|^vault$/.test(name))
+
+export const traitsOf = (block: Block, name: string): number => {
+  const [box, more] = (block.shapes as number[][] | undefined) ?? []
+  const fullCube = box !== undefined && more === undefined && box.every((value, index) => value === (index < 3 ? 0 : 1))
+  // minecraft-data says it for the ore of 1.12 and older
+  const transparent = block.transparent && name !== 'redstone_ore'
+  const isWall = fullCube && block.boundingBox === 'block' && !isSeeThrough(name, transparent)
+  return (
+    (name in invisibleBlocks ? BlockTrait.invisible : 0) |
+    (transparent ? BlockTrait.transparent : 0) |
+    (isWall ? BlockTrait.shadesCorners : 0) |
+    (/glass|ice/.test(name) ? BlockTrait.joinsItsLike : 0) |
+    (isWall && !transparent ? BlockTrait.occluding : 0) |
+    (fullCube ? BlockTrait.fullCube : 0)
+  )
+}
+
+const tables = new Map<string, Uint8Array>()
+
+/** What the Rust side has to know about blocks: the traits of every state. */
+export const getBlockTraits = (version: string): Uint8Array => {
+  let table = tables.get(version)
+  if (!table) {
+    const { fromState, isLegacy, lastState } = blocksOf(version)
+    table = new Uint8Array(1 << 16)
+    for (let state = 0; state <= lastState; state++) {
+      const block = fromState(state)
+      table[state] = traitsOf(block, describeBlock(block, isLegacy).name)
+    }
+    table[0]! |= BlockTrait.invisible
+    tables.set(version, table)
+  }
+  return table
+}
+
+export const statesWith = (traits: Uint8Array, trait: number): Uint16Array =>
+  Uint16Array.from([...traits.keys()].filter(state => (traits[state]! & trait) !== 0))

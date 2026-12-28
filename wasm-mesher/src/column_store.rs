@@ -12,9 +12,11 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::chunk::BlockView;
-use crate::chunk_parser_common::{Container, BIOME_SECTION_VOLUME, BLOCK_SECTION_VOLUME, LIGHT_SECTION_BUFFER_BYTES};
-
+pub const BLOCK_SECTION_VOLUME: usize = 16 * 16 * 16;
+/// 1.15+: one biome per 4³ blocks.
+pub const BIOME_SECTION_VOLUME: usize = 4 * 4 * 4;
+/// 4 bits per block.
+pub const LIGHT_SECTION_BUFFER_BYTES: usize = BLOCK_SECTION_VOLUME / 2;
 pub const SNAPSHOT_SIZE: usize = 18;
 pub const SNAPSHOT_VOLUME: usize = SNAPSHOT_SIZE * SNAPSHOT_SIZE * SNAPSHOT_SIZE;
 const FULL_SKY: u8 = 15;
@@ -60,18 +62,6 @@ impl Blocks {
             *cell = last.1;
         }
         Self::from_indices(palette, cells)
-    }
-
-    /// From a palette container of a packet. Palette entries that no block uses are dropped.
-    pub fn from_container(container: &Container) -> Self {
-        if let Container::Single(state) = container {
-            return Self::Uniform(*state as u16);
-        }
-        let mut states = [0u16; BLOCK_SECTION_VOLUME];
-        for (index, state) in states.iter_mut().enumerate() {
-            *state = container.get(index) as u16;
-        }
-        Self::from_states(&states)
     }
 
     fn from_indices(palette: Vec<u16>, cells: Box<[u8; BLOCK_SECTION_VOLUME]>) -> Self {
@@ -355,29 +345,11 @@ impl Biomes {
         Self::Cells(out)
     }
 
-    pub fn from_container(container: &Container) -> Self {
-        let mut cells = [0u16; BIOME_SECTION_VOLUME];
-        for (index, biome) in cells.iter_mut().enumerate() {
-            *biome = container.get(index) as u16;
-        }
-        Self::from_cells(&cells)
-    }
-
     pub fn from_columns(columns: [u16; BIOME_COLUMNS]) -> Self {
         if columns.iter().all(|&biome| biome == columns[0]) {
             return Self::Uniform(columns[0]);
         }
         Self::Columns(Rc::new(columns))
-    }
-
-    /// Local coordinates, 0-15.
-    #[inline]
-    pub fn at(&self, x: usize, y: usize, z: usize) -> u16 {
-        match self {
-            Self::Uniform(biome) => *biome,
-            Self::Cells(cells) => cells[biome_cell(x, y, z)],
-            Self::Columns(columns) => columns[x + z * 16],
-        }
     }
 
     /// For a snapshot: 1, 64 or 256 entries, the length says which form it is.
@@ -461,43 +433,6 @@ pub struct Snapshot {
     /// Bit per neighbour that is loaded but has no light yet, per channel. Its cells hold the default.
     pub missing_block_light: u32,
     pub missing_sky_light: u32,
-}
-
-/// Reads a snapshot in world coordinates.
-pub struct SnapshotView<'a> {
-    snapshot: &'a Snapshot,
-    first: [i32; 3],
-}
-
-impl<'a> SnapshotView<'a> {
-    pub fn new(snapshot: &'a Snapshot) -> Self {
-        let (sx, sy, sz) = snapshot.key;
-        Self { snapshot, first: [sx * 16 - 1, sy * 16 - 1, sz * 16 - 1] }
-    }
-
-    #[inline(always)]
-    fn index(&self, x: i32, y: i32, z: i32) -> usize {
-        let (x, y, z) = ((x - self.first[0]) as usize, (y - self.first[1]) as usize, (z - self.first[2]) as usize);
-        debug_assert!(x < SNAPSHOT_SIZE && y < SNAPSHOT_SIZE && z < SNAPSHOT_SIZE, "a mesh job reads outside of its snapshot");
-        x + z * SNAPSHOT_SIZE + y * SNAPSHOT_SIZE * SNAPSHOT_SIZE
-    }
-}
-
-impl BlockView for SnapshotView<'_> {
-    #[inline(always)]
-    fn get_block_state(&self, x: i32, y: i32, z: i32) -> u16 {
-        self.snapshot.states[self.index(x, y, z)]
-    }
-
-    #[inline(always)]
-    fn get_block_light(&self, x: i32, y: i32, z: i32) -> u8 {
-        self.snapshot.light[self.index(x, y, z)] & 15
-    }
-
-    #[inline(always)]
-    fn get_sky_light(&self, x: i32, y: i32, z: i32) -> u8 {
-        self.snapshot.light[self.index(x, y, z)] >> 4
-    }
 }
 
 /// Bit of a neighbouring section in the masks, offsets -1..=1. Same order as the light engine.
@@ -648,28 +583,13 @@ impl ColumnStore {
         Some(old)
     }
 
-    /// Light from the server. Sections it says nothing about keep theirs.
-    pub fn set_server_light(&mut self, cx: i32, cz: i32, light: ServerLight) {
-        for (channel, sections) in [(Channel::Block, light.block), (Channel::Sky, light.sky)] {
-            for (index, section) in sections.into_iter().enumerate() {
-                if section.is_some() {
-                    self.set_section_light((cx, self.min_section + index as i32, cz), channel, section);
-                }
-            }
+    /// The same light everywhere in the column.
+    pub fn set_uniform_light(&mut self, cx: i32, cz: i32, block: u8, sky: u8) {
+        for index in 0..self.section_count {
+            let key = (cx, self.min_section + index as i32, cz);
+            self.set_section_light(key, Channel::Block, Some(Light::Uniform(block)));
+            self.set_section_light(key, Channel::Sky, Some(Light::Uniform(sky)));
         }
-        if let Some(column) = self.columns.get_mut(&(cx, cz)) {
-            column.calculated = false;
-        }
-    }
-
-    /// Changes one cell of light that is already known. Returns the value that was there.
-    pub fn set_light(&mut self, x: i32, y: i32, z: i32, channel: Channel, value: u8) -> Option<u8> {
-        let key = section_of(x, y, z);
-        let old = channel_mut(&mut self.section_mut(key)?.data, channel).as_mut()?.set(cell_index(x, y, z), value);
-        if old != value & 15 {
-            self.touch(key, neighbours_seeing_cell(local(x), local(y), local(z)), true);
-        }
-        Some(old)
     }
 
     /// Replaces a channel of a section, `None` makes it unknown again. False when the section is not loaded.
@@ -715,18 +635,10 @@ impl ColumnStore {
 
     // ── reading ──
 
-    pub fn block(&self, x: i32, y: i32, z: i32) -> Option<u16> {
-        self.section(section_of(x, y, z)).map(|section| section.data.blocks.get(cell_index(x, y, z)))
-    }
-
     /// `None`: not loaded, or loaded without light so far.
     pub fn light(&self, x: i32, y: i32, z: i32, channel: Channel) -> Option<u8> {
         let section = self.section(section_of(x, y, z))?;
         channel_ref(&section.data, channel).as_ref().map(|light| light.get(cell_index(x, y, z)))
-    }
-
-    pub fn biome(&self, x: i32, y: i32, z: i32) -> Option<u16> {
-        self.section(section_of(x, y, z)).map(|section| section.data.biomes.at(local(x), local(y), local(z)))
     }
 
     pub fn blocks(&self, key: SectionKey) -> Option<&Blocks> {
@@ -763,10 +675,6 @@ impl ColumnStore {
         let dirty = std::mem::take(&mut section.dirty);
         column.dirty_count -= dirty as usize;
         dirty
-    }
-
-    pub fn dirty_sections(&self) -> impl Iterator<Item = SectionKey> + '_ {
-        self.columns.keys().flat_map(|&(cx, cz)| self.dirty_in_column(cx, cz).into_iter().map(move |sy| (cx, sy, cz)))
     }
 
     /// Everything a mesh job needs, `None` when the section is not loaded.
@@ -870,15 +778,6 @@ impl ColumnStore {
         }
     }
 
-    /// Makes light that became uniform small again. Cheap enough to call when nothing else is to do.
-    pub fn compact_column(&mut self, cx: i32, cz: i32) {
-        for section in self.columns.get_mut(&(cx, cz)).into_iter().flat_map(|column| &mut column.sections) {
-            for light in [&mut section.data.block_light, &mut section.data.sky_light].into_iter().flatten() {
-                light.compact();
-            }
-        }
-    }
-
     /// Bytes held by the loaded columns, for the memory report.
     pub fn memory_bytes(&self) -> usize {
         self.columns
@@ -913,11 +812,6 @@ fn section_of(x: i32, y: i32, z: i32) -> SectionKey {
 #[inline]
 fn cell_index(x: i32, y: i32, z: i32) -> usize {
     local(x) + local(z) * 16 + local(y) * 256
-}
-
-#[inline]
-fn biome_cell(x: usize, y: usize, z: usize) -> usize {
-    (x >> 2) | (z >> 2) << 2 | (y >> 2) << 4
 }
 
 pub(crate) fn channel_ref(data: &SectionData, channel: Channel) -> &Option<Light> {

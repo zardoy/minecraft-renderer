@@ -24,13 +24,11 @@ export function clientLightUrlOverride(search = typeof location === 'undefined' 
 }
 
 export interface ApplyRendererOptionsContext {
-  isSafari?: boolean
   isCypress?: boolean
   windowFocused?: boolean
 }
 
 export interface RendererOptionsSubscribeHooks {
-  isSafari?: boolean
   isCypress?: boolean
   getWindowFocused?: () => boolean
   onRegisterFocusHandlers?: (handlers: { onFocus: () => void; onBlur: () => void }) => void
@@ -79,11 +77,7 @@ export function applyMenuBackgroundLiveOptions(
   v2.setBlockSpeed?.(menuBackgroundSpeedToMultiplier(o.menuBackgroundV2BlockSpeed))
 }
 
-function resolveWasmMesherActive(o: RendererStorageOptions): boolean {
-  return o.rendererMesher !== 'legacy-js'
-}
-
-function applyMesherWorkersPreset(appViewer: AppViewer, o: RendererStorageOptions, wasmActive: boolean): void {
+function applyMesherWorkersPreset(appViewer: AppViewer, o: RendererStorageOptions): void {
   const cfg = appViewer.inWorldRenderingConfig
   const override = o.rendererMeshersCountOverride
   const applyMesherWorkers = (workers: number) => {
@@ -92,15 +86,12 @@ function applyMesherWorkersPreset(appViewer: AppViewer, o: RendererStorageOption
   switch (o.rendererWorldPerformance) {
     case 'low-energy':
       applyMesherWorkers(1)
-      cfg.dedicatedChangeWorker = false
       break
     case 'normal':
       applyMesherWorkers(2)
-      cfg.dedicatedChangeWorker = !wasmActive
       break
     case 'maximum':
       applyMesherWorkers(Math.max(3, Math.min(navigator.hardwareConcurrency ?? 0, 8)))
-      cfg.dedicatedChangeWorker = !wasmActive
       break
   }
 }
@@ -148,13 +139,12 @@ function applyStatsVisible(appViewer: AppViewer, o: RendererStorageOptions, ctx:
 // ensure no object assigns to the config
 export function applyRendererOptions(appViewer: AppViewer, o: RendererStorageOptions, ctx: ApplyRendererOptionsContext = {}): void {
   const cfg = appViewer.inWorldRenderingConfig
-  const wasmActive = resolveWasmMesherActive(o)
 
   cfg.showChunkBorders = o.showChunkBorders
   cfg.futuristicReveal = o.rendererFuturisticReveal
   cfg.chunkFadeMs = o.chunkFadeMs
   cfg.smartCull = o.rendererSmartCull
-  applyMesherWorkersPreset(appViewer, o, wasmActive)
+  applyMesherWorkersPreset(appViewer, o)
   cfg.renderEntities = o.renderEntities
   cfg.enableEntityLighting = o.entityLighting
   cfg.enableClientLight = clientLightUrlOverride() ?? o.clientLighting
@@ -173,9 +163,7 @@ export function applyRendererOptions(appViewer: AppViewer, o: RendererStorageOpt
   cfg.extraBlockRenderers = !o.disableBlockEntityTextures
   cfg.fetchPlayerSkins = o.loadPlayerSkins
   cfg.highlightBlockColor = o.highlightBlockColor
-  cfg.wasmMesher = wasmActive
-  cfg.shaderCubeBlocks = wasmActive
-  cfg.disableMesherConversionCache = !!ctx.isSafari
+  cfg.shaderCubeBlocks = true
 
   setSkinsConfig({ apiEnabled: o.loadPlayerSkins })
 
@@ -227,7 +215,6 @@ export function subscribeRendererOptions<T extends RendererStorageOptions>(
   const run = () => {
     const snapshot = optionsProxy as RendererStorageOptions
     applyRendererOptions(appViewer, snapshot, {
-      isSafari: hooks.isSafari,
       isCypress: hooks.isCypress,
       windowFocused
     })

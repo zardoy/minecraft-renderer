@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { blockEntityBrightness, DEFAULT_LIGHTMAP_PARAMS, type BlockLightmapParams } from '../../lib/blockEntityLighting'
+import { brightened } from '../../mesher-shared/vertexShading'
 
 export type EntityLightOverride = 'normal' | 'fullbright'
 
@@ -12,11 +13,12 @@ export type EntityLightMeta = {
 }
 
 export type EntityLightSampler = {
-  getLight: (x: number, y: number, z: number) => { block: number; sky: number }
+  /** Block light in the low half, sky light in the high half. Unknown for a moment where nothing was read before. */
+  getLight: (x: number, y: number, z: number) => number | undefined
   getSkyLevel: () => number
   getLightmapParams: () => BlockLightmapParams
-  getColumnRevision: (chunkX: number, chunkZ: number) => number | undefined
-  getGlobalRevision: () => number
+  /** Changes when the light around this block does. */
+  getLightRevision: (x: number, y: number, z: number) => number
   lightingEnabled: () => boolean
 }
 
@@ -39,15 +41,12 @@ type TrackedRoot = {
   materialsDirty: boolean
   flashing: boolean
   lastProbe?: { x: number; y: number; z: number }
-  lastColumnRevision?: number
-  lastGlobalRevision?: number
+  lastLightRevision?: number
   lastSkyLevel?: number
   lastLightmapParams?: BlockLightmapParams
   lastLightingEnabled?: boolean
   lastBrightness?: number
 }
-
-const alignColumn = (coord: number) => Math.floor(coord / 16) * 16
 
 export function resolveEntityEyeHeight(meta: EntityLightMeta = {}): number {
   if (Number.isFinite(meta.eyeHeight)) return meta.eyeHeight as number
@@ -223,8 +222,7 @@ export class EntityLightController {
 
     const lightingEnabled = this.sampler.lightingEnabled()
     const probe = entityProbeBlock(worldPos, resolveEntityEyeHeight(tracked.meta))
-    const columnRevision = this.sampler.getColumnRevision(alignColumn(probe.x), alignColumn(probe.z))
-    const globalRevision = this.sampler.getGlobalRevision()
+    const lightRevision = this.sampler.getLightRevision(probe.x, probe.y, probe.z)
     const skyLevel = this.skyLevel
     const lightmapParams = this.lightmapParams
 
@@ -233,8 +231,7 @@ export class EntityLightController {
       tracked.lastProbe.x === probe.x &&
       tracked.lastProbe.y === probe.y &&
       tracked.lastProbe.z === probe.z &&
-      tracked.lastColumnRevision === columnRevision &&
-      tracked.lastGlobalRevision === globalRevision &&
+      tracked.lastLightRevision === lightRevision &&
       tracked.lastSkyLevel === skyLevel &&
       tracked.lastLightingEnabled === lightingEnabled &&
       lightmapParamsEqual(tracked.lastLightmapParams, lightmapParams)
@@ -242,8 +239,7 @@ export class EntityLightController {
     if (unchanged && !materialsWereDirty) return
 
     tracked.lastProbe = probe
-    tracked.lastColumnRevision = columnRevision
-    tracked.lastGlobalRevision = globalRevision
+    tracked.lastLightRevision = lightRevision
     tracked.lastSkyLevel = skyLevel
     tracked.lastLightmapParams = lightmapParams
     tracked.lastLightingEnabled = lightingEnabled
@@ -283,8 +279,10 @@ export class EntityLightController {
 
   private computeBrightness(tracked: TrackedRoot, probe: { x: number; y: number; z: number }, lightingEnabled: boolean) {
     if (!lightingEnabled || tracked.override === 'fullbright') return 1
-    const sample = this.sampler.getLight(probe.x, probe.y, probe.z)
-    return blockEntityBrightness(sample.block, sample.sky, this.skyLevel, this.lightmapParams)
+    const light = this.sampler.getLight(probe.x, probe.y, probe.z)
+    // not known yet: it stays as bright as it is, a new entity starts as bright as outside
+    if (light === undefined) return tracked.lastBrightness ?? blockEntityBrightness(0, 1, this.skyLevel, this.lightmapParams)
+    return blockEntityBrightness(brightened(light & 15) / 15, brightened(light >> 4) / 15, this.skyLevel, this.lightmapParams)
   }
 
   private discoverMaterials(root: THREE.Object3D, tracked: TrackedRoot, sharedMaterials?: Set<THREE.Material>) {

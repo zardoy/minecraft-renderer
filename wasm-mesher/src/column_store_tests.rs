@@ -23,6 +23,28 @@ impl Random {
     }
 }
 
+impl Biomes {
+    /// Local coordinates, 0-15.
+    pub(crate) fn at(&self, x: usize, y: usize, z: usize) -> u16 {
+        match self {
+            Self::Uniform(biome) => *biome,
+            Self::Cells(cells) => cells[x / 4 + z / 4 * 4 + y / 4 * 16],
+            Self::Columns(columns) => columns[x + z * 16],
+        }
+    }
+}
+
+impl ColumnStore {
+    fn block(&self, x: i32, y: i32, z: i32) -> Option<u16> {
+        self.blocks(section_of(x, y, z)).map(|blocks| blocks.get(cell_index(x, y, z)))
+    }
+
+    pub(crate) fn dirty_sections(&self) -> Vec<SectionKey> {
+        let in_column = |&(cx, cz): &(i32, i32)| self.dirty_in_column(cx, cz).into_iter().map(move |sy| (cx, sy, cz));
+        self.columns.keys().flat_map(in_column).collect()
+    }
+}
+
 #[derive(Clone)]
 struct PlainSection {
     states: Vec<u16>,
@@ -247,7 +269,7 @@ fn revisions_follow_the_snapshots_exactly() {
                     world.retain(|key, _| key.0 != cx || key.2 != cz);
                     assert_eq!(store.remove_column(cx, cz), loaded);
                 }
-                3 => {
+                3..=5 => {
                     let light = random_light(&mut random);
                     let channel = if random.next(2) == 0 { Channel::Block } else { Channel::Sky };
                     let packed = light.as_deref().map(pack);
@@ -255,12 +277,6 @@ fn revisions_follow_the_snapshots_exactly() {
                         *(if channel == Channel::Block { &mut section.block } else { &mut section.sky }) = light;
                     }
                     assert_eq!(store.set_section_light(key, channel, packed), world.contains_key(&key));
-                }
-                4 | 5 => {
-                    let (channel, value) = (if action == 4 { Channel::Block } else { Channel::Sky }, random.next(16) as u8);
-                    let plain = world.get_mut(&key).and_then(|section| if action == 4 { section.block.as_mut() } else { section.sky.as_mut() });
-                    let old = plain.map(|light| std::mem::replace(&mut light[index], value));
-                    assert_eq!(store.set_light(x, y, z, channel, value), old);
                 }
                 _ => {
                     let state = random.next(500) as u16;
@@ -306,7 +322,6 @@ fn places_that_are_not_loaded_are_not_guessed() {
     assert_eq!(store.block(0, 32, 0), None, "above the world");
     assert_eq!(store.set_block(16, 0, 0, 5), None);
     assert_eq!(store.light(0, 0, 0, Channel::Sky), None, "loaded, but the light is not known");
-    assert_eq!(store.set_light(0, 0, 0, Channel::Sky, 4), None);
     let snapshot = store.snapshot((0, 0, 0)).unwrap();
     assert_eq!(snapshot.missing_sky_light, (-1..=1).map(|dy| neighbour_bit(0, dy, 0)).sum::<u32>());
     assert_eq!(snapshot.missing_columns.count_ones(), 24);
@@ -319,88 +334,15 @@ fn an_edit_in_the_corner_reaches_eight_sections() {
     for (cx, cz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
         store.set_column(cx, cz, Vec::new());
     }
-    let all: Vec<SectionKey> = store.dirty_sections().collect();
+    let all = store.dirty_sections();
     assert_eq!(all.len(), 4 * SECTIONS);
     for key in all {
         store.take_dirty(key);
     }
     store.set_block(7, 7, 7, 1);
-    assert_eq!(store.dirty_sections().collect::<Vec<_>>(), [(0, 0, 0)]);
+    assert_eq!(store.dirty_sections(), [(0, 0, 0)]);
     store.set_block(15, 15, 15, 1);
     assert_eq!(store.dirty_count(), 8);
     store.set_block(15, 15, 15, 1);
     assert_eq!(store.dirty_count(), 8);
-}
-
-/// The same world through the old way (flat arrays of the 3x3 columns) and through a snapshot.
-#[test]
-fn a_snapshot_gives_the_geometry_of_the_whole_columns() {
-    use crate::chunk::ChunkData;
-    use crate::mesher::{generate_from_snapshot, BlockLists, Mesher};
-
-    struct FlatColumn {
-        cx: i32,
-        cz: i32,
-        states: Vec<u16>,
-        block: Vec<u8>,
-        sky: Vec<u8>,
-        biomes: Vec<u8>,
-    }
-
-    let (invisible, transparent, no_ao) = ([0u16, 9], [3u16, 4, 5], [6u16]);
-    let (cull_identical, occluding) = ([3u16], [1u16, 2, 6, 7, 8]);
-    let lists = BlockLists { invisible: &invisible, transparent: &transparent, no_ao: &no_ao, cull_identical: &cull_identical, occluding: &occluding };
-    let (min_y, height) = (MIN_SECTION * 16, SECTIONS as i32 * 16);
-    let mut faces = 0;
-    for seed in 1..=8u64 {
-        let mut random = Random(seed * 104_729);
-        let (mut store, mut columns) = (store(), Vec::new());
-        for (cx, cz) in (-1..=1).flat_map(|cx| (-1..=1).map(move |cz| (cx, cz))) {
-            if (cx, cz) != (0, 0) && random.next(5) == 0 {
-                continue; // not loaded
-            }
-            // Solid layers with holes, plants and glass, so that faces of every kind meet at the borders.
-            let states: Vec<u16> = (0..SECTIONS * BLOCK_SECTION_VOLUME)
-                .map(|index| match (random.next(3), index / 256 / 9 % 2) {
-                    (0, _) => random.next(10) as u16,
-                    (_, 0) => 1,
-                    _ => 0,
-                })
-                .collect();
-            let light = |random: &mut Random| (0..states.len()).map(|_| random.next(16) as u8).collect::<Vec<u8>>();
-            let (block, sky) = (light(&mut random), light(&mut random));
-            let sections = (0..SECTIONS).map(|section| {
-                let cells = section * BLOCK_SECTION_VOLUME..(section + 1) * BLOCK_SECTION_VOLUME;
-                SectionData {
-                    blocks: Blocks::from_states(&states[cells.clone()]),
-                    biomes: Biomes::Uniform(1),
-                    block_light: Some(pack(&block[cells.clone()])),
-                    sky_light: Some(pack(&sky[cells])),
-                }
-            });
-            store.set_column(cx, cz, sections.collect());
-            columns.push(FlatColumn { cx, cz, biomes: vec![1; states.len()], states, block, sky });
-        }
-        for section in 0..SECTIONS as i32 {
-            for (lighting, smooth) in [(true, true), (true, false), (false, false)] {
-                let y = min_y + section * 16;
-                let chunks = columns.iter().map(|column| ChunkData {
-                    block_states: &column.states,
-                    block_light: &column.block,
-                    sky_light: &column.sky,
-                    biomes: &column.biomes,
-                    chunk_x: column.cx * 16,
-                    chunk_z: column.cz * 16,
-                    world_min_y: min_y,
-                    world_height: height,
-                });
-                let old = Mesher::new(0, y, 0, 16, min_y, min_y, min_y + height, lighting, smooth, 15)
-                    .generate_multi(chunks.collect(), &invisible, &transparent, &no_ao, &cull_identical, &occluding);
-                let new = generate_from_snapshot(&store.snapshot((0, MIN_SECTION + section, 0)).unwrap(), lists, lighting, smooth);
-                assert_eq!(serde_json::to_string(&new).unwrap(), serde_json::to_string(&old).unwrap(), "seed {seed} section {section}");
-                faces += new.blocks.iter().map(|block| block.visible_faces.count_ones()).sum::<u32>();
-            }
-        }
-    }
-    assert!(faces > 50_000, "only {faces} faces compared");
 }

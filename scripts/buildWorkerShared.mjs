@@ -4,7 +4,6 @@ import path from 'path'
 import { fileURLToPath } from 'url'
 import fs from 'fs'
 import { dynamicMcDataFiles } from '../src/lib/buildSharedConfig.mjs'
-import { createEsbuildDataPlugin } from './esbuildDataPlugin.mjs'
 
 const __dirname = path.dirname(fileURLToPath(new URL(import.meta.url)))
 const rootDir = path.join(__dirname, '..')
@@ -151,7 +150,6 @@ export function createWorkerBuildOptions({ entryPoint, bundleMcData, watch, esbu
     plugins: [
       ...(versionAgnosticMcData ? [createVersionAgnosticMcDataPlugin()] : []),
       createMcDataPlugin(BUNDLE_MC_DATA, rootDir),
-      createEsbuildDataPlugin(),
       polyfillNode(),
       ...(esbuildOptions.plugins ?? [])
     ]

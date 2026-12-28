@@ -55,8 +55,6 @@ export interface RendererModuleManifest<Host = WorldRendererThree> {
   cannotBeDisabled?: boolean
   slowSystemAutoDisable?: boolean
   userSettingsSchema?: Record<string, any>
-
-  requiresHeightmap?: boolean
 }
 
 export interface RegisteredModule {
@@ -135,10 +133,6 @@ export class RendererModules<Host extends { worldRendererConfig: { moduleStates:
 
   updateMoonPhase(phase: number): void {
     for (const { controller } of Object.values(this.modules)) controller.updateMoonPhase?.(phase)
-  }
-
-  get requiresHeightmap(): boolean {
-    return Object.values(this.modules).some(m => m.enabled && m.manifest.requiresHeightmap)
   }
 
   dispose(): void {

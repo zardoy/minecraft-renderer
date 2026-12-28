@@ -11,7 +11,7 @@
  *  - Geometry/UV tables are imported from `faceTables.ts` rather than duplicated as
  *    GLSL literals.
  *
- * Bit layout is shared with the WebGL path via WORD0..WORD3 from cubeBlockShader.ts —
+ * Bit layout is shared with the WebGL path via WORD0..WORD3 from shaderCubeFormat.ts —
  * the one thing that must never diverge.
  */
 
@@ -44,7 +44,7 @@ import {
   smoothstep
 } from 'three/tsl'
 
-import { WORD0, WORD1, WORD2, WORD3 } from '../../three/shaders/cubeBlockShader'
+import { WORD0, WORD1, WORD2, WORD3 } from '../../mesher-shared/shaderCubeFormat'
 import { FACE_BASE, FACE_DU, FACE_DV, FACE_NORMAL } from './faceTables'
 import { faceUvTsl } from './faceUvTsl'
 import { storageTyped, ivec2n, node } from './tslCompat'

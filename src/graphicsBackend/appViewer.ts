@@ -25,10 +25,10 @@ import type {
 import { WorldView, WorldProvider, WorldViewWorker } from '../worldView'
 import { getInitialPlayerState } from './playerState'
 import { defaultWorldRendererConfig, defaultGraphicsBackendConfig, getDefaultRendererState, WorldRendererConfig } from './config'
-import { maybeEnableClientLightTraceFromLocation } from '../lighting/debug/clientLightTrace'
 import { clientLightUrlOverride } from './rendererOptionsSync'
 import { PlayerStateReactive } from '../playerState/playerState'
 import { ResourcesManager, ResourcesManagerTransferred } from '../resourcesManager'
+import { MESH_WORKER_SCRIPT, WORLD_WORKER_SCRIPT } from '../world-mesher/messages'
 import { preloadMesherWorkerScript } from './preloadWorkers'
 import type { MenuBackgroundOptions } from '../three/menuBackground/types'
 import type { RendererStorageOptions } from './rendererDefaultOptions'
@@ -122,7 +122,6 @@ export class AppViewer {
         // ignore malformed URL in non-browser runtimes
       }
     }
-    maybeEnableClientLightTraceFromLocation()
 
     const defaultState = getDefaultRendererState()
     this.rendererState = defaultState.reactive
@@ -137,13 +136,9 @@ export class AppViewer {
     this.resolveWorldReady = resolve
   }
 
-  /**
-   * Preload mesher worker script (HTTP validate + ephemeral Worker + `mc-web-ping` / `mc-web-pong`).
-   * Chooses `/mesherWasm.js` vs `/mesher.js` from `inWorldRenderingConfig.wasmMesher`.
-   */
-  preloadWorkers(): Promise<void> {
-    const script = this.inWorldRenderingConfig.wasmMesher ? 'mesherWasm.js' : 'mesher.js'
-    return preloadMesherWorkerScript({ script })
+  /** Preload the scripts of the world and mesh workers (HTTP validate + ephemeral Worker + `mc-web-ping` / `mc-web-pong`). */
+  async preloadWorkers(): Promise<void> {
+    await Promise.all([WORLD_WORKER_SCRIPT, MESH_WORKER_SCRIPT].map(async script => preloadMesherWorkerScript({ script })))
   }
 
   /** Wire app options storage (valtio proxy) for backend init (WebGL gpuPreference, etc.). */

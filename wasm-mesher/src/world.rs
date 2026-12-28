@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::column_store::{ColumnStore, Light, SectionData, SectionKey, ServerLight, Snapshot};
+use crate::column_store::{ColumnStore, SectionData, SectionKey, ServerLight, Snapshot};
 use crate::light_solver::{leave_orphans, LightSolver, LightTables};
 
 type ColumnKey = (i32, i32);
@@ -106,8 +106,6 @@ pub struct World {
     solver: Option<LightSolver>,
     options: WorldOptions,
     progress: HashMap<ColumnKey, Progress>,
-    /// Light that came before its column.
-    early_light: HashMap<ColumnKey, ServerLight>,
     /// Changed cells whose light is not updated yet: x, z 0-15 and y from the bottom of the world.
     edits: HashMap<ColumnKey, Vec<(usize, usize, usize)>>,
     /// The edits contain one that the player is waiting for.
@@ -127,9 +125,6 @@ pub struct World {
     pub stats: WorldStats,
 }
 
-/// More early light than this is from columns that never came.
-const MAX_EARLY_LIGHT: usize = 4096;
-
 impl World {
     pub fn new(options: WorldOptions, light_tables: Option<LightTables>, invisible_states: &[u16]) -> Self {
         let mut invisible = vec![false; invisible_states.iter().max().map_or(1, |&state| state as usize + 1)];
@@ -139,7 +134,6 @@ impl World {
             solver: light_tables.map(LightSolver::new),
             options,
             progress: HashMap::new(),
-            early_light: HashMap::new(),
             edits: HashMap::new(),
             edits_are_urgent: false,
             urgent: Vec::new(),
@@ -165,8 +159,7 @@ impl World {
         sections.resize_with(self.store.section_count(), SectionData::air);
         let was_lit = self.is_lit(key);
         let had_server_light = was_lit && !self.store.is_calculated(key.0, key.1);
-        let early = self.early_light.remove(&key);
-        let light = light.filter(|light| !light.is_empty()).or(early).filter(|_| self.options.use_server_light);
+        let light = light.filter(|light| self.options.use_server_light && !light.is_empty());
         let lit = light.is_some();
         if let Some(mut light) = light {
             light.complete();
@@ -186,30 +179,7 @@ impl World {
         self.note_activity(key, now);
     }
 
-    /// Light from the server for a column, also for one that is not there yet. Sections it does not mention stay as they are.
-    pub fn server_light(&mut self, key: ColumnKey, mut light: ServerLight, now: f64) {
-        if !self.options.use_server_light || light.is_empty() {
-            return;
-        }
-        if !self.progress.contains_key(&key) {
-            if self.early_light.len() >= MAX_EARLY_LIGHT {
-                self.early_light.clear();
-            }
-            self.early_light.insert(key, light);
-            return;
-        }
-        let first = !self.is_lit(key) || self.store.is_calculated(key.0, key.1);
-        if first {
-            light.complete();
-        }
-        self.store.set_server_light(key.0, key.1, light);
-        self.set_lit(key, true);
-        self.join(key, first);
-        self.note_activity(key, now);
-    }
-
     pub fn unload_column(&mut self, key: ColumnKey) {
-        self.early_light.remove(&key);
         if !self.progress.contains_key(&key) {
             return;
         }
@@ -420,9 +390,7 @@ impl World {
             }
             None => {
                 // Nobody knows: as bright as outside.
-                let sections = self.store.section_count();
-                let light = ServerLight { block: vec![Some(Light::Uniform(0)); sections], sky: vec![Some(Light::Uniform(15)); sections], sky_above: None };
-                self.store.set_server_light(key.0, key.1, light);
+                self.store.set_uniform_light(key.0, key.1, 0, 15);
             }
         }
         self.set_lit(key, true);

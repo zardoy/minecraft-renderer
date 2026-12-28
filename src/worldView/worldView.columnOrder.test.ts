@@ -2,11 +2,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Vec3 } from 'vec3'
 import { WorldView } from './worldView'
 
-const createView = (viewDistance: number) => {
+vi.mock('../world-mesher/packColumn', () => ({
+  packColumn: (column: { isBroken?: boolean }) => {
+    if (column.isBroken) throw new Error('no sections')
+    return new Uint32Array(1)
+  }
+}))
+
+const createView = (viewDistance: number, broken?: string) => {
   const columns = new Set<string>()
-  const column = { toJson: () => '{}', minY: 0, worldHeight: 256, blockEntities: {} }
+  const column = { minY: 0, worldHeight: 256 }
   const world = {
-    getColumnAt: (pos: Vec3) => (columns.has(`${pos.x},${pos.z}`) ? column : null),
+    getColumnAt: (pos: Vec3) => (columns.has(`${pos.x},${pos.z}`) ? { ...column, isBroken: `${pos.x / 16},${pos.z / 16}` === broken } : null),
     setBlockStateId: vi.fn()
   }
   const view = new WorldView(world, viewDistance, new Vec3(8, 64, 8))
@@ -44,7 +51,7 @@ describe('WorldView gives columns to the renderer nearest first', () => {
     void view.init(new Vec3(8, 64, 8))
     serverSends(1, 1)
     // the old client path for any column the spiral was not waiting on
-    await view.loadChunk({ x: 16, z: 16 }, false, 'chunkColumnLoad')
+    await view.loadChunk({ x: 16, z: 16 }, 'chunkColumnLoad')
     await vi.advanceTimersByTimeAsync(100)
     expect(emitted).toEqual([])
 
@@ -71,5 +78,17 @@ describe('WorldView gives columns to the renderer nearest first', () => {
     serverSends(5, 0)
     await vi.runAllTimersAsync()
     expect(emitted).toEqual(['5,0', '6,1'])
+  })
+
+  it('a column that cannot be read does not keep the others back', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { view, emitted, serverSends } = createView(1, '0,0')
+    void view.init(new Vec3(8, 64, 8))
+    for (let cz = -1; cz <= 1; cz++) for (let cx = -1; cx <= 1; cx++) serverSends(cx, cz)
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(emitted).toHaveLength(8)
+    expect(emitted).not.toContain('0,0')
+    expect(error).toHaveBeenCalled()
+    error.mockRestore()
   })
 })

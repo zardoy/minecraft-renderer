@@ -11,6 +11,7 @@ import TypedEmitter from 'typed-emitter'
 import type { WorldViewEvents, ChunkPosKey, WorldSizeParams } from './types'
 import { ColumnLoadQueue, type ColumnPos } from './columnLoadQueue'
 import { sanitizeWorkerEventArgs } from '../lib/workerMessageSanitize'
+import { packColumn } from '../world-mesher/packColumn'
 
 /**
  * Helper to calculate chunk position from absolute position.
@@ -194,12 +195,14 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
       const oldEmit = this.emit.bind(this) as any
       this.emit = ((eventName: keyof WorldViewEvents, ...args: any[]) => {
         oldEmit(eventName, ...args)
-        worker.postMessage({
-          class: WorldViewWorker.restorerName,
-          type: 'event',
-          eventName,
-          args: sanitizeWorkerEventArgs(args)
-        })
+        const message = { class: WorldViewWorker.restorerName, type: 'event', eventName }
+        if (eventName === 'loadChunk') {
+          // plain data already, and too much of it to copy: the packed chunk moves over
+          const [data] = args as Parameters<WorldViewEvents['loadChunk']>
+          worker.postMessage({ ...message, args: [data] }, [data.chunk.buffer as ArrayBuffer])
+          return
+        }
+        worker.postMessage({ ...message, args: sanitizeWorkerEventArgs(args) })
       }) as any
     }
     return {
@@ -287,7 +290,7 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
     const key = `${pos.x},${pos.z}`
     this.columnQueue.arrived(key, Date.now())
     if (this.loadedChunks[key]) {
-      void this.emitColumn(pos, false, 'sent again')
+      void this.emitColumn(pos, 'sent again')
       return
     }
     this.requestPump()
@@ -327,7 +330,7 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
         )
         this.waitingSpiralChunksLoad = {}
         if (step.kind === 'emit') {
-          const taken = await this.emitColumn(step, false, 'in order')
+          const taken = await this.emitColumn(step, 'in order')
           if (!taken && !this.loadedChunks[step.key]) this.columnQueue.reject(step.key)
           continue
         }
@@ -364,18 +367,28 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
   }
 
   /**
-   * Send a column to the renderer again (light update, reload). A column the renderer does not have yet only joins `columnQueue` (it
+   * Send a column to the renderer again (new light, reload). A column the renderer does not have yet only joins `columnQueue` (it
    * appears in its turn, nearest first) and this resolves false.
    */
-  async loadChunk(pos: { x: number; z: number; y?: number }, isLightUpdate = false, reason = 'reload'): Promise<boolean> {
+  async loadChunk(pos: { x: number; z: number; y?: number }, reason = 'reload'): Promise<boolean> {
     if (!this.loadedChunks[`${pos.x},${pos.z}`]) {
       this.columnArrived(pos)
       return false
     }
-    return this.emitColumn(pos, isLightUpdate, reason)
+    return this.emitColumn(pos, reason)
   }
 
-  private async emitColumn(pos: { x: number; z: number; y?: number }, isLightUpdate: boolean, reason: string): Promise<boolean> {
+  /** @returns whether the renderer has it now. A chunk that cannot be read is reported and does not keep the others from being shown. */
+  private async emitColumn(pos: { x: number; z: number; y?: number }, reason: string): Promise<boolean> {
+    try {
+      return await this.tryEmitColumn(pos, reason)
+    } catch (err) {
+      console.error(`Chunk ${pos.x},${pos.z} cannot be shown (${reason}):`, err)
+      return false
+    }
+  }
+
+  private async tryEmitColumn(pos: { x: number; z: number; y?: number }, reason: string): Promise<boolean> {
     const key = `${pos.x},${pos.z}`
     const epoch = this.columnUnloadEpoch.get(key) ?? 0
     const [botX, botZ] = chunkPos(this.lastPos)
@@ -396,25 +409,20 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
       if (column) {
         // the server has it again (`chunkColumnLoad` of a column still drawn comes here through `loadChunk`)
         this.serverUnloadedColumns.delete(key)
-        const chunk = column.toJson()
         const worldConfig: WorldSizeParams = {
           minY: column.minY ?? 0,
           worldHeight: column.worldHeight ?? 256
         }
+        const chunk = packColumn(column, worldConfig.minY, worldConfig.worldHeight)
+        const dataLength = chunk.byteLength
 
-        this.emit('loadChunk', {
-          x: pos.x,
-          z: pos.z,
-          chunk,
-          blockEntities: column.blockEntities,
-          worldConfig,
-          isLightUpdate
-        })
+        // whoever shows it takes the packed chunk away
+        this.emit('loadChunk', { x: pos.x, z: pos.z, chunk, worldConfig })
         this.loadedChunks[`${pos.x},${pos.z}`] = true
 
         this.debugChunksInfo[`${pos.x},${pos.z}`] ??= { loads: [] }
         this.debugChunksInfo[`${pos.x},${pos.z}`].loads.push({
-          dataLength: chunk.length,
+          dataLength,
           reason,
           time: Date.now()
         })
@@ -427,14 +435,11 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
   }
 
   /**
-   * Request a light-only reload of a loaded column (e.g. after `update_light`).
+   * The light of a loaded column changed (`update_light`): it is sent to the renderer again. Only the sections where something is really
+   * different are meshed again.
    *
-   * Servers often send several light packets for the same column within one
-   * frame, and every `loadChunk` re-serializes the whole column and remeshes
-   * all of its sections. Requests are therefore coalesced: each column is
-   * reloaded at most once per frame, reading its latest state at flush time.
-   * Columns that are unloaded (or still waiting for the spiral load) by then
-   * are skipped, so a queued request never resurrects an unloaded column.
+   * Servers often send several light packets for the same column at once, so a column goes at most once per frame. Columns that are
+   * unloaded (or not shown yet) by then are skipped.
    */
   queueLightRemesh(x: number, z: number): void {
     this.pendingLightRemesh.add(`${x},${z}`)
@@ -455,10 +460,11 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
     for (const key of keys) {
       if (!this.loadedChunks[key] || this.waitingSpiralChunksLoad[key]) continue
       const [x, z] = key.split(',').map(Number)
-      void this.loadChunk({ x, z }, true, 'update_light')
+      void this.loadChunk({ x, z }, 'update_light')
     }
   }
 
+  /** Everything is taken off the screen and built anew (F3 + A). */
   reloadColumnGeometry(): Promise<void> {
     this.geometryReload ??= this.runColumnGeometryReload().finally(() => {
       this.geometryReload = undefined
@@ -469,31 +475,29 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
   private async runColumnGeometryReload(): Promise<void> {
     this.dropServerUnloadedColumns()
     const coords = this.loadedColumnsNearestFirst()
-    for (const [x, z] of coords) this.emit('unloadChunk', { x, z, preserveClientLight: true })
+    for (const [x, z] of coords) this.emit('unloadChunk', { x, z })
     for (const [x, z] of coords) {
       const key = `${x},${z}`
       if (!this.loadedChunks[key]) continue
       const epoch = this.columnUnloadEpoch.get(key) ?? 0
-      let reloaded = false
-      try {
-        reloaded = await this.loadChunk({ x, z }, false, 'geometry-reload')
-      } catch (error) {
-        console.warn(`Failed to reload column geometry ${key}`, error)
-      }
-      if (!reloaded && this.loadedChunks[key] && (this.columnUnloadEpoch.get(key) ?? 0) === epoch) {
+      const isSent = await this.loadChunk({ x, z }, 'geometry-reload')
+      if (!isSent && this.loadedChunks[key] && (this.columnUnloadEpoch.get(key) ?? 0) === epoch) {
         this.unloadChunk({ x, z })
       }
     }
   }
 
   /**
-   * Re-fetch and re-emit every loaded chunk (e.g. after mesher workers are recreated).
+   * Send every loaded chunk to the renderer again, it has lost them (another light mode, a worker that broke). They stay on the screen.
    */
   async reloadLoadedChunks(): Promise<void> {
     // the world has no data for them any more, they could not be meshed again
     this.dropServerUnloadedColumns()
     for (const [x, z] of this.loadedColumnsNearestFirst()) {
-      await this.loadChunk({ x, z }, false, 'mesher-reconfigure')
+      const key = `${x},${z}`
+      if (!this.loadedChunks[key]) continue
+      const isSent = await this.loadChunk({ x, z }, 'renderer-reload')
+      if (!isSent && this.loadedChunks[key]) this.unloadChunk({ x, z })
     }
   }
 

@@ -1,5 +1,5 @@
 import type { BlockStateModelInfo, CustomBlockModels, MesherConfig, MesherGeometryOutput } from '../mesher-shared/shared'
-import type { MeshSnapshot } from '../mesher-shared/snapshotWorld'
+import type { MeshSnapshot } from './snapshot'
 
 /**
  * How the parts of the renderer that turn the world into geometry talk to each other:
@@ -15,6 +15,18 @@ import type { MeshSnapshot } from '../mesher-shared/snapshotWorld'
  *
  * Section and chunk coordinates are blocks / 16.
  */
+
+export const WORLD_WORKER_SCRIPT = 'worldWorker.js'
+export const MESH_WORKER_SCRIPT = 'mesherWasm.js'
+
+/** Sent by `preloadMesherWorkerScript` to see that a worker script can run at all. */
+export type WorkerPing = { type: 'mc-web-ping'; t?: number }
+
+export const answerPing = (scope: DedicatedWorkerGlobalScope, message: { type: string }): boolean => {
+  if (message.type !== 'mc-web-ping') return false
+  scope.postMessage({ type: 'mc-web-pong', workerIndex: 0, t: (message as WorkerPing).t, recvAt: performance.now() })
+  return true
+}
 
 export type LightTableData = { emission: Uint8Array; opacity: Uint8Array; faces: Uint32Array }
 
@@ -98,8 +110,8 @@ export type MeshJob = {
   group: number
   groupSize: number
   snapshot: MeshSnapshot
-  /** By chunk key in blocks ("x,z"), only of the chunks in the snapshot. */
-  customModels?: Array<[string, CustomBlockModels]>
+  /** Of the chunk the section is in. */
+  customModels?: CustomBlockModels
 }
 
 export type MeshToWorld =

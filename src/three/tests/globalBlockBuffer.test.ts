@@ -3,7 +3,6 @@ import * as THREE from 'three'
 import { GlobalBlockBuffer } from '../globalBlockBuffer'
 import { buildVisibleCubeSpans } from '../cubeDrawSpans'
 import { createCubeBlockMaterial } from '../shaders/cubeBlockShader'
-import { packWord3 } from '../../wasm-mesher/bridge/shaderCubeBridge'
 
 type BufferInternals = {
   pendingRanges: Array<{ start: number; end: number }>
@@ -23,7 +22,7 @@ function makeSectionWords(faceW0: number[]): Uint32Array {
     words[i * 4] = faceW0[i]!
     words[i * 4 + 1] = 0
     words[i * 4 + 2] = 0
-    words[i * 4 + 3] = packWord3(0, 0)
+    words[i * 4 + 3] = 0
   }
   return words
 }

@@ -1,14 +1,51 @@
 import * as THREE from 'three'
 import type { WorldRendererThree } from './worldRendererThree'
-import type { ExportedSection, ExportedWorldGeometry } from '../mesher-shared/exportedGeometryTypes'
 import { calculateSkyLightSimple } from '../lib/skyLight'
 import { bakeLegacyVertexColors } from '../lib/bakeLegacyLight'
-import { getShaderCubeResources } from '../wasm-mesher/bridge/shaderCubeBridge'
 import { SHADER_CUBES_FORMAT_VERSION } from '../mesher-shared/shaderCubeFormat'
 import { createCubeBlockMaterial, setCubeSkyLevel } from './shaders/cubeBlockShader'
+import { getTintPaletteTexture } from './shaders/tintPalette'
 import { createShaderCubeMesh } from './shaderCubeMesh'
 
-export type { ExportedSection, ExportedWorldGeometry } from '../mesher-shared/exportedGeometryTypes'
+export interface ExportedSection {
+  key: string
+  position: { x: number; y: number; z: number }
+  geometry: {
+    positions: number[]
+    normals: number[]
+    colors: number[]
+    skyLights: number[]
+    blockLights: number[]
+    uvs: number[]
+    indices: number[]
+  }
+  blendGeometry?: {
+    positions: number[]
+    normals: number[]
+    colors: number[]
+    skyLights: number[]
+    blockLights: number[]
+    uvs: number[]
+    indices: number[]
+  }
+  shaderCubes?: {
+    words: Uint32Array
+    count: number
+    formatVersion: typeof SHADER_CUBES_FORMAT_VERSION
+  }
+  visibilitySet?: number
+}
+
+export interface ExportedWorldGeometry {
+  version: string
+  exportedAt: string
+  camera: {
+    position: { x: number; y: number; z: number }
+    rotation: { pitch: number; yaw: number }
+  }
+  sections: ExportedSection[]
+  textureAtlasDataUrl?: string
+}
 
 const GEOMETRY_EXPORT_GROUP_NAME = 'geometry-export-root'
 
@@ -165,11 +202,7 @@ function shaderMaterialForExport(legacyMaterial: THREE.Material, skyLevel: numbe
   const shaderMat = createCubeBlockMaterial()
   shaderMat.uniforms.u_atlas.value = atlas
   setCubeSkyLevel(shaderMat, skyLevel)
-  const resources = getShaderCubeResources()
-  if (!resources) return null
-  const { tintPalette } = resources
-  if (!tintPalette.isReady()) tintPalette.createTexture()
-  shaderMat.uniforms.u_tintPalette.value = tintPalette.getTexture()
+  shaderMat.uniforms.u_tintPalette.value = getTintPaletteTexture()
   return shaderMat
 }
 

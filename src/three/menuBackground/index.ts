@@ -38,7 +38,6 @@ export type {
   RendererOptionPerformance,
   RendererPerformanceLevel,
   RendererVisualProfileId,
-  RendererMesherPipeline,
   RendererShaderCubeDebugMode,
   RendererOptionMeta,
   RendererStorageOptions

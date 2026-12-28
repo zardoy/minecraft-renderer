@@ -1,16 +1,14 @@
 //! The `World` and the snapshot mesher for JavaScript.
 //!
 //! The world worker keeps one `WasmWorld`. A snapshot leaves it as plain typed arrays, so it can be transferred
-//! to any mesh worker, which turns it into geometry with `meshSnapshot` and keeps nothing.
+//! to any mesh worker, which finds the visible faces in it with `WasmMesher` and keeps nothing.
 
 use wasm_bindgen::prelude::*;
 
 use crate::column_dump::parse_column;
 use crate::column_store::{Channel, Snapshot, SNAPSHOT_VOLUME};
+use crate::faces::{visible_faces, BlockTraits, FaceLight};
 use crate::light_solver::LightTables;
-use crate::mesher::{generate_from_snapshot, BlockLists};
-use crate::parser_v16_v17::{parse_chunk_sections_v16_v17_sections, parse_update_light_v17_sections};
-use crate::parser_v18plus::{parse_map_chunk_v18plus_sections, McVersionFlags};
 use crate::world::{Group, Job, Work, World, WorldOptions};
 
 fn error(message: impl std::fmt::Display) -> JsError {
@@ -86,16 +84,6 @@ impl WorldSnapshot {
     pub fn missing_columns(&self) -> u32 {
         self.snapshot.missing_columns
     }
-
-    #[wasm_bindgen(getter, js_name = missingBlockLight)]
-    pub fn missing_block_light(&self) -> u32 {
-        self.snapshot.missing_block_light
-    }
-
-    #[wasm_bindgen(getter, js_name = missingSkyLight)]
-    pub fn missing_sky_light(&self) -> u32 {
-        self.snapshot.missing_sky_light
-    }
 }
 
 #[wasm_bindgen]
@@ -125,42 +113,6 @@ impl WasmWorld {
         let options = WorldOptions { use_server_light, light_has_own_packets, ..WorldOptions::new(world_min_y, world_height, has_sky_light) };
         let tables = (!emission.is_empty()).then(|| LightTables::new(emission, light_block, faces));
         Ok(Self { world: World::new(options, tables, invisible_states) })
-    }
-
-    /// 1.18+: the raw `map_chunk` packet, light included. Returns the chunk coordinates.
-    #[wasm_bindgen(js_name = loadMapChunkV18Plus)]
-    pub fn load_map_chunk_v18plus(&mut self, packet: &[u8], protocol: i32, block_bits: u8, biome_bits: u8, now: f64) -> Result<Vec<i32>, JsError> {
-        let flags = McVersionFlags::for_protocol(protocol);
-        let sections = self.world.store().section_count();
-        let chunk = parse_map_chunk_v18plus_sections(packet, sections, block_bits, biome_bits, flags).map_err(error)?;
-        self.world.load_column((chunk.x, chunk.z), chunk.sections, Some(chunk.light), now);
-        Ok(vec![chunk.x, chunk.z])
-    }
-
-    /// 1.16 and 1.17: the section data of `map_chunk`. The light comes with `lightPacketV17`, before or after it.
-    #[wasm_bindgen(js_name = loadSectionsV16V17)]
-    pub fn load_sections_v16_v17(
-        &mut self,
-        cx: i32,
-        cz: i32,
-        chunk_data: &[u8],
-        bit_map: &[u32],
-        block_bits: u8,
-        biomes: Option<Vec<i32>>,
-        now: f64,
-    ) -> Result<(), JsError> {
-        let count = self.world.store().section_count();
-        let sections = parse_chunk_sections_v16_v17_sections(chunk_data, bit_map, count, block_bits, biomes.as_deref(), 1).map_err(error)?;
-        self.world.load_column((cx, cz), sections, None, now);
-        Ok(())
-    }
-
-    /// 1.16 and 1.17: the raw `update_light` packet. The column does not have to be there yet.
-    #[wasm_bindgen(js_name = lightPacketV17)]
-    pub fn light_packet_v17(&mut self, packet: &[u8], now: f64) -> Result<(), JsError> {
-        let packet = parse_update_light_v17_sections(packet, self.world.store().section_count()).map_err(error)?;
-        self.world.server_light((packet.x, packet.z), packet.light, now);
-        Ok(())
     }
 
     /// A column of any version, made by `packColumn`, see column_dump.rs.
@@ -281,32 +233,30 @@ impl WasmWorld {
     }
 }
 
-/// Faces of a section from a snapshot, the same result type as `generate_geometry`.
-#[wasm_bindgen(js_name = meshSnapshot)]
-pub fn mesh_snapshot(
-    sx: i32,
-    sy: i32,
-    sz: i32,
-    states: Vec<u16>,
-    light: Vec<u8>,
-    invisible_blocks: &[u16],
-    transparent_blocks: &[u16],
-    no_ao_blocks: &[u16],
-    cull_identical_blocks: &[u16],
-    occluding_blocks: &[u16],
-    enable_lighting: bool,
-    smooth_lighting: bool,
-) -> Result<JsValue, JsError> {
-    if states.len() != SNAPSHOT_VOLUME || light.len() != SNAPSHOT_VOLUME {
-        return Err(error(format!("a snapshot has {SNAPSHOT_VOLUME} blocks, got {} and {} of light", states.len(), light.len())));
+/// Makes the visible faces of snapshots. Knows the block states of one version and keeps nothing of the world.
+#[wasm_bindgen]
+pub struct WasmMesher {
+    traits: BlockTraits,
+}
+
+#[wasm_bindgen]
+impl WasmMesher {
+    /// The traits of every block state, see `getBlockTraits`.
+    #[wasm_bindgen(constructor)]
+    pub fn new(traits: Vec<u8>) -> Result<Self, JsError> {
+        BlockTraits::new(traits).map(|traits| Self { traits }).ok_or_else(|| error("there have to be the traits of 65536 block states"))
     }
-    let snapshot = Snapshot { key: (sx, sy, sz), revision: 0, states, light, biomes: Vec::new(), missing_columns: 0, missing_block_light: 0, missing_sky_light: 0 };
-    let lists = BlockLists {
-        invisible: invisible_blocks,
-        transparent: transparent_blocks,
-        no_ao: no_ao_blocks,
-        cull_identical: cull_identical_blocks,
-        occluding: occluding_blocks,
-    };
-    serde_wasm_bindgen::to_value(&generate_from_snapshot(&snapshot, lists, enable_lighting, smooth_lighting)).map_err(error)
+
+    /// See `visible_faces`. `states` and `light` of a snapshot.
+    pub fn faces(&self, states: &[u16], light: &[u8], lighting: bool, smooth: bool) -> Result<Vec<u32>, JsError> {
+        if states.len() != SNAPSHOT_VOLUME || light.len() != SNAPSHOT_VOLUME {
+            return Err(error(format!("a snapshot has {SNAPSHOT_VOLUME} blocks, got {} and {} of light", states.len(), light.len())));
+        }
+        let face_light = match (lighting, smooth) {
+            (false, _) => FaceLight::Off,
+            (true, false) => FaceLight::Flat,
+            (true, true) => FaceLight::Smooth,
+        };
+        Ok(visible_faces(states, light, &self.traits, face_light))
+    }
 }

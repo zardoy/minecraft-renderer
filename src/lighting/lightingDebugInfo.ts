@@ -12,6 +12,8 @@ export type LightingDebugInfo = {
   sky: number | undefined
   /** The client light engine was requested but is not running (unsupported version, worker failed, ...). */
   clientEngineUnavailableReason: string | null
+  /** Where the light of the loaded chunks came from. `waitedInVain`: the server announced no light and never sent any. */
+  chunks?: { fromServer: number; calculated: number; waitedInVain: number }
 }
 
 export function resolveLightingMode(enableLighting: boolean, clientEngineRunning: boolean): LightingMode {
@@ -30,8 +32,14 @@ export function lightingModeLabel(info: Pick<LightingDebugInfo, 'mode' | 'client
   }
 }
 
-/** The F3 line, e.g. `Light: 14 (12 sky) (Client Engine)` */
+/** The F3 line, e.g. `Light: 14 (12 sky) (Client Engine: 80 from server, 1 calculated)` */
 export function formatLightingLine(info: LightingDebugInfo): string {
   const value = (v: number | undefined) => (v === undefined ? '?' : String(v))
-  return `Light: ${value(info.block)} (${value(info.sky)} sky) (${lightingModeLabel(info)})`
+  let source = lightingModeLabel(info)
+  if (info.chunks && info.mode !== 'disabled') {
+    const { fromServer, calculated, waitedInVain } = info.chunks
+    source += `: ${fromServer} from server, ${calculated} calculated`
+    if (waitedInVain > 0) source += `, ${waitedInVain} waited in vain`
+  }
+  return `Light: ${value(info.block)} (${value(info.sky)} sky) (${source})`
 }

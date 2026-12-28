@@ -111,14 +111,6 @@ function makeQuadArrays() {
 function makeEmptyGeometry(key: string, visibilitySet = ALL_OPEN): MesherGeometryOutput {
   const [x, y, z] = key.split(',').map(Number)
   return {
-    sectionYNumber: 0,
-    chunkKey: `${x},${z}`,
-    sectionStartY: y!,
-    sectionEndY: y! + 16,
-    sectionStartX: x!,
-    sectionEndX: x! + 16,
-    sectionStartZ: z!,
-    sectionEndZ: z! + 16,
     sx: x! + 8,
     sy: y! + 8,
     sz: z! + 8,
@@ -130,13 +122,9 @@ function makeEmptyGeometry(key: string, visibilitySet = ALL_OPEN): MesherGeometr
     blockLights: new Float32Array(0),
     uvs: new Float32Array(0),
     indices: new Uint32Array(0),
-    indicesCount: 0,
-    using32Array: true,
-    tiles: {},
     heads: {},
     signs: {},
     banners: {},
-    hadErrors: false,
     blocksCount: 0
   }
 }
@@ -150,14 +138,13 @@ function makeSolidGeometry(key: string, visibilitySet = SOLID): MesherGeometryOu
   geo.blockLights = quad.blockLights
   geo.uvs = quad.uvs
   geo.indices = quad.indices
-  geo.indicesCount = 6
   geo.normals = new Float32Array(12)
   geo.blocksCount = 1
   return geo
 }
 
 function loadColumn(renderer: WorldRendererThree, x: number, z: number) {
-  renderer.addColumn(x, z, [], false)
+  renderer.addColumn({ x, z, chunk: new Uint32Array(), worldConfig: renderer.worldSizeParams })
 }
 
 function revealColumn(renderer: WorldRendererThree, x: number, z: number) {
@@ -269,14 +256,12 @@ function createWorldRendererThree(worldSizeParams = { minY: 0, worldHeight: 256 
 
   const renderer = new WorldRendererThree(glRenderer, initOptions, displayOptions as DisplayWorldOptions)
   renderer.active = true
-  renderer.workers = [{ postMessage: vi.fn() }, { postMessage: vi.fn() }]
   renderer.viewDistance = 4
   renderer.chunkMeshManager.updateViewDistance(4)
   renderer.viewerChunkPosition = new Vec3(0, 64, 0)
   renderer.worldSizeParams = worldSizeParams
   renderer.worldRendererConfig.smartCull = true
   renderer.playerStateReactive.gameMode = 'survival'
-  vi.spyOn(renderer.cameraCollisionBlockCache, 'ingestColumn').mockImplementation(() => {})
   return renderer
 }
 
@@ -308,9 +293,6 @@ function runBypassCull(renderer: WorldRendererThree, cameraY = 8, cameraZ = 8) {
   const smartCull = renderer.isSmartCullEnabled()
   renderer.chunkMeshManager.notifySmartCullChanged(smartCull)
   renderer.chunkMeshManager.updateSectionCullAndSort(camera, cameraX, cameraY, cameraZ, smartCull)
-}
-function flushPendingGeometry(renderer: WorldRendererThree) {
-  ;(renderer as unknown as { applyPendingSectionUpdates: () => void }).applyPendingSectionUpdates()
 }
 
 function runManagerCull(manager: ChunkMeshManager, cameraY = 8) {
@@ -355,7 +337,7 @@ describe('ChunkMeshManager occlusion grid helpers', () => {
 describe('WorldRendererThree occlusion lifecycle wiring', () => {
   test('addColumn registers placeholder grid using production worldMaxYRender', () => {
     const renderer = createWorldRendererThree({ minY: -64, worldHeight: 384 })
-    renderer.addColumn(0, 0, [], false)
+    loadColumn(renderer, 0, 0)
 
     expect(renderer.worldMaxYRender).toBe(320)
     expect(renderer.chunkMeshManager.hasRegisteredOcclusionSection('0,-64,0')).toBe(true)
@@ -366,7 +348,7 @@ describe('WorldRendererThree occlusion lifecycle wiring', () => {
 
   test('addColumn on pre-1.18 world registers 0 through 240', () => {
     const renderer = createWorldRendererThree({ minY: 0, worldHeight: 256 })
-    renderer.addColumn(0, 0, [], false)
+    loadColumn(renderer, 0, 0)
 
     expect(renderer.worldMaxYRender).toBe(256)
     expect(renderer.chunkMeshManager.hasRegisteredOcclusionSection('0,240,0')).toBe(true)
@@ -376,12 +358,12 @@ describe('WorldRendererThree occlusion lifecycle wiring', () => {
 
   test('missing air section stays registered; camera in air sees terrain below (RC1b)', () => {
     const renderer = createWorldRendererThree()
-    renderer.addColumn(0, 0, [], false)
+    loadColumn(renderer, 0, 0)
 
     expect(renderer.chunkMeshManager.hasRegisteredOcclusionSection('0,80,0')).toBe(true)
     expect(renderer.sectionObjects['0,80,0']).toBeUndefined()
 
-    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', geometry: makeSolidGeometry('0,64,0') })
+    renderer.showSection('0,64,0', makeSolidGeometry('0,64,0'))
 
     runCull(renderer, 84)
     const visible = renderer.chunkMeshManager['sectionOcclusionCull'].getVisibleKeys()
@@ -390,15 +372,11 @@ describe('WorldRendererThree occlusion lifecycle wiring', () => {
     renderer.chunkMeshManager.dispose()
   })
 
-  test('handleWorkerMessage with empty geometry overwrites placeholder visibility', () => {
+  test('a section without anything to draw overwrites placeholder visibility', () => {
     const renderer = createWorldRendererThree()
-    renderer.addColumn(0, 0, [], false)
+    loadColumn(renderer, 0, 0)
 
-    renderer.handleWorkerMessage({
-      type: 'geometry',
-      key: '0,64,0',
-      geometry: makeEmptyGeometry('0,64,0', SOLID)
-    })
+    renderer.showSection('0,64,0', makeEmptyGeometry('0,64,0', SOLID))
 
     expect(sectionVisibilitySet(renderer, '0,64,0')).toBe(SOLID)
     expect(renderer.sectionObjects['0,64,0']).toBeUndefined()
@@ -407,19 +385,18 @@ describe('WorldRendererThree occlusion lifecycle wiring', () => {
 
   test('remesh solid to air to solid updates visibility and mesh lifecycle', () => {
     const renderer = createWorldRendererThree()
-    renderer.addColumn(0, 0, [], false)
+    loadColumn(renderer, 0, 0)
 
-    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', geometry: makeSolidGeometry('0,64,0') })
+    renderer.showSection('0,64,0', makeSolidGeometry('0,64,0'))
     expect(renderer.sectionObjects['0,64,0']).toBeDefined()
     expect(sectionVisibilitySet(renderer, '0,64,0')).toBe(SOLID)
 
-    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', geometry: makeEmptyGeometry('0,64,0', ALL_OPEN) })
-    flushPendingGeometry(renderer)
+    renderer.showSection('0,64,0', makeEmptyGeometry('0,64,0', ALL_OPEN))
     expect(renderer.sectionObjects['0,64,0']).toBeUndefined()
     expect(renderer.chunkMeshManager.hasRegisteredOcclusionSection('0,64,0')).toBe(true)
     expect(sectionVisibilitySet(renderer, '0,64,0')).toBe(ALL_OPEN)
 
-    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', geometry: makeSolidGeometry('0,64,0') })
+    renderer.showSection('0,64,0', makeSolidGeometry('0,64,0'))
     expect(renderer.sectionObjects['0,64,0']).toBeDefined()
     expect(sectionVisibilitySet(renderer, '0,64,0')).toBe(SOLID)
     renderer.chunkMeshManager.dispose()
@@ -427,8 +404,8 @@ describe('WorldRendererThree occlusion lifecycle wiring', () => {
 
   test('removeColumn tears down the occlusion grid', () => {
     const renderer = createWorldRendererThree()
-    renderer.addColumn(0, 0, [], false)
-    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', geometry: makeSolidGeometry('0,64,0') })
+    loadColumn(renderer, 0, 0)
+    renderer.showSection('0,64,0', makeSolidGeometry('0,64,0'))
 
     renderer.removeColumn(0, 0)
 
@@ -439,7 +416,7 @@ describe('WorldRendererThree occlusion lifecycle wiring', () => {
 
   test('isPositionOcclusionVisible waits for finishedSections when grid registered', () => {
     const renderer = createWorldRendererThree()
-    renderer.addColumn(0, 0, [], false)
+    loadColumn(renderer, 0, 0)
     runCull(renderer, 84)
 
     renderer.finishedSections = {}
@@ -513,9 +490,9 @@ describe('pending bypass', () => {
     loadColumn(renderer, 16, 0)
     loadColumn(renderer, 32, 0)
 
-    renderer.handleWorkerMessage({ type: 'geometry', key: '0,0,0', geometry: makeSolidGeometry('0,0,0', ALL_OPEN) })
-    renderer.handleWorkerMessage({ type: 'geometry', key: '16,0,0', geometry: makeSolidGeometry('16,0,0', SOLID) })
-    renderer.handleWorkerMessage({ type: 'geometry', key: '32,0,0', geometry: makeSolidGeometry('32,0,0', ALL_OPEN) })
+    renderer.showSection('0,0,0', makeSolidGeometry('0,0,0', ALL_OPEN))
+    renderer.showSection('16,0,0', makeSolidGeometry('16,0,0', SOLID))
+    renderer.showSection('32,0,0', makeSolidGeometry('32,0,0', ALL_OPEN))
 
     revealColumn(renderer, 0, 0)
     revealColumn(renderer, 16, 0)
@@ -538,64 +515,6 @@ describe('pending bypass', () => {
     expect(drawKeys).toContain('32,0,0')
     expect(cull.isSectionVisible('32,0,0')).toBe(false)
 
-    renderer.chunkMeshManager.dispose()
-  })
-})
-
-describe('mesher unchanged replies', () => {
-  test('an unchanged reply keeps the mesh the section shows (no rebuild)', () => {
-    const renderer = createWorldRendererThree()
-    loadColumn(renderer, 0, 0)
-    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', geometry: makeSolidGeometry('0,64,0'), geometryId: 41 })
-    const shown = renderer.sectionObjects['0,64,0']
-    expect(shown).toBeDefined()
-    expect(renderer.installedGeometryIds.get('0,64,0')).toBe(41)
-    const requestFull = vi.spyOn(renderer, 'requestFullGeometry').mockImplementation(() => {})
-
-    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', unchanged: true, sameAs: 41 } as never)
-    flushPendingGeometry(renderer)
-
-    expect(renderer.sectionObjects['0,64,0']).toBe(shown)
-    expect(requestFull).not.toHaveBeenCalled()
-    renderer.chunkMeshManager.dispose()
-  })
-
-  test('an unchanged reply about a mesh that is not the one shown asks for the full mesh', () => {
-    const renderer = createWorldRendererThree()
-    loadColumn(renderer, 0, 0)
-    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', geometry: makeSolidGeometry('0,64,0'), geometryId: 41 })
-    const requestFull = vi.spyOn(renderer, 'requestFullGeometry').mockImplementation(() => {})
-
-    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', unchanged: true, sameAs: 40 } as never)
-    expect(requestFull).toHaveBeenCalledWith('0,64,0')
-    renderer.chunkMeshManager.dispose()
-  })
-
-  test('an unchanged reply while a newer mesh is buffered asks for the full mesh', () => {
-    const renderer = createWorldRendererThree()
-    loadColumn(renderer, 0, 0)
-    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', geometry: makeSolidGeometry('0,64,0'), geometryId: 41 })
-    // an existing section's next mesh is buffered until the group flush
-    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', geometry: makeEmptyGeometry('0,64,0', ALL_OPEN), geometryId: 42 })
-    const requestFull = vi.spyOn(renderer, 'requestFullGeometry').mockImplementation(() => {})
-    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', unchanged: true, sameAs: 41 } as never)
-    expect(requestFull).toHaveBeenCalledWith('0,64,0')
-    renderer.chunkMeshManager.dispose()
-  })
-
-  test('the installed id follows the group flush and is forgotten with the column', () => {
-    const renderer = createWorldRendererThree()
-    loadColumn(renderer, 0, 0)
-    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', geometry: makeSolidGeometry('0,64,0'), geometryId: 41 })
-    renderer.handleWorkerMessage({ type: 'geometry', key: '0,64,0', geometry: makeEmptyGeometry('0,64,0', ALL_OPEN), geometryId: 42 })
-    expect(renderer.installedGeometryIds.get('0,64,0')).toBe(41)
-    flushPendingGeometry(renderer)
-    expect(renderer.installedGeometryIds.get('0,64,0')).toBe(42)
-    // a mesh without an id (legacy mesher): the next one must come in full
-    renderer.handleWorkerMessage({ type: 'geometry', key: '0,80,0', geometry: makeSolidGeometry('0,80,0') })
-    expect(renderer.installedGeometryIds.has('0,80,0')).toBe(false)
-    renderer.removeColumn(0, 0)
-    expect(renderer.installedGeometryIds.size).toBe(0)
     renderer.chunkMeshManager.dispose()
   })
 })

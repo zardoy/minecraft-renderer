@@ -9,7 +9,7 @@
 //! Rules (vanilla 1.17+): a step costs max(1, light block of the block that is entered), sky light 15 goes down without
 //! loss while the light block is 0, and no light passes between two blocks whose touching faces together cover the side.
 
-use crate::chunk_parser_common::{BLOCK_SECTION_VOLUME, LIGHT_SECTION_BUFFER_BYTES};
+use crate::column_store::{BLOCK_SECTION_VOLUME, LIGHT_SECTION_BUFFER_BYTES};
 use crate::column_store::{
     changed_light, channel_mut, channel_ref, set_nibble, Blocks, Channel, Column, ColumnStore, Light, SectionKey, ALL_NEIGHBOURS,
 };

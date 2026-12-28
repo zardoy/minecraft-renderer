@@ -3,8 +3,17 @@ import { Vec3 } from 'vec3'
 import { Block } from 'prismarine-block'
 import { IndexedData } from 'minecraft-data'
 import * as THREE from 'three'
-import { BlockModelPartsResolved } from './world'
-import { BlockElement, buildElementRotation, buildRotationMatrix, elemFaces, matmul3, matmulmat3, vecadd3, vecsub3 } from './modelsGeometryCommon'
+import {
+  BlockElement,
+  type BlockModelPartsResolved,
+  buildElementRotation,
+  buildRotationMatrix,
+  elemFaces,
+  matmul3,
+  matmulmat3,
+  vecadd3,
+  vecsub3
+} from './modelsGeometryCommon'
 
 type NeighborSide = 'up' | 'down' | 'east' | 'west' | 'north' | 'south'
 

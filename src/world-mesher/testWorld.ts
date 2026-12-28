@@ -2,9 +2,10 @@ import { readFileSync } from 'node:fs'
 import Chunks from 'prismarine-chunk'
 import { Vec3 } from 'vec3'
 import { buildLightTables, loadLightTables } from '../lighting/tables/lightTablesRuntime'
-import { getBlockMeta } from '../wasm-mesher/bridge/convertChunk'
+import { BlockTrait, getBlockTraits, statesWith } from '../mesher-shared/blockTraits'
 import type { MeshPort } from './worldHost'
-import type { WorldOptions } from './messages'
+import type { PageToMesh, PageToWorld, WorldOptions } from './messages'
+import type { WorldClientWorker } from './worldClient'
 
 /** Helpers of the tests in this folder. */
 
@@ -33,7 +34,7 @@ export const testWorldOptions = (id: number, height = 48): WorldOptions => {
     height,
     lowestSection: 0,
     light: { hasSkyLight: true, useServerLight: true, lightHasOwnPackets: false, tables },
-    invisibleStates: getBlockMeta(TEST_VERSION).invisibleBlocks
+    invisibleStates: statesWith(getBlockTraits(TEST_VERSION), BlockTrait.invisible)
   }
 }
 
@@ -59,5 +60,37 @@ export class FakePort implements MeshPort {
 
   receive(data: unknown) {
     this.onmessage?.call(this as unknown as MessagePort, { data } as MessageEvent)
+  }
+}
+
+/** A worker that does nothing but remember what it was told. */
+/** `Message`: what the page sends to it. */
+export class FakeWorker<Message extends { type: string } = any> implements WorldClientWorker {
+  sent: Message[] = []
+  terminated = false
+  onmessage: Worker['onmessage'] = null
+  onerror: Worker['onerror'] = null
+
+  constructor(readonly script: string) {}
+
+  postMessage(message: unknown) {
+    this.sent.push(message as Message)
+  }
+
+  terminate() {
+    this.terminated = true
+  }
+
+  receive(data: unknown) {
+    this.onmessage?.call(this as unknown as Worker, { data } as MessageEvent)
+  }
+
+  fail(message: string) {
+    this.onerror?.call(this as any, { message } as ErrorEvent)
+  }
+
+  /** What came since the last call. */
+  take<T extends Message['type']>(...types: T[]) {
+    return this.sent.splice(0).filter((message): message is Extract<Message, { type: T }> => types.length === 0 || types.includes(message.type as T))
   }
 }

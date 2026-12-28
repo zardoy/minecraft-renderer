@@ -18,9 +18,6 @@ type MeshWorker = {
 const JOBS_PER_WORKER = 2
 const STATS_INTERVAL = 500
 
-const columnsAround = (sx: number, sz: number) =>
-  Array.from({ length: 9 }, (_, index) => `${(sx + (index % 3) - 1) * 16},${(sz + Math.floor(index / 3) - 1) * 16}`)
-
 /**
  * The world worker without the worker: owns the `WasmWorld`, does its light work in small pieces and gives its mesh jobs to the mesh
  * workers. The decisions what comes first are in Rust (world.rs), this only carries them out.
@@ -51,13 +48,13 @@ export class WorldHost {
         break
       case 'column': {
         const { cx, cz, words, customModels } = message
-        if (customModels) this.customModels.set(`${cx * 16},${cz * 16}`, customModels)
+        if (customModels) this.customModels.set(`${cx},${cz}`, customModels)
         this.needWorld().loadColumn(cx, cz, words, this.now())
         this.heightmapsDue.add(`${cx},${cz}`)
         break
       }
       case 'unload':
-        this.customModels.delete(`${message.cx * 16},${message.cz * 16}`)
+        this.customModels.delete(`${message.cx},${message.cz}`)
         this.heightmapsDue.delete(`${message.cx},${message.cz}`)
         this.world?.unloadColumn(message.cx, message.cz)
         break
@@ -72,7 +69,7 @@ export class WorldHost {
       }
       case 'customModels': {
         const { cx, cz, sy, models } = message
-        this.customModels.set(`${cx * 16},${cz * 16}`, models)
+        this.customModels.set(`${cx},${cz}`, models)
         this.world?.meshAgain(cx, sy, cz)
         break
       }
@@ -117,7 +114,9 @@ export class WorldHost {
     // the last piece of light may have been the one a section was waiting for
     this.giveJobs()
     this.sendNews()
-    return wait < 0 ? undefined : wait
+    const statsWait = this.sendStats()
+    if (wait === 0 || statsWait === undefined) return wait < 0 ? undefined : wait
+    return wait < 0 ? statsWait : Math.min(wait, statsWait)
   }
 
   private needWorld(): WasmWorld {
@@ -128,6 +127,7 @@ export class WorldHost {
   private startWorld(options: WorldOptions) {
     this.world?.free()
     this.options = options
+    this.lastStats = ''
     this.customModels.clear()
     this.heightmapsDue.clear()
     this.watched.light.clear()
@@ -196,13 +196,8 @@ export class WorldHost {
         setup: this.setup,
         group,
         groupSize,
-        snapshot: { sx, sy, sz, revision, states, light, biomes, missingColumns }
-      }
-      if (this.customModels.size > 0) {
-        const models = columnsAround(sx, sz).flatMap(key =>
-          this.customModels.has(key) ? [[key, this.customModels.get(key)!] as [string, CustomBlockModels]] : []
-        )
-        if (models.length > 0) job.customModels = models
+        snapshot: { sx, sy, sz, revision, states, light, biomes, missingColumns },
+        customModels: this.customModels.get(`${sx},${sz}`)
       }
       next.jobs.push(`${sx},${sy},${sz}`)
       next.port.postMessage(job, [states.buffer as ArrayBuffer, light.buffer as ArrayBuffer, biomes.buffer as ArrayBuffer])
@@ -223,7 +218,6 @@ export class WorldHost {
     }
     this.heightmapsDue.clear()
     this.sendWatched()
-    if (this.now() - this.statsSentAt >= STATS_INTERVAL) this.sendStats()
   }
 
   private sendWatched() {
@@ -241,13 +235,17 @@ export class WorldHost {
     }
   }
 
-  private sendStats() {
-    this.statsSentAt = this.now()
+  /** The last numbers always get there. Returns after how many ms to try again when it is too early, `undefined`: nothing is due. */
+  private sendStats(): number | undefined {
     const stats = this.stats()
     const text = JSON.stringify(stats)
-    if (text === this.lastStats) return
+    if (text === this.lastStats) return undefined
+    const wait = this.statsSentAt + STATS_INTERVAL - this.now()
+    if (wait > 0) return wait
+    this.statsSentAt = this.now()
     this.lastStats = text
     this.toPage({ type: 'stats', world: this.options!.id, stats })
+    return undefined
   }
 
   stats(): WorldStats {

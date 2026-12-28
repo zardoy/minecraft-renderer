@@ -10,8 +10,7 @@ import {
 } from './cubeMultiDraw'
 import { VERTICES_PER_FACE, computeSectionOriginRel } from './shaders/cubeBlockShader'
 import { computeCameraRelativeUniforms, type RenderOrigin } from './shaders/legacyBlockShader'
-import { packWord2Empty } from '../wasm-mesher/bridge/shaderCubeBridge'
-import { isClientLightTraceEnabled, recordClientLightTrace, recordClientLightTraceGpuSample } from '../lighting/debug/clientLightTrace'
+import { WORD2 } from '../mesher-shared/shaderCubeFormat'
 
 type WebGLRendererInternals = THREE.WebGLRenderer & {
   properties: {
@@ -33,7 +32,8 @@ const INITIAL_CAPACITY_FACES = 512_000 // ~8 MB up front (4 words × 4 B), well 
 const GROWTH_INCREMENT_FACES = 1_000_000 // +16 MB per growth step instead of doubling
 const MAX_UPLOAD_FACES_PER_FRAME = 15_000 // face-indexed budget (chunksStorage uses 10k blocks)
 const FRAGMENTATION_THRESHOLD = 0.25
-const EMPTY_W2 = packWord2Empty()
+/** Of a place in the buffer that nothing is drawn from. */
+const EMPTY_W2 = 1 << WORD2.EMPTY_SHIFT
 
 /** CPU bytes per instanced cube face (a_w0..a_w3). */
 export const SHADER_CUBE_BYTES_PER_FACE = 16
@@ -210,30 +210,6 @@ export class GlobalBlockBuffer {
     return slot.count
   }
 
-  getGpuSlotTrace(sectionKey: string):
-    | {
-        displayedStart?: number
-        displayedCount?: number
-        candidateStart: number
-        candidateCount: number
-        pendingReplace: boolean
-        pendingMove: boolean
-        unuploadedRanges: number
-      }
-    | undefined {
-    const slot = this.sectionSlots.get(sectionKey)
-    if (!slot) return undefined
-    return {
-      displayedStart: this.getSectionDrawStart(sectionKey),
-      displayedCount: this.getSectionDrawCount(sectionKey),
-      candidateStart: slot.start,
-      candidateCount: slot.count,
-      pendingReplace: this.pendingReplace.has(sectionKey),
-      pendingMove: this.pendingMove?.key === sectionKey,
-      unuploadedRanges: this.pendingRanges.length
-    }
-  }
-
   getUploadEpoch(): number {
     return this.uploadEpoch
   }
@@ -337,20 +313,6 @@ export class GlobalBlockBuffer {
     this.markDirty(slot.start, slot.start + faceCount - 1)
     this.mesh.geometry.instanceCount = this.highWatermark
     this.layoutVersion++
-    if (isClientLightTraceEnabled()) {
-      const gpu = this.getGpuSlotTrace(sectionKey)
-      recordClientLightTrace({
-        phase: 'gpuStaged',
-        sectionKey,
-        displayedStart: gpu?.displayedStart,
-        displayedCount: gpu?.displayedCount,
-        candidateStart: gpu?.candidateStart,
-        candidateCount: gpu?.candidateCount,
-        pendingReplace: gpu?.pendingReplace,
-        pendingMove: gpu?.pendingMove,
-        unuploadedRanges: gpu?.unuploadedRanges
-      })
-    }
   }
 
   getLayoutVersion(): number {
@@ -457,20 +419,6 @@ export class GlobalBlockBuffer {
     this.markDirty(newStart, newStart + section.count - 1)
     this.pendingMove = { key: section.key, oldStart, newStart, count: section.count }
     this.layoutVersion++
-    if (isClientLightTraceEnabled()) {
-      const gpu = this.getGpuSlotTrace(section.key)
-      recordClientLightTrace({
-        phase: 'gpuStaged',
-        sectionKey: section.key,
-        displayedStart: gpu?.displayedStart,
-        displayedCount: gpu?.displayedCount,
-        candidateStart: gpu?.candidateStart,
-        candidateCount: gpu?.candidateCount,
-        pendingReplace: gpu?.pendingReplace,
-        pendingMove: true,
-        unuploadedRanges: gpu?.unuploadedRanges
-      })
-    }
   }
 
   uploadDirtyRange(): void {
@@ -494,13 +442,6 @@ export class GlobalBlockBuffer {
       r.start = offset + count
     }
     this.uploadEpoch++
-    if (isClientLightTraceEnabled()) {
-      recordClientLightTraceGpuSample('gpuUploaded', this.highWatermark, () => ({
-        phase: 'gpuUploaded',
-        unuploadedRanges: this.pendingRanges.length,
-        drawableFaces: this.highWatermark
-      }))
-    }
   }
 
   setCameraOrigin(renderOrigin: RenderOrigin, x: number, y: number, z: number): void {
@@ -777,27 +718,11 @@ export class GlobalBlockBuffer {
     this.mesh.geometry.instanceCount = this.highWatermark
     this.layoutVersion++
     this.uploadEpoch++
-    if (isClientLightTraceEnabled()) {
-      const gpu = this.getGpuSlotTrace(key)
-      recordClientLightTrace({
-        phase: 'gpuCommitted',
-        sectionKey: key,
-        displayedStart: gpu?.displayedStart,
-        displayedCount: gpu?.displayedCount,
-        candidateStart: gpu?.candidateStart,
-        candidateCount: gpu?.candidateCount,
-        pendingReplace: false,
-        pendingMove: gpu?.pendingMove,
-        unuploadedRanges: gpu?.unuploadedRanges
-      })
-    }
   }
 
   private finalizePendingMove(): void {
     const move = this.pendingMove
     if (!move) return
-    const movedKey = move.key
-
     const { oldStart, count } = move
     this.zeroAndFreeSlot(oldStart, count)
     this.shrinkHighWatermark()
@@ -805,20 +730,6 @@ export class GlobalBlockBuffer {
     this.pendingMove = null
     this.layoutVersion++
     this.uploadEpoch++
-    if (isClientLightTraceEnabled()) {
-      const gpu = this.getGpuSlotTrace(movedKey)
-      recordClientLightTrace({
-        phase: 'gpuCommitted',
-        sectionKey: movedKey,
-        displayedStart: gpu?.displayedStart,
-        displayedCount: gpu?.displayedCount,
-        candidateStart: gpu?.candidateStart,
-        candidateCount: gpu?.candidateCount,
-        pendingReplace: gpu?.pendingReplace,
-        pendingMove: false,
-        unuploadedRanges: gpu?.unuploadedRanges
-      })
-    }
   }
 
   private shrinkHighWatermark(): void {

@@ -1,5 +1,5 @@
 import { describeError, isPanic, loadWasm } from './loadWasm'
-import type { PageToWorld, WorldToPage } from './messages'
+import { answerPing, type PageToWorld, type WorldToPage } from './messages'
 import { WorldHost } from './worldHost'
 
 /** World worker: drives a `WorldHost`. See messages.ts. */
@@ -57,6 +57,7 @@ const handle = (message: PageToWorld) => {
 }
 
 scope.onmessage = ({ data }: MessageEvent<PageToWorld>) => {
+  if (answerPing(scope, data)) return
   if (host) handle(data)
   else early.push(data)
 }

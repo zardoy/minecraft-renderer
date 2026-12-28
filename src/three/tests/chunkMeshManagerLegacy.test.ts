@@ -9,7 +9,8 @@ import { ChunkMeshManager } from '../chunkMeshManager'
 import type { WorldRendererThree } from '../worldRendererThree'
 import { BlockEffects } from '../blockEffects'
 import type { MesherGeometryOutput } from '../../mesher-shared/shared'
-import { renderWasmOutputToGeometry } from '../../wasm-mesher/bridge/render-from-wasm'
+import { CubeFaces } from '../../world-mesher/cubeFaces'
+import { SHADER_CUBES_FORMAT_VERSION } from '../../mesher-shared/shaderCubeFormat'
 
 function makeQuadArrays() {
   const positions = new Float32Array([-1, -1, -1, -1, 1, -1, -1, 1, 1, -1, -1, 1])
@@ -24,14 +25,6 @@ function makeQuadArrays() {
 function makeBlendOnlyGeometry(): MesherGeometryOutput {
   const blend = makeQuadArrays()
   return {
-    sectionYNumber: 0,
-    chunkKey: '0,0',
-    sectionStartY: 0,
-    sectionEndY: 16,
-    sectionStartX: 0,
-    sectionEndX: 16,
-    sectionStartZ: 0,
-    sectionEndZ: 16,
     sx: 8,
     sy: 8,
     sz: 8,
@@ -42,13 +35,9 @@ function makeBlendOnlyGeometry(): MesherGeometryOutput {
     blockLights: new Float32Array(0),
     uvs: new Float32Array(0),
     indices: new Uint32Array(0),
-    indicesCount: 0,
-    using32Array: true,
-    tiles: {},
     heads: {},
     signs: {},
     banners: {},
-    hadErrors: false,
     blocksCount: 1,
     blend: {
       positions: blend.positions,
@@ -66,14 +55,6 @@ function makeMixedGeometry(): MesherGeometryOutput {
   const opaque = makeQuadArrays()
   const blend = makeQuadArrays()
   return {
-    sectionYNumber: 0,
-    chunkKey: '0,0',
-    sectionStartY: 0,
-    sectionEndY: 16,
-    sectionStartX: 0,
-    sectionEndX: 16,
-    sectionStartZ: 0,
-    sectionEndZ: 16,
     sx: 8,
     sy: 8,
     sz: 8,
@@ -84,13 +65,9 @@ function makeMixedGeometry(): MesherGeometryOutput {
     blockLights: opaque.blockLights,
     uvs: opaque.uvs,
     indices: opaque.indices,
-    indicesCount: 6,
-    using32Array: true,
-    tiles: {},
     heads: {},
     signs: {},
     banners: {},
-    hadErrors: false,
     blocksCount: 2,
     blend: {
       positions: blend.positions,
@@ -124,26 +101,10 @@ type ManagerOptions = {
 }
 
 function makeShaderCubeOnlyGeometry(): MesherGeometryOutput {
-  const block = {
-    position: [0, 0, 0] as [number, number, number],
-    block_state_id: 1,
-    visible_faces: (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5),
-    ao_data: Array.from({ length: 6 }, () => [3, 3, 3, 3]),
-    light_data: Array.from({ length: 6 }, () => [1, 1, 1, 1]),
-    light_combined: Array.from({ length: 6 }, () => [255, 255, 255, 255])
-  }
-  const out = renderWasmOutputToGeometry({ blocks: [block], block_count: 1, block_iterations: 0 }, '1.16.5', '0,0,0', { x: 8, y: 8, z: 8 }, undefined, {
-    shaderCubes: true
-  })
+  const cubes = new CubeFaces()
+  cubes.begin(0, 0, 0)
+  for (let side = 0; side < 6; side++) cubes.add(0, side, { index: 1, flipU: false, flipV: false }, 0, 0xff, 0x3c_3c_3c_3c, 0x3c_3c_3c_3c)
   return {
-    sectionYNumber: 0,
-    chunkKey: '0,0',
-    sectionStartY: 0,
-    sectionEndY: 16,
-    sectionStartX: 0,
-    sectionEndX: 16,
-    sectionStartZ: 0,
-    sectionEndZ: 16,
     sx: 8,
     sy: 8,
     sz: 8,
@@ -154,15 +115,11 @@ function makeShaderCubeOnlyGeometry(): MesherGeometryOutput {
     blockLights: new Float32Array(0),
     uvs: new Float32Array(0),
     indices: new Uint32Array(0),
-    indicesCount: 0,
-    using32Array: true,
-    tiles: {},
     heads: {},
     signs: {},
     banners: {},
-    hadErrors: false,
     blocksCount: 1,
-    shaderCubes: out.shaderCubes
+    shaderCubes: { words: cubes.take(), count: cubes.count, formatVersion: SHADER_CUBES_FORMAT_VERSION }
   }
 }
 
@@ -231,7 +188,7 @@ function createManager(opts: ManagerOptions = {}): ChunkMeshManager {
     },
     blockEntities: {},
     blockEffects: new BlockEffects(),
-    worldRendererConfig: opts.shaderCubes || opts.nearReveal ? { wasmMesher: true } : {},
+    worldRendererConfig: {},
     viewerChunkPosition: opts.nearReveal ? { x: 0, z: 0 } : undefined,
     viewDistance: 9,
     loadedChunks: opts.nearReveal ? { '32,0': true } : {},

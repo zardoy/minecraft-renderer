@@ -11,7 +11,7 @@
 //! 64-bit words, palette length in the upper half (0: no palette). Then the number of data words, the palette, the data (low word
 //! first). Channel: `UNKNOWN`, one value 0-15, or `PACKED` and 512 words.
 
-use crate::chunk_parser_common::{BIOME_SECTION_VOLUME, BLOCK_SECTION_VOLUME, LIGHT_SECTION_BUFFER_BYTES};
+use crate::column_store::{BIOME_SECTION_VOLUME, BLOCK_SECTION_VOLUME, LIGHT_SECTION_BUFFER_BYTES};
 use crate::column_store::{Biomes, Blocks, Light, SectionData, ServerLight, BIOME_COLUMNS};
 
 const SPANS: u32 = 1 << 8;

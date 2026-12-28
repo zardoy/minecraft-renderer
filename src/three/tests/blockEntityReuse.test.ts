@@ -46,14 +46,6 @@ function makeQuadArrays() {
 function makeBlendOnlyGeometry(): MesherGeometryOutput {
   const blend = makeQuadArrays()
   return {
-    sectionYNumber: 0,
-    chunkKey: '0,0',
-    sectionStartY: 0,
-    sectionEndY: 16,
-    sectionStartX: 0,
-    sectionEndX: 16,
-    sectionStartZ: 0,
-    sectionEndZ: 16,
     sx: 8,
     sy: 8,
     sz: 8,
@@ -64,13 +56,9 @@ function makeBlendOnlyGeometry(): MesherGeometryOutput {
     blockLights: new Float32Array(0),
     uvs: new Float32Array(0),
     indices: new Uint32Array(0),
-    indicesCount: 0,
-    using32Array: true,
-    tiles: {},
     heads: {},
     signs: {},
     banners: {},
-    hadErrors: false,
     blocksCount: 1,
     blend: {
       positions: blend.positions,

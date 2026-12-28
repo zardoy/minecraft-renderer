@@ -1,5 +1,4 @@
-import { SHADER_CUBES_WORDS_PER_FACE } from '../wasm-mesher/bridge/shaderCubeBridge'
-import { WORD0 } from './shaders/cubeBlockShader'
+import { SHADER_CUBES_WORDS_PER_FACE, WORD0 } from '../mesher-shared/shaderCubeFormat'
 
 export type ShaderSectionRaycastBox = {
   minX: number

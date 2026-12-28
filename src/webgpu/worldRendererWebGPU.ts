@@ -1,19 +1,14 @@
 /**
  * `WorldRendererCommon` implementation for the WebGPU backend.
  *
- * Extending `WorldRendererCommon` inherits chunk loading, mesher worker management, view distance,
- * player state, the light coordinator and the whole `worldView` connection, so only the
- * WebGPU-specific members live here: installing mesher output into the GPU buffers, the camera and
- * the per-frame uniforms (sky level, fog).
+ * Extending `WorldRendererCommon` inherits chunk loading, the workers that mesh the world, view distance,
+ * player state and the whole `worldView` connection, so only the WebGPU-specific members live here:
+ * installing mesher output into the GPU buffers, the camera and the per-frame uniforms (sky level, fog).
  *
  * Entities and positional sound are the three.js modules (`Entities`, `ThreeJsSound`, `CameraShake`)
  * running on this renderer: `three` and `three/webgpu` share one core, so their objects go into
  * the WebGPU scene as they are and WebGPURenderer draws their standard materials. This class
  * provides the few world renderer members they read (`EntitiesHost` and friends).
- *
- * `outputFormat` is deliberately `'threeJs'`, not `'webgpu'`: `GlobalLegacyBufferGPU` consumes the
- * threeJs shape (positions / colors / skyLights / blockLights / uvs / indices) and the shader-cube
- * words are identical either way.
  */
 
 import * as THREE from 'three/webgpu'
@@ -27,8 +22,8 @@ import { resolveEntityHeadPose } from '../three/entity/entityHeadPose'
 import type { MesherGeometryOutput } from '../mesher-shared/shared'
 import { calculateSkyLightSimple } from '../lib/skyLight'
 import { DEFAULT_LIGHTMAP_PARAMS } from '../lib/blockEntityLighting'
-import { sectionTrace, noteInstalledSignature } from '../lib/sectionTrace'
-import { selectReadySectionFlushes } from '../lighting/versioning/pendingSectionFlush'
+import { VISIBILITY_SET_ALL_TRUE } from '../mesher-shared/visibilitySet'
+import type { LoadChunkData } from '../worldView'
 import { EntityLightController } from '../lighting/entity/entityLightController'
 import { SceneOrigin } from '../three/sceneOrigin'
 import { CameraShake } from '../three/cameraShake'
@@ -59,19 +54,6 @@ import { PostProcessingGPU } from './postProcessingGPU'
 import type { ItemSpecificContextProperties } from '../playerState/types'
 import { DocumentRendererGPU, type FrameStats } from './documentRendererGPU'
 import type { GlobalLegacyBufferGPU, LegacySectionGeometry } from './globalLegacyBufferGPU'
-
-type GeometryMessage = {
-  type: string
-  key: string
-  geometry?: MesherGeometryOutput
-  geometryId?: number
-  unchanged?: boolean
-  sameAs?: number
-  /** The worker marks re-meshes caused by a block change (dig / place). */
-  urgent?: boolean
-}
-
-type PendingSectionUpdate = GeometryMessage & { geometry: MesherGeometryOutput }
 
 /** Section indices (world block coords / 16) from the "x,y,z" section key. */
 function sectionIndices(key: string): [number, number, number] {
@@ -118,8 +100,6 @@ function feedQuadBuffer(
 const LEGACY_TO_PHYSICAL_LIGHT = Math.PI
 
 export class WorldRendererWebGPU extends WorldRendererCommon {
-  outputFormat = 'threeJs' as const
-
   readonly cameraWorldPos = new Vec3(0, 0, 0)
   private readonly _sectionOriginRel = new THREE.Vector3()
   private readonly _originDelta = new THREE.Vector3()
@@ -202,11 +182,10 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.waypoints = new WaypointsRenderer(this)
     this.fireworks = new FireworksManager(this.scene, this.sceneOrigin, { look: createFireworkLookGPU() })
     this.entityLightController = new EntityLightController({
-      getLight: (x, y, z) => this.rendererLightCache.getLight(x, y, z),
+      getLight: this.lightAt,
       getSkyLevel: () => this.skyLevel,
       getLightmapParams: () => DEFAULT_LIGHTMAP_PARAMS,
-      getColumnRevision: (cx, cz) => this.rendererLightCache.getColumnRevision(cx, cz),
-      getGlobalRevision: () => this.rendererLightCache.getGlobalRevision(),
+      getLightRevision: (x, y, z) => this.mesher.watched.getLightRevision(x, y, z),
       lightingEnabled: () => this.worldRendererConfig.enableLighting !== false && this.worldRendererConfig.enableEntityLighting !== false
     })
     this.entities = new Entities(this, (globalThis as any).mcData)
@@ -250,10 +229,6 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   setRain(enabled: boolean): void {
     this.worldRendererConfig.isRaining = enabled
     this.modules.toggle('rain', enabled)
-  }
-
-  protected override anyModuleRequiresHeightmap(): boolean {
-    return this.modules.requiresHeightmap
   }
 
   moonPhaseUpdated(phase: number): void {
@@ -317,9 +292,9 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     return !this.isSmartCullEnabled() || !occlusion.usable || occlusion.isVisible(sx, sy, sz)
   }
 
-  override addColumn(x: number, z: number, chunk: any, isLightUpdate: boolean): void {
-    if (!this.active) return
-    super.addColumn(x, z, chunk, isLightUpdate)
+  override addColumn(data: LoadChunkData): void {
+    super.addColumn(data)
+    const { x, z } = data
     const { occlusion } = this.documentRenderer
     // the whole world height, clipped bottom included: a changed clip setting must not drop the loaded columns
     const { minY, worldHeight } = this.worldSizeParams
@@ -430,165 +405,43 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.holdingBlockLeft.render(this.camera, renderer, this.ambientLight, this.directionalLight)
   }
 
-  /**
-   * Re-meshes of sections already on screen wait here and go in as face-adjacent groups, with the
-   * WebGL renderer's policy (`pendingSectionFlush.ts`): a dug block's section installed before its
-   * neighbour's shows the sky through the hole for a few frames. New terrain is installed at once.
-   */
-  private readonly pendingSectionUpdates = new Map<string, PendingSectionUpdate>()
-  private readonly pendingSectionBufferStartTimes = new Map<string, number>()
-  private static readonly MAX_SECTION_UPDATE_BUFFER_MS = 500
-
-  handleWorkerMessage(data: GeometryMessage): void {
-    if (data.type !== 'geometry') return
-    const { key } = data
-    const [x, , z] = key.split(',')
-    if (!this.loadedChunks[`${x},${z}`] || !this.active) {
-      this.dropPendingSection(key)
-      return
-    }
-
-    const decision = this.lightCoordinator.evaluateOwnerGeometry(data as any)
-    if (!decision.accepted || data.geometry?.hadErrors) {
-      const expectLaterFinished = !decision.accepted && this.lightCoordinator.isSessionLive()
-      this.lightCoordinator.noteRejectedOwnerGeometry(key, undefined, { expectLaterFinished })
-      return
-    }
-    this.lightCoordinator.acknowledgeAcceptedTopology(data as any)
-    if (decision.keepCovering) this.lightCoordinator.maybeDispatchCoveringRemesh(key)
-
-    if (data.unchanged) {
-      // Same mesh as the one installed; ask for the full one only when what is shown is not it.
-      if (this.installedGeometryIds.get(key) !== data.sameAs || this.pendingSectionUpdates.has(key)) this.requestFullGeometry(key)
-      return
-    }
-
-    const geometry = data.geometry
-    if (!geometry) return
-    if (this.hasSectionOnScreen(key) || this.pendingSectionUpdates.has(key)) {
-      this.pendingSectionUpdates.set(key, data as PendingSectionUpdate)
-      // first arrival sets the deadline: repeated re-meshes must not postpone it
-      if (!this.pendingSectionBufferStartTimes.has(key)) this.pendingSectionBufferStartTimes.set(key, performance.now())
-      return
-    }
-    this.noteInstalledGeometry(key, data.geometryId, geometry)
-    this.installSection(key, geometry)
-  }
-
-  private noteInstalledGeometry(key: string, geometryId: number | undefined, geometry: MesherGeometryOutput): void {
-    if (sectionTrace.enabled) noteInstalledSignature(key, geometry as unknown as Parameters<typeof noteInstalledSignature>[1])
-    if (typeof geometryId === 'number') this.installedGeometryIds.set(key, geometryId)
-    else this.installedGeometryIds.delete(key)
-  }
-
   private hasSectionOnScreen(key: string): boolean {
     return this.documentRenderer.hasSection(key)
   }
 
-  private dropPendingSection(key: string): void {
-    this.pendingSectionUpdates.delete(key)
-    this.pendingSectionBufferStartTimes.delete(key)
-  }
-
-  private clearPendingSectionUpdates(): void {
-    // also reached from the base constructor (resetWorld), before these fields exist
-    this.pendingSectionUpdates?.clear()
-    this.pendingSectionBufferStartTimes?.clear()
-  }
-
-  /** Installs the buffered groups that are complete or past the deadline (once per frame, before the draw). */
-  private applyPendingSectionUpdates(): void {
-    if (this.pendingSectionUpdates.size === 0) return
-    const ready = selectReadySectionFlushes({
-      pendingKeys: this.pendingSectionUpdates.keys(),
-      startedAt: key => this.pendingSectionBufferStartTimes.get(key),
-      now: performance.now(),
-      maxBufferMs: WorldRendererWebGPU.MAX_SECTION_UPDATE_BUFFER_MS,
-      sectionHeight: this.getSectionHeight(),
-      isOutstanding: key => this.sectionsWaiting.has(key) && !this.pendingSectionUpdates.has(key),
-      ...(this.lightCoordinator.isSessionLive()
-        ? {
-            isTopologyOutstanding: (key: string) => this.lightCoordinator.pendingTopologyBySection.has(key) && !this.pendingSectionUpdates.has(key)
-          }
-        : {}),
-      hasSectionObject: key => this.hasSectionOnScreen(key),
-      isBlockChanged: key => this.blockChangedSections.has(key),
-      isBlockChangeUpdate: key => !!this.pendingSectionUpdates.get(key)?.urgent
-    })
-    if (ready.length === 0) return
-
-    const late = ready.find(item => item.missingBlockChangeNeighbors)
-    if (late) {
-      console.warn(
-        `[renderer] block change at ${late.key} installed after ${WorldRendererWebGPU.MAX_SECTION_UPDATE_BUFFER_MS} ms without its neighbour(s), a hole may show until they arrive:`,
-        Object.fromEntries(late.missingBlockChangeNeighbors!.map(key => [key, this.describeSectionPipeline(key)]))
-      )
-    }
-
-    for (const { key } of ready) {
-      const update = this.pendingSectionUpdates.get(key)!
-      this.dropPendingSection(key)
-      const [x, , z] = key.split(',')
-      if (!this.loadedChunks[`${x},${z}`] || !this.active) {
-        this.installedGeometryIds.delete(key)
-        continue
-      }
-      // light versions may have moved on while it waited: the same re-check as the WebGL renderer
-      const decision = this.lightCoordinator.evaluateOwnerGeometry(update as any)
-      if (!decision.accepted || update.geometry.hadErrors) {
-        this.lightCoordinator.noteRejectedOwnerGeometry(key, undefined, { expectLaterFinished: false })
-        continue
-      }
-      this.lightCoordinator.acknowledgeAcceptedTopology(update as any)
-      if (decision.keepCovering) this.lightCoordinator.maybeDispatchCoveringRemesh(key)
-      this.noteInstalledGeometry(key, update.geometryId, update.geometry)
-      this.installSection(key, update.geometry)
-    }
-  }
-
-  private installSection(key: string, geometry: MesherGeometryOutput): void {
+  showSection(key: string, geometry: MesherGeometryOutput | undefined): void {
     const [sx, sy, sz] = sectionIndices(key)
     const { legacy, blend, fade } = this.documentRenderer
     const wasOnScreen = this.hasSectionOnScreen(key)
 
-    this.documentRenderer.occlusion.setSection(sx, sy, sz, geometry.visibilitySet)
+    this.documentRenderer.occlusion.setSection(sx, sy, sz, geometry?.visibilitySet ?? VISIBILITY_SET_ALL_TRUE)
 
-    const cubes = geometry.shaderCubes
+    const cubes = geometry?.shaderCubes
     if (cubes && cubes.count > 0) this.documentRenderer.installCubes(key, cubes.words, cubes.count, sx, sy, sz)
     else this.documentRenderer.removeCubes(key)
 
     feedQuadBuffer(legacy, key, quadGeometry(geometry), sx, sy, sz)
-    feedQuadBuffer(blend, key, quadGeometry(geometry.blend), sx, sy, sz)
+    feedQuadBuffer(blend, key, quadGeometry(geometry?.blend), sx, sy, sz)
 
     const onScreen = this.hasSectionOnScreen(key)
-    const fromBlockChange = this.blockChangedSections.delete(key)
     if (!onScreen) fade.sectionForgotten(key)
-    // the stone behind a block that was just broken must not fade in over the sky
-    else if (!wasOnScreen && fromBlockChange) fade.sectionShownWithoutFade(key)
+    // The first mesh of a section in a chunk that is complete comes from a block change: the stone behind a broken block must not fade in
+    // over the sky.
+    else if (!wasOnScreen && this.finishedChunks[`${sx * 16},${sz * 16}`]) fade.sectionShownWithoutFade(key)
     else if (!wasOnScreen) fade.sectionShown(key)
     if (this.worldRendererConfig.showChunkBorders) this.sectionBorders.set(key, onScreen)
   }
 
-  removeColumn(x: number, z: number, opts?: { preserveClientLight?: boolean }): void {
-    super.removeColumn(x, z, opts)
+  removeColumn(x: number, z: number): void {
+    super.removeColumn(x, z)
     this.documentRenderer.occlusion.removeColumn(Math.floor(x / 16), Math.floor(z / 16))
     const sectionHeight = this.getSectionHeight()
-    for (let y = this.worldMinYRender; y < this.worldMaxYRender; y += sectionHeight) {
+    for (let y = this.shownRange.minY; y < this.shownRange.maxY; y += sectionHeight) {
       this.documentRenderer.removeSection(`${x},${y},${z}`)
       this.documentRenderer.fade.sectionForgotten(`${x},${y},${z}`)
       this.sectionBorders.set(`${x},${y},${z}`, false)
     }
     this.documentRenderer.fade.columnForgotten(x, z)
-    for (const key of [...this.pendingSectionUpdates.keys()]) {
-      if (key.startsWith(`${x},`) && key.endsWith(`,${z}`)) this.dropPendingSection(key)
-    }
-  }
-
-  resetWorld(): void {
-    super.resetWorld()
-    this.clearPendingSectionUpdates()
-    this.sectionBorders?.clear()
-    this.documentRenderer?.clearWorld()
   }
 
   /** First-person camera: the player's feet position plus the eye height (sneaking lowers it). */
@@ -622,7 +475,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.cameraShake.setBaseRotation(pitch, yaw)
     const { perspective } = this.playerStateReactive
     if (this.playerStateUtils.isThirdPerson()) {
-      const distance = thirdPersonDistance(this.cameraWorldPos, perspective, yaw, pitch, (x, y, z) => this.cameraCollisionBlockCache.isSolidBlock(x, y, z))
+      const distance = thirdPersonDistance(this.cameraWorldPos, perspective, yaw, pitch, this.isSolidForCamera)
       placeThirdPersonCamera(this.camera, perspective, distance)
     } else {
       resetThirdPersonCamera(this.camera)
@@ -697,7 +550,6 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     if (fog) this.scene.fogNode ??= createSceneFogNode(fog)
     this.documentRenderer.setFog(fog?.color ?? null, fog?.near, fog?.far)
 
-    this.applyPendingSectionUpdates()
     const from = this.getCameraPosition()
     // from where the third-person camera is, not the player: it can see sections around a corner that the player cannot
     if (this.playerStateUtils.isThirdPerson()) from.add(camera.getWorldPosition(this._cameraOffset))
@@ -769,7 +621,6 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.sectionBorders.clear()
     this.waypoints.clear()
     this.fireworks.clear()
-    this.clearPendingSectionUpdates()
     this.documentRenderer.clearWorld()
   }
 
@@ -782,7 +633,6 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.waypoints.clear()
     this.fireworks.dispose()
     this.sectionBorders.clear()
-    this.clearPendingSectionUpdates()
     this.holdingBlock.dispose()
     this.holdingBlockLeft.dispose()
     this.blockAnimations?.dispose()

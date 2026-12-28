@@ -1,37 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { MeshResult, PageToMesh, PageToWorld, WorldOptions } from './messages'
+import { MESH_WORKER_SCRIPT, WORLD_WORKER_SCRIPT, type MeshResult, type WorldOptions } from './messages'
 import type { SectionResult } from './sectionResults'
-import { MESH_WORKER_SCRIPT, WORLD_WORKER_SCRIPT, WorldClient, type WorldClientWorker } from './worldClient'
-
-class FakeWorker implements WorldClientWorker {
-  sent: any[] = []
-  terminated = false
-  onmessage: Worker['onmessage'] = null
-  onerror: Worker['onerror'] = null
-
-  constructor(readonly script: string) {}
-
-  postMessage(message: unknown) {
-    this.sent.push(message)
-  }
-
-  terminate() {
-    this.terminated = true
-  }
-
-  receive(data: unknown) {
-    this.onmessage?.call(this as unknown as Worker, { data } as MessageEvent)
-  }
-
-  fail(message: string) {
-    this.onerror?.call(this as any, { message } as ErrorEvent)
-  }
-
-  /** What came since the last call. */
-  take<T extends (PageToWorld | PageToMesh)['type']>(...types: T[]) {
-    return this.sent.splice(0).filter(message => types.length === 0 || types.includes(message.type)) as Array<Extract<PageToWorld | PageToMesh, { type: T }>>
-  }
-}
+import { FakeWorker } from './testWorld'
+import { WorldClient } from './worldClient'
 
 const options: Omit<WorldOptions, 'id'> = {
   minY: 0,
@@ -120,6 +91,14 @@ describe('WorldClient', () => {
         .take('setup')
         .map(message => message.setup)
     ).toEqual([1, 2])
+  })
+
+  it('meshes everything again without touching the mesh workers', () => {
+    world().take()
+    mesher(0).take()
+    client.meshAllAgain()
+    expect(world().take('setup')).toEqual([{ type: 'setup', setup: 1 }])
+    expect(mesher(0).sent).toEqual([])
   })
 
   it('starts and stops mesh workers, one always stays', () => {

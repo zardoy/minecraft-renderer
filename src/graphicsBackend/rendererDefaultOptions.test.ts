@@ -112,7 +112,6 @@ describe('visual profiles', () => {
     expect(rendererOptionPerformanceLevel('bloom', false)).toBe('moderate')
     expect(rendererOptionPerformanceLevel('bloom', true)).toBe('moderate')
     expect(rendererOptionPerformanceLevel('antialiasing', 'off')).toBe('light')
-    expect(rendererOptionPerformanceLevel('rendererMesher', 'wasm')).toBeUndefined()
   })
 
   it('detects the active profile and reports custom settings as undefined', () => {

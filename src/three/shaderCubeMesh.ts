@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import { VERTICES_PER_FACE } from './shaders/cubeBlockShader'
-import { SHADER_CUBES_WORDS_PER_FACE } from '../wasm-mesher/bridge/shaderCubeBridge'
+import { SHADER_CUBES_WORDS_PER_FACE } from '../mesher-shared/shaderCubeFormat'
 
 export type ShaderCubeInstanceData = {
   words: Uint32Array

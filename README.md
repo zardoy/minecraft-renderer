@@ -13,7 +13,7 @@ Features:
 
 ## Implemented Features
 
-- WASM mesher workers (default path) with legacy JS mesher fallback
+- The world, its light and the meshing live in workers (Rust compiled to WASM), for every version from 1.8 on
 - Instanced shader-cube rendering for full blocks (`GlobalBlockBuffer`, one GPU draw)
 - Global legacy geometry buffer for models/stairs/slabs (merged indexed mesh, opaque + blend passes)
 - Block and sky lighting, smooth lighting, and vanilla vs high-contrast (default) face shading (`vanillaLook`)
@@ -22,7 +22,7 @@ Features:
 - Day cycle, skybox, starfield, rain, fireworks
 - Third-person camera, view bobbing, holding block / hand
 - Optional off-thread graphics backend (render in a worker!)
-- Smooth lighting (lighting data has to be provided)
+- Light from the server, or calculated here when the server sends none
 
 ## WebGPU renderer
 
@@ -176,89 +176,51 @@ Sync runs on the **main thread** only; `inWorldRenderingConfig` uses existing va
 
 ## How Block Rendering Works
 
-### 1. Chunk Data Flow
-
 ```
-World Provider → WorldView → GraphicsBackend → Mesher Workers → Three.js Scene
+World Provider → WorldView → renderer (page) → world worker → mesh workers → renderer (page) → GPU
 ```
 
-1. **World Provider**: Provides chunk column data (prismarine-chunk format)
-2. **WorldView**: Emits `loadChunk` events with serialized chunk data
-3. **GraphicsBackend**: Receives events and dispatches to mesher workers
-4. **Mesher Workers**: Generate geometry (positions, normals, UVs, colors)
-5. **Three.js Scene**: Creates BufferGeometry meshes from worker output
+1. **World provider** has the chunks (`prismarine-chunk`).
+2. **WorldView** decides which chunks are needed and sends a packed copy of each one (`packColumn`), nearest first.
+3. **World worker** ([`worldWorker.ts`](src/world-mesher/worldWorker.ts), one): holds the renderer's only copy of the world, blocks and light. It
+   calculates the light that the server did not send, keeps it right when blocks change, and knows which sections have to be meshed again.
+4. **Mesh workers** ([`meshWorker.ts`](src/world-mesher/meshWorker.ts), several): get a snapshot of one section and the blocks around it and turn
+   it into geometry. They keep nothing of the world, so a worker that breaks can be replaced.
+5. **The renderer** puts the geometry into the buffers of the GPU.
 
-### 2. Mesher Worker Communication
+Rules that keep the screen right (tests: [`worldClient`](src/world-mesher/worldClient.test.ts), [`worldHost`](src/world-mesher/worldHost.test.ts),
+[`world_tests.rs`](wasm-mesher/src/world_tests.rs)):
 
-Workers receive:
+- Every section has a revision that goes up when something in it, or one block around it, changes. The newest result wins.
+- A section is meshed when the light of its chunk and of the chunks around it is there.
+- Sections that change together (a block on the border, the light of a torch) are shown in the same frame.
+- A block that the player changed comes before everything else.
 
-- Block data (chunk JSON with block state IDs)
-- Block models and textures atlas
-- Lighting configuration
+### Geometry of a section
 
-Workers produce:
-
-- Float32Array of vertex positions (x, y, z per vertex)
-- Float32Array of normals
-- Float32Array of colors (vertex colors for lighting)
-- Float32Array of UVs (texture coordinates)
-- Uint16/32Array of indices
-
-### 3. Geometry Structure
-
-Each block face is a quad with 4 vertices and 6 indices:
+Full blocks can be drawn as instances of one cube, everything else are quads with 4 vertices and 6 indices. What the mesher sends is
+`MesherGeometryOutput` in [`shared.ts`](src/mesher-shared/shared.ts):
 
 ```typescript
 interface MesherGeometryOutput {
-  positions: Float32Array // [x1,y1,z1, x2,y2,z2, ...]
-  normals: Float32Array // [nx,ny,nz, ...]
-  colors: Float32Array // [r,g,b, r,g,b, ...] (0-1 range, lighting)
-  uvs: Float32Array // [u1,v1, u2,v2, ...] (texture atlas coords)
-  indices: Uint32Array // [0,1,2, 2,3,0, ...] (triangles)
-  sx
-  sy
-  sz: number // Section position offset
-  blocksCount: number // Number of non-air blocks
-  signs: Record<string, SignData>
-  banners: Record<string, BannerData>
-  heads: Record<string, HeadData>
+  positions: Float32Array // x, y, z per vertex, relative to the middle of the section
+  normals: Float32Array
+  colors: Float32Array // tint and corner shading
+  skyLights: Float32Array
+  blockLights: Float32Array
+  uvs: Float32Array // in the texture atlas
+  indices: Uint16Array | Uint32Array
+  blend?: {} // the same for what is see-through
+  shaderCubes?: { words: Uint32Array; count: number } // full blocks, 4 words per face
+  visibilitySet?: number // which sides see each other through the section, for hiding caves
+  signs: Record<string, SignData> // and banners, heads, ...
 }
 ```
 
-### 4. Block Model Resolution
+### Light
 
-1. Block state ID → Block state properties
-2. Block state properties → Blockstate JSON
-3. Blockstate JSON → Model variants
-4. Model JSON → Faces with texture references
-5. Texture references → Atlas UV coordinates
-
-### 5. Lighting Calculation
-
-Lighting uses both block light and sky light:
-
-```typescript
-// Light level 0-15 for both block and sky light
-const blockLight = chunk.getBlockLight(pos)
-const skyLight = chunk.getSkyLight(pos)
-
-// Combined light level
-const light = Math.max(blockLight, Math.min(skyLight, skyLightCap))
-
-// Light level to color multiplier
-const brightness = lightLevelToBrightness[light]
-// Applied as vertex color: [brightness, brightness, brightness]
-```
-
-### 6. Ambient Occlusion
-
-Smooth lighting uses ambient occlusion based on neighboring blocks:
-
-```typescript
-// For each vertex, check 3 neighboring blocks
-// AO value = (side1 + side2 + corner) / 3
-// Applied as vertex color darkening
-```
+Sky light and block light (0-15 each) stay separate until the shader, so day, night and gamma do not need new meshes. With smooth lighting
+every corner gets the light of the four cells around it and is darkened by the solid blocks it touches.
 
 ## Configuration
 
@@ -267,13 +229,13 @@ Smooth lighting uses ambient occlusion based on neighboring blocks:
 ```typescript
 interface WorldRendererConfig {
   // Performance
-  mesherWorkers: number // Number of worker threads (default: 4)
-  addChunksBatchWaitTime: number // Batch delay for chunk loading (ms)
-  _experimentalSmoothChunkLoading: boolean
+  mesherWorkers: number // Number of mesh workers
 
   // Rendering
   enableLighting: boolean // Enable block/sky lighting
-  smoothLighting: boolean // Enable ambient occlusion
+  enableClientLight: boolean // Calculate light that the server did not send (1.17+)
+  trustColumnLight: boolean // Off: calculate it even when the server sent it
+  smoothLighting: boolean // Smooth light and corner shading
   dayCycle: boolean // Enable time-based sky changes
   starfield: boolean // Enable star field at night
   fov: number // Camera field of view
@@ -301,8 +263,7 @@ console.log(`GPU Memory: ${readable}`) // e.g., "45.32 MB"
 
 ## Performance Tips
 
-1. **Mesher Workers**: Increase `mesherWorkers` on multi-core systems
-2. **Smooth Loading**: Enable `_experimentalSmoothChunkLoading` to prevent frame drops
+1. **Mesh workers**: Increase `mesherWorkers` on multi-core systems
 3. **Clip World**: Use `clipWorldBelowY` to reduce geometry for surface views
 4. **Disable Lighting**: Set `enableLighting: false` for faster meshing
 
@@ -350,6 +311,9 @@ src/
 │   ├── sunShadowsGPU.ts          # Shadow map of the sun
 │   ├── postProcessingGPU.ts      # Bloom, god rays, motion blur, vignette, FXAA
 │   └── shaders/                  # Block materials (TSL)
+├── world-mesher/         # The world and meshing in workers, see "How Block Rendering Works"
+├── mesher-shared/        # What mesh workers and renderers both need: formats, tints, block traits
+├── wasm-mesher/          # The built wasm of the Rust crate in /wasm-mesher
 └── playground/           # Development environment
     ├── playground.ts     # Main playground entry
     └── playground.html   # HTML template
