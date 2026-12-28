@@ -35,9 +35,13 @@ const CAMERA_SLACK = 24
  *   3     highest top
  *   4     which of its chunks are drawn, one bit each (`x + (z << level)`)
  *   5     what is beyond its edges: 2 bits (`Beyond`) per direction (+x, -x, +z, -z) and chunk along the edge (up to 4)
- *   6, 7  spare
+ *   6     how far down its walls go at most, `-TOP_BIAS` = to the bottom of the world
+ *   7     spare
  */
 export const TILE_RECORD = 8
+
+/** Next to nothing at all (void) a side only goes this far down: how thick such land is is not known. */
+export const VOID_WALL = 16
 
 /** What a wall at the edge of a chunk stands against. */
 export const Beyond = {
@@ -105,6 +109,7 @@ export class FarLandTiles {
   /** Per chunk of the coarsest square: for which levels its cells are there or asked for, and whether it is covered. */
   private readonly chunks = new Uint8Array(RING_CHUNKS * RING_CHUNKS)
   private readonly tops = new Int16Array(RING_CHUNKS * RING_CHUNKS)
+  private readonly lows = new Int16Array(RING_CHUNKS * RING_CHUNKS)
   /** Also those outside of the square: they can come into it. */
   private readonly covered = new Map<string, [number, number]>()
   private wantedFrom = 0
@@ -185,6 +190,7 @@ export class FarLandTiles {
       this.chunks[entry]! |= PRESENT << level
     }
     this.tops[entry] = this.levels.maxTop
+    this.lows[entry] = this.levels.minLow
     this.changed = true
   }
 
@@ -315,8 +321,13 @@ export class FarLandTiles {
     const mask = records[at + 4]!
     const side = 1 << level
     let top = -TOP_BIAS
+    let low = TOP_BIAS
     for (let i = 0; i < side * side; i++) {
-      if ((mask >> i) & 1) top = Math.max(top, this.tops[chunkEntry(tx * side + (i & (side - 1)), tz * side + (i >> level))]!)
+      const entry = chunkEntry(tx * side + (i & (side - 1)), tz * side + (i >> level))
+      if ((mask >> i) & 1) {
+        top = Math.max(top, this.tops[entry]!)
+        low = Math.min(low, this.lows[entry]!)
+      } else low = -TOP_BIAS // an open wall
     }
     records[at + 3] = top
 
@@ -327,14 +338,25 @@ export class FarLandTiles {
       const nx = tx + (alongZ ? step : 0)
       const nz = tz + (alongZ ? 0 : step)
       const state = this.keeps(level, nx, nz) ? this.states[level]![tileSlot(nx, nz)]! : NONE
-      if (state === NONE) continue
+      if (state === NONE) {
+        low = -TOP_BIAS
+        continue
+      }
       const near = step === 1 ? 0 : side - 1
       for (let i = 0; i < side; i++) {
-        if (!this.isDrawable(level, nx * side + (alongZ ? near : i), nz * side + (alongZ ? i : near))) continue
+        const cx = nx * side + (alongZ ? near : i)
+        const cz = nz * side + (alongZ ? i : near)
+        if (!this.isDrawable(level, cx, cz)) {
+          low = -TOP_BIAS
+          continue
+        }
+        low = Math.min(low, this.lows[chunkEntry(cx, cz)]!)
         edges |= (state === SPLIT ? Beyond.finer : Beyond.same) << ((direction * 4 + i) * 2)
       }
     }
     records[at + 5] = edges
+    // next to nothing a wall goes down `VOID_WALL`
+    records[at + 6] = low === -TOP_BIAS ? low : low - VOID_WALL
   }
 
   private findMissing(): number {

@@ -41,12 +41,10 @@ import { applyLightmapTsl, sideShadingTsl, type CubeBlockUniforms } from '../sha
 import { fogDistanceTsl } from '../shaders/fogNode'
 import { node, storageTyped, workgroupArrayTyped } from '../shaders/tslCompat'
 import { DROP_SHIFT, TOP_BIAS, TOP_MASK, WATER_BIT } from './farLandCells'
-import { Beyond, MAX_TILES, RING_TILES, TILES_PER_LEVEL, TILE_CELLS, TOTAL_CELLS } from './farLandTiles'
+import { Beyond, MAX_TILES, RING_TILES, TILES_PER_LEVEL, TILE_CELLS, TOTAL_CELLS, VOID_WALL } from './farLandTiles'
 
 /** How far the surface of water is below the top of its block. */
 const WATER_DROP = 1 - 8 / 9
-/** Next to nothing at all (void) a side only goes this far down: how thick such land is is not known. */
-const VOID_WALL = 16
 /** Moves the far land back a little: where it lies in a real face (while a chunk fades in), the real one is in front. */
 const DEPTH_PUSH = 1 - 1 / 2048
 
@@ -67,13 +65,13 @@ export const createFarLandUniforms = () => ({
   worldMinY: uniform(0)
 })
 
-type Tile = { x: any; z: any; level: any; maxTop: any; mask: any; edges: any }
+type Tile = { x: any; z: any; level: any; maxTop: any; mask: any; edges: any; low: any }
 
 function readTile(res: FarLandResources, index: any): Tile {
   const tiles = storageTyped(res.tiles, 'ivec4', MAX_TILES * 2).toReadOnly()
   const a = tiles.element(index.mul(uint(2))).toVar()
   const b = tiles.element(index.mul(uint(2)).add(uint(1))).toVar()
-  return { x: a.x, z: a.y, level: uint(a.z).toVar(), maxTop: a.w, mask: uint(b.x), edges: uint(b.y) }
+  return { x: a.x, z: a.y, level: uint(a.z).toVar(), maxTop: a.w, mask: uint(b.x), edges: uint(b.y), low: b.z }
 }
 
 /** Chunks have their cells next to each other: from the place in a tile to x and z, 0..15. */
@@ -181,7 +179,9 @@ export function createFarLandCull(
 
     If(lane.equal(uint(0)), () => {
       const inSight = uint(1).toVar()
-      const boxMin = vec3(float(cornerX), relativeY(u.worldMinY, cull), float(cornerZ)).add(shift).toVar()
+      const boxMin = vec3(float(cornerX), relativeY(node(max)(u.worldMinY, float(tile.low)), cull), float(cornerZ))
+        .add(shift)
+        .toVar()
       const width = float(size.mul(int(16)))
       const boxMax = vec3(float(cornerX).add(width), relativeY(float(tile.maxTop), cull), float(cornerZ).add(width))
         .add(shift)

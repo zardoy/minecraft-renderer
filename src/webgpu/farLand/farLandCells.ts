@@ -86,17 +86,24 @@ export function halveCells(source: Uint32Array, side: number, out: Uint32Array):
 export class ColumnLevels {
   readonly words = Array.from({ length: FAR_LAND_LEVELS }, (_, level) => new Uint32Array((16 >> level) ** 2 * WORDS_PER_CELL))
   maxTop = 0
+  /** Of all cells with land, the lowest height in them. */
+  minLow = 0
 
   fill(cells: Uint32Array): void {
     if (cells.length !== COLUMN_WORDS) throw new Error(`far land: a column has ${COLUMN_WORDS} words, got ${cells.length}`)
     const [full] = this.words as [Uint32Array]
     this.maxTop = -TOP_BIAS
+    this.minLow = TOP_BIAS
     for (let i = 0; i < COLUMN_WORDS; i += WORDS_PER_CELL) {
       // the upper half is ours
       const word1 = cells[i + 1]! & 0xff_ff
       full[i] = cells[i]!
       full[i + 1] = word1
-      if (word1 !== 0) this.maxTop = Math.max(this.maxTop, cellTop(word1))
+      if (word1 !== 0) {
+        const top = cellTop(word1)
+        this.maxTop = Math.max(this.maxTop, top)
+        this.minLow = Math.min(this.minLow, top - (word1 >>> DROP_SHIFT))
+      }
     }
     for (let level = 1; level < FAR_LAND_LEVELS; level++) halveCells(this.words[level - 1]!, 16 >> (level - 1), this.words[level]!)
   }

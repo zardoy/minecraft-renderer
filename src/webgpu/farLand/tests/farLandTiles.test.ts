@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
-import { cellTop, COLUMN_WORDS, FAR_LAND_LEVELS, packCell } from '../farLandCells'
-import { Beyond, FarLandTiles, MAX_REACH, MAX_TILES, RING_TILES, TILE_CELLS, TILE_RECORD, TILES_PER_LEVEL, TOTAL_CELLS } from '../farLandTiles'
+import { cellTop, COLUMN_WORDS, FAR_LAND_LEVELS, packCell, TOP_BIAS } from '../farLandCells'
+import { Beyond, FarLandTiles, MAX_REACH, MAX_TILES, RING_TILES, TILE_CELLS, TILE_RECORD, TILES_PER_LEVEL, TOTAL_CELLS, VOID_WALL } from '../farLandTiles'
 
 /** Every chunk has its own height, so a cell tells which chunk it belongs to. */
 const heightOf = (cx: number, cz: number): number => ((cx * 7 + cz * 131) & 1023) + 1
@@ -209,6 +209,28 @@ describe('FarLandTiles', () => {
     const nearest = Math.min(...coarse)
     expect([0, 1].map(along => beyond(nearest * 2, 0, 1, along))).toEqual([Beyond.finer, Beyond.finer])
     expect(beyond(nearest * 2, 0, 0)).toBe(Beyond.same)
+  })
+
+  it('knows how far down the walls of a tile go', () => {
+    const { tiles, load } = setup()
+    tiles.moveTo(8, 8, MAX_REACH)
+    load((cx, cz) => cx !== 9 || cz !== 0)
+    tiles.select()
+    const lowOf = (cx: number, cz: number) => {
+      for (let i = 0; i < tiles.count; i++) {
+        const [tx, tz, level, , , , low] = tiles.records.subarray(i * TILE_RECORD) as unknown as number[]
+        if (level === 0 && tx === cx && tz === cz) return low!
+      }
+      throw new Error('not drawn')
+    }
+    // the lowest of the tile and what its four sides stand against
+    const lowest = Math.min(heightOf(3, 3), heightOf(4, 3), heightOf(2, 3), heightOf(3, 4), heightOf(3, 2))
+    expect(lowOf(3, 3)).toBe(lowest - VOID_WALL)
+    // next to a chunk that is not known the wall goes all the way down
+    expect(lowOf(8, 0)).toBe(-TOP_BIAS)
+    tiles.setCovered(4, 3, true)
+    tiles.select()
+    expect(lowOf(3, 3)).toBe(-TOP_BIAS)
   })
 
   it('has nothing after another world was joined', () => {
