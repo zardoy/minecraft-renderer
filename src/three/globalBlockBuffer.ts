@@ -80,6 +80,8 @@ export class GlobalBlockBuffer {
   private visibleSpans: CubeDrawSpan[] = []
   private readonly _drawScratch: CubeMultiDrawScratch = createCubeMultiDrawScratch()
   private multiDrawCaps: MultiDrawCaps | null = null
+  /** What three made for the context `multiDrawCaps` and `tierCVao` belong to: a new one when the context was lost and came back. */
+  private capsContext: unknown
   private tierCVao: WebGLVertexArrayObject | null = null
   private tierCAttrs: TierCAttrState | null = null
   private tierCGl: WebGL2RenderingContext | null = null
@@ -130,7 +132,11 @@ export class GlobalBlockBuffer {
   drawSpans(renderer: THREE.WebGLRenderer, material: THREE.ShaderMaterial, spans: readonly CubeDrawSpan[]): void {
     if (spans.length === 0) return
     const gl = renderer.getContext() as WebGL2RenderingContext
-    if (!this.multiDrawCaps) {
+    if (!this.multiDrawCaps || this.capsContext !== renderer.extensions) {
+      this.capsContext = renderer.extensions
+      // it is gone together with its context
+      this.tierCVao = null
+      this.tierCAttrs = null
       this.multiDrawCaps = detectMultiDrawCaps(gl)
       logMultiDrawTierOnce(this.multiDrawCaps.tier, this.debugOverlay)
     }

@@ -131,6 +131,8 @@ export class GlobalLegacyBuffer {
   private _sortOrder: Uint32Array = new Uint32Array(0)
   private _sortDistSq: Float64Array = new Float64Array(0)
   private multiDrawCaps: LegacyMultiDrawCaps | null = null
+  /** What three made for the context `multiDrawCaps` belong to: a new one when the context was lost and came back. */
+  private capsContext: unknown
   private debugOverlay = false
   private _camX = 0
   private _camY = 0
@@ -192,7 +194,8 @@ export class GlobalLegacyBuffer {
   drawIndexSpans(renderer: THREE.WebGLRenderer, spans: readonly LegacyDrawSpan[]): void {
     if (spans.length === 0) return
     const gl = renderer.getContext() as WebGL2RenderingContext
-    if (!this.multiDrawCaps) {
+    if (!this.multiDrawCaps || this.capsContext !== renderer.extensions) {
+      this.capsContext = renderer.extensions
       this.multiDrawCaps = detectLegacyMultiDrawCaps(gl)
       logLegacyMultiDrawTierOnce(this.multiDrawCaps.tier, this.debugOverlay)
     }

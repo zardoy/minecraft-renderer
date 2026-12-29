@@ -311,3 +311,20 @@ test('GlobalBlockBuffer: remesh during move keeps original displayed slot', () =
   buffer.dispose()
   mat.dispose()
 })
+
+test('GlobalBlockBuffer: draws with the objects of the new context after the old one was lost', () => {
+  const material = createCubeBlockMaterial()
+  const buffer = new GlobalBlockBuffer(material, new THREE.Scene())
+  const drawnWith: string[] = []
+  const contextOf = (name: string) => ({
+    getExtension: () => ({ multiDrawArraysInstancedBaseInstanceWEBGL: () => drawnWith.push(name) })
+  })
+  let context = contextOf('old')
+  const renderer = { extensions: {}, getContext: () => context } as unknown as THREE.WebGLRenderer
+  const draw = () => buffer.drawSpans(renderer, material, [{ start: 0, count: 1 }])
+  draw()
+  context = contextOf('new')
+  ;(renderer as { extensions: unknown }).extensions = {}
+  draw()
+  expect(drawnWith).toEqual(['old', 'new'])
+})

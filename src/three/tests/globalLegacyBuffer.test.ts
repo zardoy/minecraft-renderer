@@ -999,3 +999,20 @@ test('GlobalLegacyBuffer: remesh during move keeps original displayed slot', () 
   buffer.dispose()
   mat.dispose()
 })
+
+test('draws with the objects of the new context after the old one was lost', () => {
+  const buffer = new GlobalLegacyBuffer(createGlobalLegacyBlockMaterial(), new THREE.Scene())
+  const drawnWith: string[] = []
+  const contextOf = (name: string) => ({ getExtension: () => ({ multiDrawElementsWEBGL: () => drawnWith.push(name) }) })
+  let context = contextOf('old')
+  const renderer = { extensions: {}, getContext: () => context } as unknown as THREE.WebGLRenderer
+  const draw = () => buffer.drawIndexSpans(renderer, [{ start: 0, count: 6 }])
+  draw()
+  context = contextOf('new')
+  draw()
+  expect(drawnWith).toEqual(['old', 'old'])
+  // three makes its own objects anew when the context is back
+  ;(renderer as { extensions: unknown }).extensions = {}
+  draw()
+  expect(drawnWith).toEqual(['old', 'old', 'new'])
+})
