@@ -4,6 +4,7 @@ import { SECTION_FADE_RING, SECTION_FADE_Y } from '../../three/shaders/sectionFa
 import { createVisibleList, DRAW_CHUNK_QUADS } from '../cullCompute'
 import { createFakeGpu } from './fakeGpu'
 import { FIRST_WAVE_SECONDS } from '../../three/sectionFade'
+import { chunkRevealSeconds, type ChunkReveal } from '../../three/chunkReveal'
 import { SectionFadeGPU } from '../sectionFadeGPU'
 
 const plain = { chunkReveal: 'fade' as const, chunkFadeMs: 750 }
@@ -94,5 +95,11 @@ describe('SectionFadeGPU', () => {
     for (const fading of [0, 1, DRAW_CHUNK_QUADS, 50_000, capacity - 1, capacity]) {
       expect(chunks(fading) + chunks(capacity - fading)).toBeLessThanOrEqual(count)
     }
+  })
+
+  it('a saved look that this version does not know takes the time of the plain fade', () => {
+    expect(chunkRevealSeconds('gone' as ChunkReveal, 750)).toBe(0.75)
+    expect(chunkRevealSeconds('fade', 0)).toBe(0)
+    expect(chunkRevealSeconds('matrix', 0)).toBeGreaterThan(1)
   })
 })

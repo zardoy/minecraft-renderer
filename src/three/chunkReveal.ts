@@ -14,4 +14,6 @@ const SECONDS: Record<Exclude<ChunkReveal, 'fade'>, number> = {
   build: 1.4
 }
 
-export const chunkRevealSeconds = (reveal: ChunkReveal, chunkFadeMs: number): number => (reveal === 'fade' ? chunkFadeMs / 1000 : SECONDS[reveal])
+/** A look this version does not know (saved by another one) appears like the plain fade. */
+export const chunkRevealSeconds = (reveal: ChunkReveal, chunkFadeMs: number): number =>
+  (SECONDS as Partial<Record<ChunkReveal, number>>)[reveal] ?? chunkFadeMs / 1000
