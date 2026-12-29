@@ -56,6 +56,7 @@ import type { ItemSpecificContextProperties } from '../playerState/types'
 import { DocumentRendererGPU, type FrameStats } from './documentRendererGPU'
 import { averageTiles } from '../world-mesher/landColors'
 import { FarLandLayer } from './farLand/farLandLayer'
+import { landAtOnce } from './farLand/landPace'
 import type { GlobalLegacyBufferGPU, LegacySectionGeometry } from './globalLegacyBufferGPU'
 
 /** Section indices (world block coords / 16) from the "x,y,z" section key. */
@@ -102,9 +103,6 @@ function feedQuadBuffer(
 /** Physically based lights since three r155: the WebGL renderer scales its legacy intensities by π, same here. */
 const LEGACY_TO_PHYSICAL_LIGHT = Math.PI
 
-/** Chunks for the far land that the world generator works on: about 0.3 s, so that the nearest ones come first when the player moves. */
-const MAX_LAND_IN_GENERATOR = 192
-
 export class WorldRendererWebGPU extends WorldRendererCommon {
   readonly cameraWorldPos = new Vec3(0, 0, 0)
   private readonly _sectionOriginRel = new THREE.Vector3()
@@ -137,6 +135,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   readonly skyMaterials = skyMaterialsWebGPU
   /** Sun, moon, stars, clouds, rain, view bobbing, block break particles. */
   private readonly modules: RendererModules<ModuleHost>
+  private lastChunkShown = 0
   private readonly sectionBorders: SectionBorders
   readonly waypoints: WaypointsRenderer
   readonly fireworks: FireworksManager
@@ -195,7 +194,14 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.farLand = new FarLandLayer(this)
     this.farLand.setSource({
       request: chunks => this.mesher.requestLand(chunks),
-      isBusy: () => this.landInGenerator >= MAX_LAND_IN_GENERATOR
+      isBusy: () => {
+        const shown = this.allChunksFinished ? this.chunksLength : Object.keys(this.finishedChunks).length
+        const quietMs = performance.now() - this.lastChunkShown
+        return this.landInGenerator >= landAtOnce({ chunks: this.chunksLength, shown, quietMs })
+      }
+    })
+    this.renderUpdateEmitter.on('chunkFinished', () => {
+      this.lastChunkShown = performance.now()
     })
     this.fireworks = new FireworksManager(this.scene, this.sceneOrigin, { look: createFireworkLookGPU() })
     this.entityLightController = new EntityLightController({
