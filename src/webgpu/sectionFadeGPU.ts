@@ -10,24 +10,30 @@ import * as THREE from 'three/webgpu'
 import { Fn, If, clamp, float, int, length, max, mix, uniform } from 'three/tsl'
 
 import type { WorldRendererConfig } from '../graphicsBackend'
-import { FUTURISTIC_REVEAL_SECONDS, SectionFadeTimes } from '../three/sectionFade'
+import { chunkRevealSeconds } from '../three/chunkReveal'
+import { SectionFadeTimes } from '../three/sectionFade'
 import { SECTION_FADE_RING, SECTION_FADE_Y } from '../three/shaders/sectionFadeGlsl'
 import { DirtyRanges } from './dirtyRanges'
+import { revealHasLines } from './shaders/sectionFadeNode'
 import { node, storageTyped } from './shaders/tslCompat'
 
 export class SectionFadeGPU extends SectionFadeTimes {
   readonly times = new THREE.StorageBufferAttribute(this.data, 1)
   /** x: now, y: duration, both seconds. */
   readonly clock = uniform(new THREE.Vector2(0, 0))
+  /** 1: the look shows the far sides of blocks too, the cull has to keep them. */
+  readonly bothSides = uniform(0)
   private readonly minY = uniform(0)
   /** One column's sections are up to a few thousand entries apart: one write per column. */
   private readonly dirty = new DirtyRanges(256)
   private fadingUntil = 0
 
   /** Once per frame. Returns whether any section can still be fading. */
-  sync(config: Pick<WorldRendererConfig, 'futuristicReveal' | 'chunkFadeMs'>, worldMinY: number, nowMs: number): boolean {
-    this.durationSec = config.futuristicReveal ? FUTURISTIC_REVEAL_SECONDS : config.chunkFadeMs / 1000
-    this.lateSectionsFadeAlone = !config.futuristicReveal
+  sync(config: Pick<WorldRendererConfig, 'chunkReveal' | 'chunkFadeMs'>, worldMinY: number, nowMs: number, around?: SectionFadeTimes['firstWave']): boolean {
+    this.durationSec = chunkRevealSeconds(config.chunkReveal, config.chunkFadeMs)
+    this.lateSectionsFadeAlone = config.chunkReveal === 'fade'
+    this.firstWave = config.chunkReveal === 'fade' ? undefined : around
+    this.bothSides.value = revealHasLines(config.chunkReveal) ? 1 : 0
     this.setMinSectionY(worldMinY)
     this.minY.value = Math.floor(worldMinY / 16)
     this.clock.value.set(this.now(nowMs), this.durationSec)

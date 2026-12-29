@@ -371,7 +371,8 @@ export function createSectionCull(res: CullResources, u: CullUniforms, { sorted,
           If(inside.equal(uint(1)), () => {
             const section = { x: metaBuf.element(m), y: metaBuf.element(m.add(int(1))), z: metaBuf.element(m.add(int(2))) }
             const there = node(fade.times.visibility(section, boxMin.xz.add(8)))
-            If(fade.only ? there.greaterThanEqual(float(1)) : there.lessThan(float(1)), () => {
+            // one that has not started yet is not drawn at all
+            If(fade.only ? there.greaterThanEqual(float(1)).or(there.lessThanEqual(float(0))) : there.lessThan(float(1)), () => {
               inside.assign(uint(0))
             })
           })
@@ -400,12 +401,15 @@ export function createSectionCull(res: CullResources, u: CullUniforms, { sorted,
           })
         }
 
+        const allDirections = fade?.only
+          ? u.faceDirectionCullEnabled.lessThan(float(0.5)).or(fade.times.bothSides.greaterThan(float(0.5)))
+          : u.faceDirectionCullEnabled.lessThan(float(0.5))
         If(inside.equal(uint(1)), () => {
           const total = uint(0).toVar()
           const offset = uint(0).toVar()
           for (let d = 0; d < FACE_DIRECTIONS; d++) {
             const n = uint(metaBuf.element(m.add(int(RUN_COUNTS_OFFSET + d)))).toVar()
-            If(DIRECTION_VISIBLE[d]!(boxMin, boxMax, u.cameraOffset).or(u.faceDirectionCullEnabled.lessThan(float(0.5))), () => {
+            If(DIRECTION_VISIBLE[d]!(boxMin, boxMax, u.cameraOffset).or(allDirections), () => {
               runCount.element(uint(d)).assign(n)
               runSource.element(uint(d)).assign(itemStart.add(offset))
               runBase.element(uint(d)).assign(total)

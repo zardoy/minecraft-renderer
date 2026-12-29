@@ -46,7 +46,7 @@ import { unpackVertexTsl } from '../quadVertexFormat'
 import { SECTION_META_STRIDE } from '../globalBlockBufferGPU'
 import { DRAW_CHUNK_QUADS, VISIBLE_SENTINEL, listPlace } from '../cullCompute'
 import type { SectionFadeGPU } from '../sectionFadeGPU'
-import { blendFading, fadeIn } from './sectionFadeNode'
+import { RevealLook, blendAppearing, blockOfQuad, type RevealPart } from './sectionFadeNode'
 import { loadMipmap, mipmapLevel } from './mipmapNode'
 import { DEFAULT_LIGHTMAP_PARAMS } from '../../lib/blockEntityLighting'
 
@@ -78,6 +78,7 @@ export type LegacyBlockMaterialOptions = {
   casterMatrix?: THREE.Matrix4
   /** Start times of the sections. Blended geometry always fades by its own alpha; else this is the draw of the fading ones (`FadeCull`). */
   fade?: SectionFadeGPU
+  fadePart?: RevealPart
 }
 
 export function createLegacyBlockNodeMaterial(
@@ -108,7 +109,8 @@ export function createLegacyBlockNodeMaterial(
   const vShadowCoord = shadows ? vec3(0).toVar('vShadowCoordQuad').toVarying() : undefined
   const vRelativePos = shadows ? vec3(0).toVar('vRelativePosQuad').toVarying() : undefined
 
-  const vFade = opts.fade && vec4(0).toVar('vFadeQuad').toVarying()
+  const reveal = fx?.switches.chunkReveal ?? 'fade'
+  const look = opts.fade && new RevealLook(reveal, opts.fade.clock.x, opts.fadePart)
 
   material.vertexNode = Fn(() => {
     const listIndex = uint(instanceIndex)
@@ -153,6 +155,18 @@ export function createLegacyBlockNodeMaterial(
       const level = packed.shiftRight(uint(SWAY_LEVEL_SHIFT).add(corner.mul(uint(2)))).bitAnd(uint(3))
       sectionPos.addAssign(plantSway(level, sectionPos, fx.uniforms))
     }
+    if (opts.fade && look) {
+      const section = { x: sectionMetaBuf.element(s), y: sectionMetaBuf.element(s.add(int(1))), z: sectionMetaBuf.element(s.add(int(2))) }
+      const columnCenter = node(sectionBase.add(u.originDelta).sub(u.cameraOriginFrac).xz.add(8)).toVar()
+      const side = vec2(float(slot.bitAnd(uint(1))), float(slot.shiftRight(uint(1))))
+      const there = node(opts.fade.visibility(section, columnCenter)).toVar()
+      // water and glass are always drawn with this shader
+      If(there.lessThan(1), () => {
+        const corners = [0, 1, 2, 3].map(i => unpackVertexTsl(verticesBuf.element(quad.mul(uint(4)).add(uint(i))).toVar()).position)
+        const block = reveal === 'build' ? node(blockOfQuad(corners)).add(8) : vec3(0)
+        sectionPos.addAssign(look.corner({ place: vertex.position.add(8), block, section, columnCenter, side, there }))
+      })
+    }
     const relativePos = sectionPos.add(u.originDelta).sub(u.cameraOriginFrac).toVar()
     if (fx && vShadowCoord && vRelativePos) {
       vShadowCoord.assign(shadowCoord(sectionPos, vec3(0), fx.uniforms))
@@ -160,11 +174,6 @@ export function createLegacyBlockNodeMaterial(
     }
 
     vFogDepth.assign(fogDistanceTsl(relativePos, u.fogNear, u.fogDirections))
-    if (opts.fade && vFade) {
-      const section = { x: sectionMetaBuf.element(s), y: sectionMetaBuf.element(s.add(int(1))), z: sectionMetaBuf.element(s.add(int(2))) }
-      const columnCenter = sectionBase.add(u.originDelta).sub(u.cameraOriginFrac).xz.add(8)
-      vFade.assign(vec4(vertex.position.add(8), opts.fade.visibility(section, columnCenter)))
-    }
     const clip = (casterMatrix ? casterMatrix.mul(vec4(sectionPos, 1)) : cameraProjectionMatrix.mul(modelViewMatrix.mul(vec4(relativePos, 1)))).toVar()
     If(live.not(), () => {
       clip.assign(vec4(2, 2, 2, 1))
@@ -210,12 +219,15 @@ export function createLegacyBlockNodeMaterial(
     const alpha = glows ? emissionAlpha(ivec2n(vUv.mul(vec2(width / 16, height / 16))), sharpColor.mul(vColor), fx) : baseColor.a
     const out = vec4(fx?.switches.colorGrading ? colorGrade(lit, fx.uniforms) : lit, alpha).toVar()
 
+    const fogFactor = look && float(0).toVar()
     If(u.fogEnabled.greaterThan(0.5), () => {
-      out.rgb.assign(mix(out.rgb, u.fogColor, smoothstep(u.fogNear, u.fogFar, vFogDepth)))
+      const fogFactorHere = smoothstep(u.fogNear, u.fogFar, vFogDepth)
+      fogFactor?.assign(fogFactorHere)
+      out.rgb.assign(mix(out.rgb, u.fogColor, fogFactorHere))
     })
 
-    if (!vFade) return out
-    return opts.transparent ? vec4(out.rgb, out.a.mul(vFade.w)) : fadeIn(out, vFade, !!fx?.switches.futuristicReveal)
+    if (!look) return out
+    return look.pixel(out, fogFactor, opts.transparent ? out.a : undefined)
   })()
 
   // the mesher emits both sides of whatever is seen from both (water, plants, panes): two-sided would draw those twice,
@@ -225,11 +237,12 @@ export function createLegacyBlockNodeMaterial(
   if (opts.transparent) {
     material.transparent = true
     material.blending = THREE.NormalBlending
+    material.premultipliedAlpha = !!look
     material.depthWrite = false
   } else {
     material.transparent = false
     material.depthWrite = true
-    if (opts.fade) blendFading(material)
+    if (opts.fade) blendAppearing(material, reveal, opts.fadePart)
   }
 
   return material

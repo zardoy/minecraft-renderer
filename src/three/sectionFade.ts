@@ -1,8 +1,8 @@
 import * as THREE from 'three'
 import { SECTION_FADE_RING, SECTION_FADE_Y } from './shaders/sectionFadeGlsl'
 
-/** the futuristic reveal: edges first, then the blocks (longer than the plain fade) */
-export const FUTURISTIC_REVEAL_SECONDS = 1.4
+/** Until the last of the first columns starts to appear. */
+export const FIRST_WAVE_SECONDS = 1.5
 
 /** texels along x: 4 sections per RGBA texel */
 const TEX_WIDTH = SECTION_FADE_RING / 4
@@ -21,7 +21,7 @@ export abstract class SectionFadeTimes {
   /**
    * Start time per column ("x,z" in blocks): a column is revealed at once, so every section takes its column's start. A section that
    * gets its first mesh after the column was revealed joins in sync. If the column is already done it fades on its own
-   * (`lateSectionsFadeAlone`, the plain dissolve), or shows fully: with the futuristic look a late section would show only edges
+   * (`lateSectionsFadeAlone`, the plain dissolve), or shows fully: with the other looks a late section would show only lines
    * under a finished one (blocks standing on air).
    */
   private readonly columnStart = new Map<string, number>()
@@ -31,6 +31,12 @@ export abstract class SectionFadeTimes {
   durationSec = 0.75
   /** a section that arrives after its column finished fading fades on its own instead of popping in */
   lateSectionsFadeAlone = true
+  /**
+   * The first columns of a world appear one after the other, from here outwards; undefined: each one as soon as it is there.
+   * Only the start is spread out, a column is never shown later than `FIRST_WAVE_SECONDS` after the first one because of it.
+   */
+  firstWave: { x: number; z: number; radius: number } | undefined
+  private firstShown: number | undefined
 
   /** One entry of `data` changed. */
   protected abstract timeChanged(index: number): void
@@ -55,13 +61,20 @@ export abstract class SectionFadeTimes {
     let start = this.columnStart.get(column)
     if (start === undefined || (this.lateSectionsFadeAlone && now - start >= this.durationSec)) {
       // later sections of this column join this new start
-      start = now
+      start = now + this.waitForFirstWave(Number(x), Number(z), now)
       this.columnStart.set(column, start)
     }
     const index = this.componentIndex(sectionKey)
     if (index === undefined) return
     this.data[index] = start
     this.timeChanged(index)
+  }
+
+  private waitForFirstWave(x: number, z: number, now: number): number {
+    this.firstShown ??= now
+    if (!this.firstWave) return 0
+    const away = Math.min(1, Math.hypot(x + 8 - this.firstWave.x, z + 8 - this.firstWave.z) / Math.max(16, this.firstWave.radius))
+    return Math.max(0, this.firstShown + away * FIRST_WAVE_SECONDS - now)
   }
 
   /** The section is visible without a fade (a block change gave it its first mesh). One that is shown already goes on as it is, fading or not. */
@@ -94,6 +107,7 @@ export abstract class SectionFadeTimes {
   reset(): void {
     this.shown.clear()
     this.columnStart.clear()
+    this.firstShown = undefined
     this.data.fill(0)
     this.allTimesChanged()
   }

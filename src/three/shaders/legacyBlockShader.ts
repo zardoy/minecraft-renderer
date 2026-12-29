@@ -78,8 +78,10 @@ void main() {
 #endif
 #ifdef SECTION_FADE
     v_sectionFade = sectionFadeVisibility(sectionFadeSectionOf(modelMatrix[3].xyz), relativePos.xz - position.xz);
-#ifdef SECTION_FADE_SCIFI
-    v_sectionFadeLocal = modelMatrix[3].xyz + position + u_sectionFadeOriginRem;
+#ifdef SECTION_FADE_MATRIX
+    // positions are relative to the middle of the section
+    v_sectionFade = sectionFadeWave(v_sectionFade, position.xz, relativePos.xz - position.xz);
+    v_sectionFadeSide = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
 #endif
 #endif
 
@@ -141,7 +143,12 @@ void applyFog() {
 #else
     float fogFactor = smoothstep(fogNear, fogFar, vFogDepth);
 #endif
+#ifdef SECTION_FADE_LINES
+    // the lines shine through the fog, only weaker
+    FragColor.a *= 1.0 - 0.6 * fogFactor;
+#else
     FragColor.rgb = mix(FragColor.rgb, fogColor, fogFactor);
+#endif
 #endif
 }
 
@@ -229,8 +236,10 @@ void main() {
 #endif
 #ifdef SECTION_FADE
     v_sectionFade = sectionFadeVisibility(sectionFadeSectionOf(a_origin), relativePos.xz - position.xz);
-#ifdef SECTION_FADE_SCIFI
-    v_sectionFadeLocal = a_origin + position + u_sectionFadeOriginRem;
+#ifdef SECTION_FADE_MATRIX
+    // positions are relative to the middle of the section
+    v_sectionFade = sectionFadeWave(v_sectionFade, position.xz, relativePos.xz - position.xz);
+    v_sectionFadeSide = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
 #endif
 #endif
 

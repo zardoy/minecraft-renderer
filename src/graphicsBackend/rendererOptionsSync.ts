@@ -141,7 +141,7 @@ export function applyRendererOptions(appViewer: AppViewer, o: RendererStorageOpt
   const cfg = appViewer.inWorldRenderingConfig
 
   cfg.showChunkBorders = o.showChunkBorders
-  cfg.futuristicReveal = o.rendererFuturisticReveal
+  cfg.chunkReveal = o.rendererChunkReveal
   cfg.chunkFadeMs = o.chunkFadeMs
   cfg.farLandDistance = o.farLandDistance
   cfg.smartCull = o.rendererSmartCull

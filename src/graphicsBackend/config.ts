@@ -4,6 +4,7 @@
 
 import { proxy } from 'valtio'
 import { defaultPerformanceInstabilityFactors } from '../performanceMonitor'
+import type { ChunkReveal } from '../three/chunkReveal'
 import type { GraphicsBackendConfig, RendererReactiveState, NonReactiveState } from './types'
 
 /**
@@ -19,8 +20,8 @@ export const defaultWorldRendererConfig = {
   debugMeshSignatures: false,
   enableDebugOverlay: false,
   debugModelVariant: undefined as undefined | number[],
-  /** new sections appear with edges first, then fill in (instead of the plain fade) */
-  futuristicReveal: false,
+  /** How new chunks appear. `fade` takes `chunkFadeMs`, the others have their own time. */
+  chunkReveal: 'fade' as ChunkReveal,
   /** new chunks dissolve in over this long, like vanilla's Chunk Fade (0.75 s); 0 = at once */
   chunkFadeMs: 750,
 

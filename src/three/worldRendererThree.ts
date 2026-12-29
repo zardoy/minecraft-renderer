@@ -60,7 +60,7 @@ import { installFogDistance } from './fogDistance'
 import { BUILTIN_MODULES } from './modules/index'
 import { formatPerformanceFactorsDebug, PerformanceMonitor } from '../performanceMonitor'
 import { ShaderWarmup } from './shaderWarmup'
-import { FUTURISTIC_REVEAL_SECONDS } from './sectionFade'
+import { chunkRevealSeconds } from './chunkReveal'
 
 type SectionKey = string
 
@@ -480,7 +480,7 @@ export class WorldRendererThree extends WorldRendererCommon {
     this.onReactiveConfigUpdated('shadingTheme', pushShading)
     this.onReactiveConfigUpdated('cardinalLight', pushShading)
     // set the fade mode right away: block materials then compile with it (switching it later recompiles them once)
-    this.onReactiveConfigUpdated('futuristicReveal', () => {
+    this.onReactiveConfigUpdated('chunkReveal', () => {
       this.syncSectionFade(performance.now())
     })
     this.onReactiveConfigUpdated('chunkFadeMs', () => {
@@ -1112,14 +1112,18 @@ export class WorldRendererThree extends WorldRendererCommon {
     return s
   }
 
-  /** New sections fade in (vanilla chunk fade) or, with the futuristic reveal, show their edges first. See shaders/sectionFadeGlsl.ts. */
+  /** New sections fade in (vanilla chunk fade) or come in as lines first (the other reveals are WebGPU only, plain fade here). See shaders/sectionFadeGlsl.ts. */
+  private readonly firstWave = { x: 0, z: 0, radius: 0 }
   private syncSectionFade(nowMs: number): void {
     const cfg = this.worldRendererConfig
-    const scifi = cfg.futuristicReveal === true
-    this.blockEffects.setSectionFade(scifi ? 'scifi' : 'fade', scifi ? FUTURISTIC_REVEAL_SECONDS : (cfg.chunkFadeMs ?? 0) / 1000)
+    this.blockEffects.setSectionFade(cfg.chunkReveal === 'matrix' ? 'matrix' : 'fade', chunkRevealSeconds(cfg.chunkReveal, cfg.chunkFadeMs ?? 0))
     if (this.blockEffects.getSectionFadeMode() === 'off') return
     this.blockEffects.setSectionFadeWorldMinY(this.worldSizeParams.minY)
-    this.blockEffects.updateSectionFade(nowMs)
+    const camera = this.getCameraPosition()
+    this.firstWave.x = camera.x
+    this.firstWave.z = camera.z
+    this.firstWave.radius = this.viewDistance * 16
+    this.blockEffects.updateSectionFade(nowMs, this.firstWave)
   }
 
   renderHead(position: Vec3, rotation: number, isWall: boolean, blockEntity) {

@@ -3,9 +3,11 @@ import { describe, expect, it } from 'vitest'
 import { SECTION_FADE_RING, SECTION_FADE_Y } from '../../three/shaders/sectionFadeGlsl'
 import { createVisibleList, DRAW_CHUNK_QUADS } from '../cullCompute'
 import { createFakeGpu } from './fakeGpu'
+import { FIRST_WAVE_SECONDS } from '../../three/sectionFade'
+import { chunkRevealSeconds, type ChunkReveal } from '../../three/chunkReveal'
 import { SectionFadeGPU } from '../sectionFadeGPU'
 
-const plain = { futuristicReveal: false, chunkFadeMs: 750 }
+const plain = { chunkReveal: 'fade' as const, chunkFadeMs: 750 }
 
 describe('SectionFadeGPU', () => {
   it('writes a start time where the shader looks for it', () => {
@@ -43,10 +45,10 @@ describe('SectionFadeGPU', () => {
   it('does not fade with the setting at 0', () => {
     const fade = new SectionFadeGPU()
     const now = performance.now()
-    fade.sync({ futuristicReveal: false, chunkFadeMs: 0 }, 0, now)
+    fade.sync({ chunkReveal: 'fade', chunkFadeMs: 0 }, 0, now)
     fade.sectionShown('0,0,0', now)
     expect(fade.startOf('0,0,0')).toBe(0)
-    expect(fade.sync({ futuristicReveal: false, chunkFadeMs: 0 }, 0, now)).toBe(false)
+    expect(fade.sync({ chunkReveal: 'fade', chunkFadeMs: 0 }, 0, now)).toBe(false)
   })
 
   it('forgets everything on a world switch', () => {
@@ -59,6 +61,33 @@ describe('SectionFadeGPU', () => {
     expect(fade.sync(plain, 0, now)).toBe(false)
   })
 
+  it('lets the first columns of a world appear from the camera outwards, later ones at once', () => {
+    const fade = new SectionFadeGPU()
+    const now = performance.now()
+    const matrix = { chunkReveal: 'matrix' as const, chunkFadeMs: 750 }
+    fade.sync(matrix, 0, now, { x: 8, z: 8, radius: 160 })
+    fade.sectionShown('0,0,0', now)
+    fade.sectionShown('80,0,0', now)
+    fade.sectionShown('160,0,0', now)
+    const wait = (key: string) => fade.startOf(key) - fade.now(now)
+    expect(wait('0,0,0')).toBeCloseTo(0, 3)
+    expect(wait('80,0,0')).toBeCloseTo(FIRST_WAVE_SECONDS / 2, 3)
+    expect(wait('160,0,0')).toBeCloseTo(FIRST_WAVE_SECONDS, 3)
+    fade.sectionShown('160,0,16', now + 5000)
+    expect(fade.startOf('160,0,16')).toBeCloseTo(fade.now(now + 5000), 3)
+    // still busy with the last one after the first one is done
+    expect(fade.sync(matrix, 0, now + 6000)).toBe(true)
+    expect(fade.sync(matrix, 0, now + 7000)).toBe(false)
+  })
+
+  it('has no opening wave with the plain fade', () => {
+    const fade = new SectionFadeGPU()
+    const now = performance.now()
+    fade.sync(plain, 0, now, { x: 8, z: 8, radius: 160 })
+    fade.sectionShown('160,0,0', now)
+    expect(fade.startOf('160,0,0')).toBeCloseTo(fade.now(now), 3)
+  })
+
   it('has room for both draws in one visible list, whatever the split', () => {
     const capacity = 100_000
     const { count } = createVisibleList(createFakeGpu().host, capacity, 2)
@@ -66,5 +95,11 @@ describe('SectionFadeGPU', () => {
     for (const fading of [0, 1, DRAW_CHUNK_QUADS, 50_000, capacity - 1, capacity]) {
       expect(chunks(fading) + chunks(capacity - fading)).toBeLessThanOrEqual(count)
     }
+  })
+
+  it('a saved look that this version does not know takes the time of the plain fade', () => {
+    expect(chunkRevealSeconds('gone' as ChunkReveal, 750)).toBe(0.75)
+    expect(chunkRevealSeconds('fade', 0)).toBe(0)
+    expect(chunkRevealSeconds('matrix', 0)).toBeGreaterThan(1)
   })
 })
