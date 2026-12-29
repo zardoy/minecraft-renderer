@@ -9,6 +9,7 @@ import { uniform } from 'three/tsl'
 
 import type { WorldRendererConfig } from '../graphicsBackend'
 import { buildTileFlags, swayOriginMod, wrapSwayTime, type SunShadowsMode } from '../three/blockEffects'
+import type { ChunkReveal } from '../three/chunkReveal'
 import { COLOR_GRADING_PRESETS } from '../three/colorGrading'
 import { AtlasMipmaps, MAX_MIPMAP_LEVELS } from './atlasMipmaps'
 
@@ -17,7 +18,7 @@ export type BlockEffectSwitches = {
   readonly colorGrading: boolean
   readonly blockEmission: boolean
   readonly sunShadows: SunShadowsMode
-  readonly futuristicReveal: boolean
+  readonly chunkReveal: ChunkReveal
   readonly mipmaps: boolean
 }
 
@@ -53,7 +54,7 @@ export class BlockEffectsGPU {
     colorGrading: false,
     blockEmission: false,
     sunShadows: 'off',
-    futuristicReveal: false,
+    chunkReveal: 'fade',
     mipmaps: false
   }
   /** Changes when the block materials have to be built again. */
@@ -84,7 +85,7 @@ export class BlockEffectsGPU {
       colorGrading: colorGrading !== 'off',
       blockEmission: config.bloom && !!this.tileFlags,
       sunShadows: this.shadowMap ? config.sunShadows : 'off',
-      futuristicReveal: config.futuristicReveal,
+      chunkReveal: config.chunkReveal,
       mipmaps: mipmapLevels > 0 && !!this.mipmaps
     })
     const u = this.uniforms

@@ -6,6 +6,7 @@ import {
   MINECRAFT_BLOCK_GROUP_IDS,
   MINECRAFT_BLOCK_GROUP_LABELS
 } from '../three/menuBackground/v2Meta'
+import type { ChunkReveal } from '../three/chunkReveal'
 import { MENU_BACKGROUND_OPTION_DEFAULTS } from '../three/menuBackground/config'
 import type { RendererGpuPreference } from '../three/menuBackground/gpuPreference'
 import { detectGpuRenderer, isWeakMobileGpu, weakGpuDefaults } from './gpuTier'
@@ -88,7 +89,7 @@ export const RENDERER_DEFAULT_OPTIONS = {
   menuBackgroundV2BlockGroup: MB.v2BlockGroup,
   menuBackgroundV2CameraSpeed: MB.v2CameraSpeedPercent,
   menuBackgroundV2BlockSpeed: MB.v2BlockSpeedPercent,
-  rendererFuturisticReveal: false as boolean,
+  rendererChunkReveal: 'fade' as ChunkReveal,
   /** vanilla Chunk Fade: new chunks dissolve in (ms, 0 = off) */
   chunkFadeMs: 750,
   /** WebGPU: land beyond the render distance, up to this many chunks (0 = off) */
@@ -420,10 +421,18 @@ export const RENDERER_OPTIONS_META: Partial<Record<RendererDefaultOptionKey, Ren
   defaultSkybox: {
     text: 'Default skybox'
   },
-  rendererFuturisticReveal: {
-    text: 'Futuristic world reveal',
-    tooltip: 'New chunks appear as glowing block edges first, then fill in.',
-    performance: { level: 'free', note: 'Done in the block shaders, like the chunk fade.' }
+  rendererChunkReveal: {
+    text: 'New chunks appear',
+    tooltip: 'How new chunks come in. Plain fade is what vanilla does, its time is the Chunk fade setting.',
+    performance: { level: 'free', note: 'Only chunks that are coming in are drawn with it.' },
+    possibleValues: [
+      ['fade', 'Plain fade'],
+      ['matrix', 'Matrix lines'],
+      ['scan', 'Hologram scan'],
+      ['dissolve', 'Embers'],
+      ['rise', 'Rising land'],
+      ['build', 'Falling blocks']
+    ]
   },
   chunkFadeMs: {
     text: 'Chunk fade',
@@ -589,6 +598,7 @@ export const RENDERER_RENDER_GUI_SECTIONS: ReadonlyArray<{
       'starfieldRendering',
       'cloudsRendering',
       'wavingGrass',
+      'rendererChunkReveal',
       'chunkFadeMs',
       'farLandDistance',
       'animatedTextures',
@@ -644,6 +654,6 @@ export const RENDERER_RENDER_GUI_SECTIONS: ReadonlyArray<{
   },
   {
     title: 'Renderer debug',
-    keys: ['rendererFuturisticReveal', 'rendererPerfDebugOverlay', 'rendererShaderCubeDebugMode']
+    keys: ['rendererPerfDebugOverlay', 'rendererShaderCubeDebugMode']
   }
 ]

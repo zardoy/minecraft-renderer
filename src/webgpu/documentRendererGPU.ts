@@ -21,6 +21,7 @@ import { createChunkIndex, createCullUniforms, updateFrustumPlanes } from './cul
 import { createCubeBlockNodeMaterial, createCubeBlockUniforms } from './shaders/cubeBlockNode'
 import { createFogDirections } from './shaders/fogNode'
 import { createLegacyBlockNodeMaterial, createLegacyBlockUniforms } from './shaders/legacyBlockNode'
+import { revealHasLines } from './shaders/sectionFadeNode'
 import { detectWebGpuSupport, maxFacesForLimits, type WebGpuSupport } from './capabilities'
 import { WorldPass, runCompute } from './worldPass'
 import { DepthPyramid } from './depthPyramid'
@@ -202,7 +203,7 @@ export class DocumentRendererGPU {
       cullUniforms: this.cullUniforms,
       effects
     }
-    type CubeVariant = Pick<NonNullable<Parameters<typeof createCubeBlockNodeMaterial>[2]>, 'casterMatrix' | 'fade'>
+    type CubeVariant = Pick<NonNullable<Parameters<typeof createCubeBlockNodeMaterial>[2]>, 'casterMatrix' | 'fade' | 'fadePart'>
     const cubeMaterial = (cutout: boolean, variant?: CubeVariant) => (stream: GlobalBlockBufferGPU, visible: THREE.StorageBufferAttribute) =>
       createCubeBlockNodeMaterial({ faceWords: stream.faceWords, visibleFaces: visible, atlas: opts.atlas, tintPalette: opts.tintPalette }, this.cubeUniforms, {
         cutout,
@@ -238,24 +239,42 @@ export class DocumentRendererGPU {
       { renderOrder: 10, sorted: true, depthCull: quadDepth }
     )
     this.passes = [this.cubePass, this.cutoutCubePass, this.legacyPass, this.blendPass]
-    const fadeOptions = (renderOrder: number, depthCull: typeof cubeDepth) => ({ renderOrder, sorted: true, depthCull, fade: { times: fade, only: true } })
+    const fadeOptions = (renderOrder: number, depthCull: typeof cubeDepth) => ({
+      renderOrder,
+      sorted: true,
+      depthCull,
+      fade: { times: fade, only: true },
+      overlayOrder: 8
+    })
+    const hasLines = () => revealHasLines(effects.switches.chunkReveal)
+    const cubeFade = (cutout: boolean) => {
+      const lines = cubeMaterial(cutout, { fade, fadePart: 'lines' })
+      return {
+        blocks: cubeMaterial(cutout, { fade, fadePart: 'blocks' }),
+        overlay: (stream: GlobalBlockBufferGPU, visible: THREE.StorageBufferAttribute) => (hasLines() ? lines(stream, visible) : undefined)
+      }
+    }
+    const quadFade = (fadePart: 'blocks' | 'lines') => (stream: GlobalLegacyBufferGPU, visible: THREE.StorageBufferAttribute) =>
+      createLegacyBlockNodeMaterial(stream, visible, opts.atlas, this.legacyUniforms, { effects, fade, fadePart })
+    const cubes = cubeFade(false)
+    const cutoutCubes = cubeFade(true)
+    const quadLines = quadFade('lines')
     this.fadePasses = [
-      new WorldPass('fadingCubesGPU', this.blocks, shared, cubeMaterial(false, { fade }), fadeOptions(5, cubeDepth), this.cubePass),
+      new WorldPass('fadingCubesGPU', this.blocks, shared, cubes.blocks, { ...fadeOptions(5, cubeDepth), overlay: cubes.overlay }, this.cubePass),
       new WorldPass(
         'fadingCutoutCubesGPU',
         this.cutoutBlocks,
         shared,
-        cubeMaterial(true, { fade }),
-
-        fadeOptions(6, cubeDepth),
+        cutoutCubes.blocks,
+        { ...fadeOptions(6, cubeDepth), overlay: cutoutCubes.overlay },
         this.cutoutCubePass
       ),
       new WorldPass(
         'fadingQuadsGPU',
         this.legacy,
         shared,
-        (stream, visible) => createLegacyBlockNodeMaterial(stream, visible, opts.atlas, this.legacyUniforms, { effects, fade }),
-        fadeOptions(7, quadDepth),
+        quadFade('blocks'),
+        { ...fadeOptions(7, quadDepth), overlay: (stream, visible) => (hasLines() ? quadLines(stream, visible) : undefined) },
         this.legacyPass
       )
     ]
@@ -352,7 +371,7 @@ export class DocumentRendererGPU {
   /** Once per frame, before it is drawn. */
   updateFade(...args: Parameters<SectionFadeGPU['sync']>): void {
     this.fading = this.fade.sync(...args)
-    for (const pass of this.fadePasses) pass.mesh.visible = this.fading
+    for (const pass of this.fadePasses) pass.setVisible(this.fading)
   }
 
   /** Land beyond the render distance. Its buffers exist only while it is on. */

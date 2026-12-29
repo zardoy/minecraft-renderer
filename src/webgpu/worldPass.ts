@@ -67,6 +67,9 @@ export type WorldPassOptions = {
   depthCull?: Pick<DepthCull, 'pyramid' | 'margin'>
   /** Without the sections that are still fading in, or only those. */
   fade?: FadeCull
+  /** A second look at the same faces, drawn after all passes of the kind (undefined: none at the moment). */
+  overlay?: (stream: any, visible: THREE.StorageBufferAttribute) => THREE.NodeMaterial | undefined
+  overlayOrder?: number
 }
 
 /** The compute nodes of one cull: one dispatch over all sections, two for a sorted pass with `bucketStarts` between them. */
@@ -89,6 +92,7 @@ export function runCompute(renderer: THREE.WebGPURenderer, list: THREE.ComputeNo
 
 export class WorldPass<S extends WorldStream> {
   readonly mesh: THREE.Mesh
+  private readonly overlay: THREE.Mesh | undefined
   readonly args = createDrawArgs()
   visible: THREE.StorageBufferAttribute | undefined
 
@@ -102,6 +106,7 @@ export class WorldPass<S extends WorldStream> {
   private readonly bucketStarts: THREE.ComputeNode | undefined
   private builtGeneration = -1
   private builtEffects = -1
+  private overlayMaterial: THREE.NodeMaterial | undefined
 
   constructor(
     readonly name: string,
@@ -129,6 +134,15 @@ export class WorldPass<S extends WorldStream> {
     this.mesh.matrixAutoUpdate = false
     this.mesh.renderOrder = options.renderOrder ?? 0
     shared.scene.add(this.mesh)
+    if (options.overlay) {
+      this.overlay = new THREE.Mesh(geometry)
+      this.overlay.name = `${name}Overlay`
+      this.overlay.frustumCulled = false
+      this.overlay.matrixAutoUpdate = false
+      this.overlay.renderOrder = options.overlayOrder ?? this.mesh.renderOrder
+      this.overlay.visible = false
+      shared.scene.add(this.overlay)
+    }
     this.rebuild()
   }
 
@@ -185,6 +199,16 @@ export class WorldPass<S extends WorldStream> {
     this.builtEffects = this.shared.effects.version
     this.mesh.material = this.createMaterial(this.stream, visible)
     if (previous && !Array.isArray(previous)) previous.dispose()
+    if (!this.overlay) return
+    this.overlayMaterial?.dispose()
+    this.overlayMaterial = this.options.overlay!(this.stream, visible)
+    if (this.overlayMaterial) this.overlay.material = this.overlayMaterial
+    this.setVisible(this.mesh.visible)
+  }
+
+  setVisible(visible: boolean): void {
+    this.mesh.visible = visible
+    if (this.overlay) this.overlay.visible = visible && !!this.overlayMaterial
   }
 
   /** Before the frame: queue uploads (unless another pass of the same stream did), rebind after growth, follow switched effects. */
@@ -227,6 +251,8 @@ export class WorldPass<S extends WorldStream> {
 
   dispose(): void {
     this.shared.scene.remove(this.mesh)
+    if (this.overlay) this.shared.scene.remove(this.overlay)
+    this.overlayMaterial?.dispose()
     this.mesh.geometry.dispose()
     ;(this.mesh.material as THREE.Material).dispose()
     for (const step of [this.whole, this.known, this.rest]) this.disposeStep(step)

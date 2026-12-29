@@ -53,7 +53,7 @@ import { colorGrade, cubeSkyLight, emissionAlpha, facingSun, leafSway, shadowCoo
 import type { BlockEffectsGPU } from '../blockEffectsGPU'
 import { DRAW_CHUNK_QUADS, VISIBLE_SENTINEL, listPlace } from '../cullCompute'
 import type { SectionFadeGPU } from '../sectionFadeGPU'
-import { blendFading, fadeIn } from './sectionFadeNode'
+import { RevealLook, blendAppearing, type RevealPart } from './sectionFadeNode'
 import { loadMipmap, mipmapLevel } from './mipmapNode'
 import { DEFAULT_LIGHTMAP_PARAMS, type BlockLightmapParams } from '../../lib/blockEntityLighting'
 
@@ -142,8 +142,9 @@ export type CubeBlockMaterialOptions = {
   effects?: BlockEffectsGPU
   /** Depth only, seen from the sun: positions relative to the camera's section go through this matrix. */
   casterMatrix?: THREE.Matrix4
-  /** Blends in the sections that are still fading (`FadeCull`). */
+  /** Draws the sections that are still appearing (`FadeCull`). */
   fade?: SectionFadeGPU
+  fadePart?: RevealPart
 }
 
 export function createCubeBlockNodeMaterial(
@@ -178,7 +179,8 @@ export function createCubeBlockNodeMaterial(
   /** x: facing the sun, y: sideways distance from the camera. */
   const vShadowFacing = shadows ? vec2(0).toVar('vShadowFacing').toVarying() : undefined
 
-  const vFade = opts.fade && vec4(0).toVar('vFade').toVarying()
+  const reveal = fx?.switches.chunkReveal ?? 'fade'
+  const look = opts.fade && new RevealLook(reveal, opts.fade.clock.x, opts.fadePart)
 
   material.vertexNode = Fn(() => {
     // one instance = one chunk of the visible list, 4 indexed corners per face
@@ -266,6 +268,13 @@ export function createCubeBlockNodeMaterial(
     const sectionPos = sectionBase.add(facePos).add(blockLocal).toVar()
     // leaves have holes in their texture, so they are all in this pass
     if (opts.cutout && fx?.switches.wavingFoliage) sectionPos.addAssign(leafSway(texIndex, sectionPos, fx))
+    if (opts.fade && look) {
+      const columnCenter = node(sectionBase.add(u.originDelta).sub(u.cameraOriginFrac).xz.add(8)).toVar()
+      const section = { x: sX, y: sY, z: sZ }
+      const side = vec2(float(slot.bitAnd(uint(1))), float(slot.shiftRight(uint(1))))
+      const there = opts.fade.visibility(section, columnCenter)
+      sectionPos.addAssign(look.corner({ place: facePos.add(blockLocal), block: blockLocal, section, columnCenter, side, there }))
+    }
     const relativePos = sectionPos.add(u.originDelta).sub(u.cameraOriginFrac).toVar()
     if (fx && vShadowCoord && vShadowFacing) {
       const normal = selectVec3(FACE_NORMAL, faceIdI).toVar()
@@ -274,10 +283,6 @@ export function createCubeBlockNodeMaterial(
     }
 
     vFogDepth.assign(fogDistanceTsl(relativePos, u.fogNear, u.fogDirections))
-    if (opts.fade && vFade) {
-      const columnCenter = sectionBase.add(u.originDelta).sub(u.cameraOriginFrac).xz.add(8)
-      vFade.assign(vec4(facePos.add(blockLocal), opts.fade.visibility({ x: sX, y: sY, z: sZ }, columnCenter)))
-    }
 
     // sentinel (past this frame's visible count): all corners on one point outside the clip volume
     const clip = (casterMatrix ? casterMatrix.mul(vec4(sectionPos, 1)) : cameraProjectionMatrix.mul(modelViewMatrix.mul(vec4(relativePos, 1)))).toVar()
@@ -323,19 +328,21 @@ export function createCubeBlockNodeMaterial(
     const lit = baseColor.rgb.mul(vTintShade).mul(Lm.mul(aoFactor))
     const out = vec4(fx?.switches.colorGrading ? colorGrade(lit, fx.uniforms) : lit, alpha).toVar()
 
+    const fogFactor = look && float(0).toVar()
     If(u.fogEnabled.greaterThan(0.5), () => {
-      const fogFactor = smoothstep(u.fogNear, u.fogFar, vFogDepth)
-      out.rgb.assign(mix(out.rgb, u.fogColor, fogFactor))
+      const fogFactorHere = smoothstep(u.fogNear, u.fogFar, vFogDepth)
+      fogFactor?.assign(fogFactorHere)
+      out.rgb.assign(mix(out.rgb, u.fogColor, fogFactorHere))
     })
 
-    return vFade ? fadeIn(out, vFade, !!fx?.switches.futuristicReveal) : out
+    return look ? look.pixel(out, fogFactor) : out
   })()
 
   material.transparent = false
   material.side = casterMatrix ? THREE.DoubleSide : THREE.FrontSide
   material.depthWrite = true
   material.depthTest = true
-  if (opts.fade) blendFading(material)
+  if (opts.fade) blendAppearing(material, reveal, opts.fadePart)
 
   return { material, uniforms: u }
 }

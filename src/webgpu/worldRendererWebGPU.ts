@@ -108,6 +108,7 @@ const MAX_LAND_IN_GENERATOR = 192
 export class WorldRendererWebGPU extends WorldRendererCommon {
   readonly cameraWorldPos = new Vec3(0, 0, 0)
   private readonly _sectionOriginRel = new THREE.Vector3()
+  private readonly firstWave = { x: 0, z: 0, radius: 0 }
   private readonly _originDelta = new THREE.Vector3()
   private readonly _cameraOriginFrac = new THREE.Vector3()
 
@@ -631,7 +632,10 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     // like on WebGL no shadow map in VR, the frame is drawn twice already
     sunShadows.setEnabled(config.sunShadows !== 'off' && !this.cameraGroupVr)
     effects.sync(config, now, this._sectionOriginRel)
-    this.documentRenderer.updateFade(config, this.worldSizeParams.minY, now)
+    this.firstWave.x = this.cameraWorldPos.x
+    this.firstWave.z = this.cameraWorldPos.z
+    this.firstWave.radius = this.viewDistance * 16
+    this.documentRenderer.updateFade(config, this.worldSizeParams.minY, now, this.firstWave)
     const post = this.postEffects
     post.antialiasing = config.antialiasing
     post.bloom = config.bloom
