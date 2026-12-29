@@ -1,4 +1,4 @@
-import type { WorldRendererThree } from './worldRendererThree'
+import type { WorldRendererThree } from '../webgl/worldRendererThree'
 import type { SkyMaterials } from './modules/skyMaterials'
 
 /** What the modules that run on both renderers read from the world renderer. */

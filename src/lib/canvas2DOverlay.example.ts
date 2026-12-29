@@ -4,7 +4,7 @@
  */
 
 import * as THREE from 'three'
-import { DocumentRenderer } from '../three/documentRenderer'
+import { DocumentRenderer } from '../webgl/documentRenderer'
 import { Canvas2DOverlay, WebGLDirect2DOverlay } from './canvas2DOverlay'
 
 // ============================================

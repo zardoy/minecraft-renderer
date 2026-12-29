@@ -1,14 +1,14 @@
 import { test, expect, vi, afterEach } from 'vitest'
 import * as THREE from 'three'
 
-vi.mock('../entity/EntityMesh', () => ({
+vi.mock('../../three/entity/EntityMesh', () => ({
   getMesh: vi.fn()
 }))
 
 import { ChunkMeshManager } from '../chunkMeshManager'
 import type { GlobalLegacyBuffer } from '../globalLegacyBuffer'
 import type { WorldRendererThree } from '../worldRendererThree'
-import { BlockEffects } from '../blockEffects'
+import { BlockEffects } from '../../three/blockEffects'
 import type { MesherGeometryOutput } from '../../mesher-shared/shared'
 
 function makeQuadArrays() {

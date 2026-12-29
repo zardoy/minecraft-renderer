@@ -1,5 +1,5 @@
 import type { HandItemBlock, ItemSpecificContextProperties } from '../playerState/types'
-import type { WorldRendererThree } from './worldRendererThree'
+import type { WorldRendererThree } from '../webgl/worldRendererThree'
 
 type ItemIdentityHost = Pick<WorldRendererThree, 'playerStateReactive' | 'resourcesManager' | 'getItemRenderData'>
 

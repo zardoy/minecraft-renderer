@@ -9,7 +9,7 @@ import spectralArrowTexture from 'mc-assets/dist/other-textures/1.21.2/entity/pr
 import tippedArrowTexture from 'mc-assets/dist/other-textures/1.21.2/entity/projectiles/tipped_arrow.png'
 import { loadNearestFilterTexture, loadTexture } from '../threeJsUtils'
 import { createEntityMaterial } from './entityMaterials'
-import type { WorldRendererThree } from '../worldRendererThree'
+import type { WorldRendererThree } from '../../webgl/worldRendererThree'
 import type { Entities } from '../entities'
 import entities from './entities.json'
 import { externalModels } from './objModels'

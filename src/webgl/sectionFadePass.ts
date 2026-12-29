@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import type { BlockEffects } from './blockEffects'
+import type { BlockEffects } from '../three/blockEffects'
 import type { CubeDrawSpan } from './cubeDrawSpans'
 import type { GlobalBlockBuffer } from './globalBlockBuffer'
 import { INDICES_PER_QUAD, type GlobalLegacyBuffer, type LegacyDrawSpan, type VisibleSectionSpan } from './globalLegacyBuffer'

@@ -4,8 +4,8 @@ import { XRControllerModelFactory } from 'three/examples/jsm/webxr/XRControllerM
 import * as THREE from 'three'
 import { WorldRendererThree } from '../worldRendererThree'
 import { DocumentRenderer } from '../documentRenderer'
-import { createWebGLVrUiHost, VrUiPanel } from './vrUi'
-import { remapAxes, remapButtons } from './vrGamepad'
+import { createWebGLVrUiHost, VrUiPanel } from '../../three/world/vrUi'
+import { remapAxes, remapButtons } from '../../three/world/vrGamepad'
 
 export async function initVR(worldRenderer: WorldRendererThree, documentRenderer: DocumentRenderer) {
   if (!('xr' in navigator) || !worldRenderer.worldRendererConfig.vrSupport) return

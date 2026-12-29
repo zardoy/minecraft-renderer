@@ -10,8 +10,8 @@ const view = (name: string) =>
     update() {}
     dispose() {}
   }
-vi.mock('./v2', () => ({ V2MenuBackground: view('v2') }))
-vi.mock('./classic', () => ({ ClassicMenuBackground: view('classic') }))
+vi.mock('../../three/menuBackground/v2', () => ({ V2MenuBackground: view('v2') }))
+vi.mock('../../three/menuBackground/classic', () => ({ ClassicMenuBackground: view('classic') }))
 vi.mock('./worldBlocks', () => ({ WorldBlocksMenuBackground: view('worldBlocks') }))
 
 const { MenuBackgroundRenderer } = await import('./renderer')

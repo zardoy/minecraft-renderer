@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { OcclusionGrid } from './occlusionGrid'
-import { SectionOcclusionGraph, buildOcclusionSectionRecord } from '../three/occlusion/sectionOcclusionGraph'
+import { SectionOcclusionGraph, buildOcclusionSectionRecord } from '../webgl/occlusion/sectionOcclusionGraph'
 import { Direction, VISIBILITY_SET_ALL_TRUE, VisibilitySet, packVisibilitySet } from '../mesher-shared/visibilitySet'
 
 const MIN_Y = -4

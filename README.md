@@ -293,12 +293,17 @@ src/
 ├── appViewer.ts          # Main application viewer
 ├── worldView.ts          # Chunk loading/events (WorldDataEmitter)
 ├── playerState.ts        # Player state management
-├── three/                # Three.js backend
-│   ├── index.ts          # Backend exports
-│   ├── graphicsBackend.ts    # Main backend entry
-│   ├── documentRenderer.ts   # Render loop management
-│   ├── worldGeometryHandler.ts   # Chunk geometry
-│   └── starField.ts      # Night sky effect
+├── three/                # Used by both renderers: entities, hand, sky, particles, waypoints, menu background, VR panel
+│   ├── entities.ts       # Mobs, players, items on the ground
+│   ├── modules/          # Optional parts of the picture: sun and moon, clouds, rain, stars, break particles
+│   └── offThreadBackend.ts   # Page side of a renderer that runs in a worker
+├── webgl/                # WebGL backend, nothing in three/ or webgpu/ needs it (only `graphicsBackendAuto.ts` picks between them)
+│   ├── graphicsBackendSingleThread.ts    # Backend entry
+│   ├── threeWorker.ts    # The same renderer in a worker, bundled to dist/threeWorker.js
+│   ├── worldRendererThree.ts     # World, camera, hand, entities
+│   ├── documentRenderer.ts       # Canvas and render loop
+│   ├── chunkMeshManager.ts       # Chunk geometry on the GPU
+│   └── shaders/          # Block materials (GLSL)
 ├── webgpu/               # WebGPU backend
 │   ├── graphicsBackendWebGPU.ts  # Backend entry
 │   ├── graphicsBackendAuto.ts    # WebGPU when supported, else WebGL

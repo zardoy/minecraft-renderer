@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import { computeCameraBob, type CameraBobInput } from '../lib/cameraBobbing'
-import type { WorldRendererThree } from './worldRendererThree'
+import type { WorldRendererThree } from '../webgl/worldRendererThree'
 
 /** The camera rig CameraShake turns: the container gets yaw, pitch and roll, the camera inside it the view bobbing offset. */
 export type CameraShakeHost = Pick<WorldRendererThree, 'cameraObject' | 'cameraGroupVr' | 'camera' | 'playerStateUtils' | 'playerStateReactive'>

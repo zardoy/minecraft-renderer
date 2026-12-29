@@ -2,7 +2,7 @@ import * as THREE from 'three'
 import { LineMaterial, LineSegmentsGeometry, Wireframe } from 'three-stdlib'
 import { PlayerObject } from 'skinview3d'
 import { configurePlayerSkinMaterials } from '../lib/playerSkinMaterials'
-import { createEntityMaterial, createFixedNameTagMaterial, createNameTagSpriteMaterial } from './entity/entityMaterials'
+import { createEntityMaterial, createFixedNameTagMaterial, createNameTagSpriteMaterial } from '../three/entity/entityMaterials'
 
 /**
  * Compiles ahead of time the shader variants of things that show up later in the world: dropped items, items held by mobs and

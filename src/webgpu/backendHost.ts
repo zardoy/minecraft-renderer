@@ -3,7 +3,7 @@
  * (a canvas and a size that come from the page, frame times that go back to it). See `webgpuWorker.ts` for the worker one.
  */
 
-import { TopRightStats } from '../three/documentRenderer'
+import { TopRightStats } from '../three/frameStats'
 
 export type CanvasSize = { width: number; height: number; pixelRatio: number }
 

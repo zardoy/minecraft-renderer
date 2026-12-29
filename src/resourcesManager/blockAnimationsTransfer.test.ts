@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import { LoadedResourcesTransferrable } from './resourcesManager'
 
-vi.mock('../three/documentRenderer', () => ({
+vi.mock('../lib/simpleUtils', async original => ({
+  ...(await original<typeof import('../lib/simpleUtils')>()),
   isWebWorker: true
 }))
 

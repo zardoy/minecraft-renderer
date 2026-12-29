@@ -1,36 +1,28 @@
 import * as THREE from 'three'
 import type { WorldRendererThree } from '../worldRendererThree'
-import type { RendererModuleController, RendererModuleManifest } from '../rendererModuleSystem'
+import type { RendererModuleController, RendererModuleManifest } from '../../three/rendererModuleSystem'
 import type { GlobalBlockBuffer } from '../globalBlockBuffer'
 import type { GlobalLegacyBuffer } from '../globalLegacyBuffer'
 import type { CubeDrawSpan } from '../cubeDrawSpans'
 import type { LegacyDrawSpan } from '../legacyMultiDraw'
 import { createCubeShadowCasterMaterial } from '../shaders/cubeBlockShader'
 import { createGlobalLegacyShadowCasterMaterial } from '../shaders/legacyBlockShader'
-import type { SunShadowsMode } from '../blockEffects'
-import { SmoothTimeOfDay } from '../smoothTimeOfDay'
+import type { SunShadowsMode } from '../../three/blockEffects'
+import { SmoothTimeOfDay } from '../../three/smoothTimeOfDay'
 import {
   computeShadowFrame,
   parseSectionKey,
+  resolveShadowDistance,
   sectionCastsIntoRange,
   shadowNeedsRerender,
+  SHADOW_MAP_SIZE,
   sunDirectionFromTime,
   sunShadowStrength,
   type ShadowFrame,
   type ShadowRerenderState
-} from '../sunShadowMath'
-
-export const SHADOW_MAP_SIZE = 2048
-export const MIN_SHADOW_DISTANCE = 16
-export const MAX_SHADOW_DISTANCE = 128
+} from '../../three/sunShadowMath'
 
 type Caster<B, S> = { buffer: B; mesh: THREE.Mesh; material: THREE.ShaderMaterial; spans: S[] }
-
-/** Distance from the option, clamped: the map covers twice this plus a margin, so large values blur the shadows. */
-export function resolveShadowDistance(value: number): number {
-  if (!Number.isFinite(value)) return 64
-  return Math.min(MAX_SHADOW_DISTANCE, Math.max(MIN_SHADOW_DISTANCE, Math.round(value)))
-}
 
 /**
  * Sun shadows on chunk geometry (shader cubes and opaque legacy geometry cast and receive).

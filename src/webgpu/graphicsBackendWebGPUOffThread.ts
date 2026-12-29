@@ -7,7 +7,7 @@
 
 import type { GraphicsBackend, GraphicsBackendLoader, GraphicsInitOptions } from '../graphicsBackend'
 import { isWorkerInlined, startWorker } from '../lib/inlinedWorkers'
-import { createOffThreadBackend } from '../three/graphicsBackendOffThread'
+import { createOffThreadBackend } from '../three/offThreadBackend'
 import { detectWebGpuSupport } from './capabilities'
 import { createOverlayReader } from './overlayReader'
 import type { WebGPUWorkerProxy, WorkerCallResult } from './webgpuWorker'

@@ -1,13 +1,13 @@
 import { test, expect, vi } from 'vitest'
 import * as THREE from 'three'
 
-vi.mock('../entity/EntityMesh', () => ({
+vi.mock('../../three/entity/EntityMesh', () => ({
   getMesh: vi.fn()
 }))
 
 import { ChunkMeshManager } from '../chunkMeshManager'
 import type { WorldRendererThree } from '../worldRendererThree'
-import { BlockEffects } from '../blockEffects'
+import { BlockEffects } from '../../three/blockEffects'
 import type { MesherGeometryOutput } from '../../mesher-shared/shared'
 import { CubeFaces } from '../../world-mesher/cubeFaces'
 import { SHADER_CUBES_FORMAT_VERSION } from '../../mesher-shared/shaderCubeFormat'

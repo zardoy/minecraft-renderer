@@ -10,9 +10,10 @@ import {
   SHADOW_SUN_MIN_INTERVAL_MS,
   sunDirectionFromTime,
   sunShadowStrength
-} from '../sunShadowMath'
-import { resolveShadowDistance, SunShadowsModule } from '../modules/sunShadows'
-import { BlockEffects } from '../blockEffects'
+} from '../../three/sunShadowMath'
+import { SunShadowsModule } from '../modules/sunShadows'
+import { resolveShadowDistance } from '../../three/sunShadowMath'
+import { BlockEffects } from '../../three/blockEffects'
 import { defaultWorldRendererConfig } from '../../graphicsBackend/config'
 import { RENDERER_DEFAULT_OPTIONS } from '../../graphicsBackend/rendererDefaultOptions'
 

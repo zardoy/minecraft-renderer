@@ -5,23 +5,23 @@ import { proxy } from 'valtio'
 import { Vec3 } from 'vec3'
 import type { MesherGeometryOutput } from '../../mesher-shared/shared'
 import { computeSectionVisibilitySet } from '../../mesher-shared/visGraph'
-import { BlockEffects } from '../blockEffects'
+import { BlockEffects } from '../../three/blockEffects'
 import { defaultWorldRendererConfig } from '../../graphicsBackend/config'
 import { defaultPerformanceInstabilityFactors } from '../../performanceMonitor'
 import { getInitialPlayerState } from '../../playerState/playerState'
 import type { DisplayWorldOptions, GraphicsInitOptions } from '../../graphicsBackend/types'
 
-vi.mock('../entity/EntityMesh', () => ({
+vi.mock('../../three/entity/EntityMesh', () => ({
   getMesh: vi.fn()
 }))
 
-vi.mock('../entities', () => ({
+vi.mock('../../three/entities', () => ({
   Entities: vi.fn().mockImplementation(function Entities() {
     return { render: vi.fn() }
   })
 }))
 
-vi.mock('../skyboxRenderer', () => ({
+vi.mock('../../three/skyboxRenderer', () => ({
   SkyboxRenderer: vi.fn().mockImplementation(function SkyboxRenderer() {
     return { init: vi.fn().mockResolvedValue(undefined) }
   }),
@@ -32,31 +32,31 @@ vi.mock('../modules/index', () => ({
   BUILTIN_MODULES: []
 }))
 
-vi.mock('../holdingBlockFactory', () => ({
+vi.mock('../../three/holdingBlockFactory', () => ({
   createHoldingBlock: vi.fn(() => ({ render: vi.fn() }))
 }))
 
-vi.mock('../hand', () => ({
+vi.mock('../../three/hand', () => ({
   getMyHand: vi.fn()
 }))
 
-vi.mock('../world/cursorBlock', () => ({
+vi.mock('../../three/world/cursorBlock', () => ({
   CursorBlock: vi.fn()
 }))
 
-vi.mock('../threeJsSound', () => ({
+vi.mock('../../three/threeJsSound', () => ({
   ThreeJsSound: vi.fn()
 }))
 
-vi.mock('../cameraShake', () => ({
+vi.mock('../../three/cameraShake', () => ({
   CameraShake: vi.fn()
 }))
 
-vi.mock('../threeJsMedia', () => ({
+vi.mock('../../three/threeJsMedia', () => ({
   ThreeJsMedia: vi.fn()
 }))
 
-vi.mock('../waypoints', () => ({
+vi.mock('../../three/waypoints', () => ({
   WaypointsRenderer: vi.fn()
 }))
 
@@ -68,7 +68,7 @@ vi.mock('../cinimaticScript', () => ({
   CinimaticScriptRunner: vi.fn()
 }))
 
-vi.mock('../fireworks', () => ({
+vi.mock('../../three/fireworks', () => ({
   FireworksManager: vi.fn()
 }))
 

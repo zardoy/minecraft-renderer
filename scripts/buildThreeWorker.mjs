@@ -14,7 +14,7 @@ const watch = process.argv.includes('-w')
 const threeWorkerMcData = [...Object.keys(dynamicMcDataFiles), 'itemsArray', 'entitiesArray', 'version']
 
 const buildOptions = createWorkerBuildOptions({
-  entryPoint: path.join(rootDir, './src/three/threeWorker.ts'),
+  entryPoint: path.join(rootDir, './src/webgl/threeWorker.ts'),
   bundleMcData: threeWorkerMcData,
   watch,
   esbuildOptions: {
@@ -101,7 +101,7 @@ const buildOptions = createWorkerBuildOptions({
 })
 
 // the render workers: WebGL (threeWorker.js) and WebGPU (webgpuWorker.js)
-for (const entryPoint of ['./src/three/threeWorker.ts', './src/webgpu/webgpuWorker.ts']) {
+for (const entryPoint of ['./src/webgl/threeWorker.ts', './src/webgpu/webgpuWorker.ts']) {
   const workerOptions = { ...buildOptions, entryPoints: [path.join(rootDir, entryPoint)] }
   if (watch) {
     const ctx = await context(workerOptions)

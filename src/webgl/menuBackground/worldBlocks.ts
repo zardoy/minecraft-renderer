@@ -9,10 +9,10 @@ import { ResourcesManager, ResourcesManagerTransferred } from '../../resourcesMa
 import { getInitialPlayerStateRenderer } from '../../graphicsBackend/playerState'
 import { WorldRendererThree } from '../worldRendererThree'
 import type { DocumentRenderer } from '../documentRenderer'
-import { MENU_BACKGROUND_MC_VERSION } from './shared'
+import { MENU_BACKGROUND_MC_VERSION } from '../../three/menuBackground/shared'
 import { WorldView } from '../../worldView'
-import type { MenuBackgroundView } from './activeView'
-import { resizeMenuBackgroundCamera } from './activeView'
+import type { MenuBackgroundView } from '../../three/menuBackground/activeView'
+import { resizeMenuBackgroundCamera } from '../../three/menuBackground/activeView'
 
 /**
  * Menu background built from a wall of random stained-glass blocks (single-file / demo style).

@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import { BasePlaygroundScene } from '../baseScene'
-import { downloadWorldGeometry, loadWorldGeometryFromUrl, type ExportedWorldGeometry } from '../../three/worldGeometryExport'
+import { downloadWorldGeometry, loadWorldGeometryFromUrl, type ExportedWorldGeometry } from '../../webgl/worldGeometryExport'
 
 type GeometryExportBackendMethods = {
   loadGeometryExport?: (exportData: ExportedWorldGeometry) => Promise<number>

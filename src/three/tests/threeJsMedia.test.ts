@@ -3,8 +3,6 @@ import { beforeAll, expect, test, vi } from 'vitest'
 import { SceneOrigin } from '../sceneOrigin'
 import { ThreeJsMedia, type MediaHost } from '../threeJsMedia'
 
-vi.mock('../documentRenderer', () => ({ isWebWorker: false }))
-
 beforeAll(() => {
   vi.stubGlobal(
     'OffscreenCanvas',

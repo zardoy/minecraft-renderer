@@ -1,5 +1,5 @@
 import type { WorldRendererThree } from '../worldRendererThree'
-import type { RendererModuleController, RendererModuleManifest } from '../rendererModuleSystem'
+import type { RendererModuleController, RendererModuleManifest } from '../../three/rendererModuleSystem'
 
 /**
  * Grass, flowers, saplings, crops (legacy geometry, tagged by the mesher) and leaves (shader cubes) sway in the wind.

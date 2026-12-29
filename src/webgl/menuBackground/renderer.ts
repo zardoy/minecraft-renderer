@@ -1,12 +1,12 @@
 import * as THREE from 'three'
 import type { GraphicsInitOptions } from '../../graphicsBackend/types'
 import type { DocumentRenderer } from '../documentRenderer'
-import { ClassicMenuBackground } from './classic'
-import { V2MenuBackground } from './v2'
+import { ClassicMenuBackground } from '../../three/menuBackground/classic'
+import { V2MenuBackground } from '../../three/menuBackground/v2'
 import { WorldBlocksMenuBackground } from './worldBlocks'
-import type { MenuBackgroundView } from './activeView'
-import type { MenuBackgroundOptions } from './types'
-import { resolveMenuBackgroundMode, v2OptionsFrom } from './types'
+import type { MenuBackgroundView } from '../../three/menuBackground/activeView'
+import type { MenuBackgroundOptions } from '../../three/menuBackground/types'
+import { resolveMenuBackgroundMode, v2OptionsFrom } from '../../three/menuBackground/types'
 
 /**
  * Orchestrates main-menu background rendering (dispatches to classic / v2 / world-blocks).

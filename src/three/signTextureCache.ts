@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import PrismarineChatLoader from 'prismarine-chat'
 import { renderSign } from '../sign-renderer'
-import type { WorldRendererThree } from './worldRendererThree'
+import type { WorldRendererThree } from '../webgl/worldRendererThree'
 
 const signTextureCache = new Map<string, { texture: THREE.Texture; refCount: number }>()
 

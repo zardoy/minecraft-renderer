@@ -5,7 +5,7 @@
  * Works in both main thread and Web Workers!
  */
 
-import { DocumentRenderer } from '../three/documentRenderer'
+import { DocumentRenderer } from '../webgl/documentRenderer'
 import { Canvas2DOverlay } from './canvas2DOverlay'
 
 // ============================================

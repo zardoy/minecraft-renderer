@@ -1,7 +1,7 @@
 import { test, expect, vi } from 'vitest'
 import * as THREE from 'three'
 
-vi.mock('../entity/EntityMesh', () => ({
+vi.mock('../../three/entity/EntityMesh', () => ({
   getMesh: vi.fn()
 }))
 
@@ -9,7 +9,7 @@ const bannerMocks = vi.hoisted(() => ({
   created: 0,
   released: [] as unknown[]
 }))
-vi.mock('../bannerRenderer', async () => {
+vi.mock('../../three/bannerRenderer', async () => {
   const THREE = await import('three')
   const texture = new THREE.Texture()
   return {
@@ -30,7 +30,7 @@ vi.mock('../bannerRenderer', async () => {
 
 import { ChunkMeshManager } from '../chunkMeshManager'
 import type { WorldRendererThree } from '../worldRendererThree'
-import { BlockEffects } from '../blockEffects'
+import { BlockEffects } from '../../three/blockEffects'
 import type { MesherGeometryOutput } from '../../mesher-shared/shared'
 
 function makeQuadArrays() {

@@ -10,7 +10,7 @@ import {
   usesPostProcessing,
   type PostEffectSettings,
   type PostFrameInfo
-} from './postFrame'
+} from '../three/postFrame'
 import {
   BLOOM_PREFILTER_FRAGMENT,
   BLUR_FRAGMENT,
@@ -19,7 +19,7 @@ import {
   FULLSCREEN_VERTEX,
   GOD_RAYS_FRAGMENT,
   WORLD_COMPOSITE_FRAGMENT
-} from './shaders/postEffectsGlsl'
+} from '../three/shaders/postEffectsGlsl'
 
 /** Effects of the final pass (whole frame, hand included). */
 const usesFinalPass = (s: PostEffectSettings) => s.vignette

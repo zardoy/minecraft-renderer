@@ -8,7 +8,7 @@
 import * as THREE from 'three/webgpu'
 
 import type { WorldRendererConfig } from '../graphicsBackend'
-import { resolveShadowDistance, SHADOW_MAP_SIZE } from '../three/modules/sunShadows'
+import { resolveShadowDistance, SHADOW_MAP_SIZE } from '../three/sunShadowMath'
 import { SmoothTimeOfDay } from '../three/smoothTimeOfDay'
 import { computeShadowFrame, shadowNeedsRerender, sunDirectionFromTime, sunShadowStrength, type ShadowRerenderState } from '../three/sunShadowMath'
 import type { BlockEffectsGPU } from './blockEffectsGPU'

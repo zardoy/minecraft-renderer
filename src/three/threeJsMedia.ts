@@ -4,7 +4,7 @@ import type { SoundSystem } from '../graphicsBackend/types'
 import type { CursorBlock } from './world/cursorBlock'
 import type { SceneOrigin } from './sceneOrigin'
 import { ThreeJsSound } from './threeJsSound'
-import { isWebWorker } from './documentRenderer'
+import { isWebWorker } from '../lib/simpleUtils'
 import { loadThreeJsTextureFromUrlSync } from './threeJsUtils'
 
 type ControlModeConfig = {

@@ -4,7 +4,7 @@ import { calculateSkyLightSimple } from '../lib/skyLight'
 import { bakeLegacyVertexColors } from '../lib/bakeLegacyLight'
 import { SHADER_CUBES_FORMAT_VERSION } from '../mesher-shared/shaderCubeFormat'
 import { createCubeBlockMaterial, setCubeSkyLevel } from './shaders/cubeBlockShader'
-import { getTintPaletteTexture } from './shaders/tintPalette'
+import { getTintPaletteTexture } from '../three/shaders/tintPalette'
 import { createShaderCubeMesh } from './shaderCubeMesh'
 
 export interface ExportedSection {

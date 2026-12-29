@@ -2,7 +2,7 @@ import * as THREE from 'three'
 import { Vec3 } from 'vec3'
 import { createCanvas } from '../lib/utils'
 import { tintBannerMaterial } from '../lib/blockEntityLightRegistry'
-import type { WorldRendererThree } from './worldRendererThree'
+import type { WorldRendererThree } from '../webgl/worldRendererThree'
 
 type BannerBlockEntity = {
   Patterns?: Array<{

@@ -1,11 +1,11 @@
-import { BLOCK_FOG_PARS_VERTEX_GLSL, BLOCK_FOG_VERTEX_GLSL } from '../fogDistance'
+import { BLOCK_FOG_PARS_VERTEX_GLSL, BLOCK_FOG_VERTEX_GLSL } from '../../three/fogDistance'
 import * as THREE from 'three'
 import { APPLY_LIGHTMAP_GLSL, DEFAULT_LIGHTMAP_PARAMS, type BlockLightmapParams } from '../../lib/blockEntityLighting'
-import { FOLIAGE_SWAY_GLSL } from './foliageSwayGlsl'
-import { CUBE_SHADOW_CASTER_FRAGMENT, SUN_SHADOW_FRAGMENT_GLSL, SUN_SHADOW_VERTEX_GLSL } from './sunShadowGlsl'
-import { BLOCK_EMISSION_GLSL } from './blockEmissionGlsl'
-import { COLOR_GRADING_GLSL } from '../colorGrading'
-import { SECTION_FADE_FRAGMENT_GLSL, SECTION_FADE_VERTEX_GLSL } from './sectionFadeGlsl'
+import { FOLIAGE_SWAY_GLSL } from '../../three/shaders/foliageSwayGlsl'
+import { CUBE_SHADOW_CASTER_FRAGMENT, SUN_SHADOW_FRAGMENT_GLSL, SUN_SHADOW_VERTEX_GLSL } from '../../three/shaders/sunShadowGlsl'
+import { BLOCK_EMISSION_GLSL } from '../../three/shaders/blockEmissionGlsl'
+import { COLOR_GRADING_GLSL } from '../../three/colorGrading'
+import { SECTION_FADE_FRAGMENT_GLSL, SECTION_FADE_VERTEX_GLSL } from '../../three/shaders/sectionFadeGlsl'
 
 export type { BlockLightmapParams }
 

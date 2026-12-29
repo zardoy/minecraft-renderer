@@ -6,7 +6,8 @@ import { AtlasParser } from 'mc-assets/dist/atlasParser'
 import { publishGuiAtlas } from '../lib/guiAtlasGeneration'
 import { getItemsDefinitionsStoreForRender, LoadedResourcesTransferrable, ResourcesManager } from './resourcesManager'
 
-vi.mock('../three/documentRenderer', () => ({
+vi.mock('../lib/simpleUtils', async original => ({
+  ...(await original<typeof import('../lib/simpleUtils')>()),
   isWebWorker: true
 }))
 

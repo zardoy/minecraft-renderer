@@ -1,5 +1,4 @@
-import * as THREE from 'three'
-import type { GraphicsBackend, GraphicsBackendLoader, GraphicsInitOptions } from '../graphicsBackend'
+import type { GraphicsBackend, GraphicsInitOptions } from '../graphicsBackend'
 import { useWorkerProxy, deepPrepareForTransfer, findProblemTransfer } from '../lib/workerProxy'
 import { sendMcDataToRenderWorker } from '../lib/worldrendererCommon'
 import { handInlinedWorkers } from '../lib/inlinedWorkers'
@@ -7,34 +6,12 @@ import { dynamicMcDataFiles } from '../lib/buildSharedConfig.mjs'
 import { addNewStat, MC_RENDERER_DEBUG_OVERLAY_CLASS, removeStat } from '../lib/ui/newStats'
 import type { MenuBackgroundOptions } from './menuBackground/types'
 import { MENU_BACKGROUND_MC_VERSION } from './menuBackground/shared'
-import type { createGraphicsBackendBase, ThreeJsBackendMethods } from './graphicsBackendBase'
-import { addCanvasForWorker, timelineSize, WORKER_FRAME_TIMES } from './documentRenderer'
+import type { createGraphicsBackendBase, ThreeJsBackendMethods } from '../webgl/graphicsBackendBase'
+import { timelineSize, WORKER_FRAME_TIMES } from './frameStats'
+import { addCanvasForWorker } from './pageCanvas'
 import { FrameTimeline } from '../lib/ui/frameTimeline'
 import type { WorldView } from '../worldView'
 import { PageSound } from './pageSound'
-
-function initThreeWorker(onGotMessage: (data: any) => void) {
-  // Node environment needs an absolute path, but browser needs the url of the file
-  const workerName = 'threeWorker.js'
-
-  let worker: any
-  if (process.env.SINGLE_FILE_BUILD) {
-    const workerCode = document.getElementById('three-worker-code')!.textContent!
-    const blob = new Blob([workerCode], { type: 'text/javascript' })
-    worker = new Worker(window.URL.createObjectURL(blob))
-  } else {
-    worker = new Worker(workerName)
-  }
-
-  worker.onmessage = ({ data }) => {
-    onGotMessage(data)
-  }
-  if (worker.on)
-    worker.on('message', data => {
-      worker.onmessage({ data })
-    })
-  return worker
-}
 
 type WorkerType = ReturnType<ReturnType<typeof createGraphicsBackendBase>['workerProxy']>
 
@@ -227,21 +204,4 @@ export const createOffThreadBackend = (initOptions: GraphicsInitOptions, spec: O
   }
 
   return { backend, worker, proxy, initResult }
-}
-
-export const createGraphicsBackendOffThread: GraphicsBackendLoader = async initOptions =>
-  createOffThreadBackend(initOptions, { id: 'threejs', displayName: `three.js ${THREE.REVISION}`, startWorker: initThreeWorker }).backend
-createGraphicsBackendOffThread.id = 'threejs-off-thread'
-createGraphicsBackendOffThread.displayName = 'WebGL Offscreen (experimental)'
-createGraphicsBackendOffThread.description = [
-  '(UNSTABLE, DO NOT USE ON ANDROID).',
-  'three.js on WebGL2 in a worker with an OffscreenCanvas: the world renders off the main thread.',
-  'Slightly higher power and RAM usage.',
-  'More stable FPS (mid-range devices), but possible inputlag if TPS is low.',
-  'On low-end devices it might result in device throttling and stuttering.'
-].join(' ')
-
-export const isOffthreadRendererSupported = () => {
-  // check if toOffscreenCanvas is supported
-  return 'OffscreenCanvas' in window && 'transferControlToOffscreen' in HTMLCanvasElement.prototype && !process.env.SINGLE_FILE_BUILD_MODE
 }
