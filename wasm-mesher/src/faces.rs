@@ -2,33 +2,8 @@
 //!
 //! The second half (`sectionMesher.ts`) knows the block models and makes triangles of it.
 
+use crate::block_traits::{BlockTraits, INVISIBLE, SHADES_CORNERS};
 use crate::column_store::SNAPSHOT_SIZE;
-
-// Traits of a block state, one byte with these bits: see `BlockTrait` in `blockTraits.ts`.
-const INVISIBLE: u8 = 1;
-const TRANSPARENT: u8 = 2;
-const SHADES_CORNERS: u8 = 4;
-const JOINS_ITS_LIKE: u8 = 8;
-const OCCLUDING: u8 = 16;
-
-/// What meshing needs to know about each block state.
-pub struct BlockTraits(Box<[u8; 1 << 16]>);
-
-impl BlockTraits {
-    /// `None` when there is not one byte for each of the 65536 states.
-    pub fn new(traits: Vec<u8>) -> Option<Self> {
-        traits.into_boxed_slice().try_into().ok().map(Self)
-    }
-
-    fn has(&self, state: u16, traits: u8) -> bool {
-        self.0[state as usize] & traits != 0
-    }
-
-    /// Whether `state` hides the face of `block` it touches.
-    fn hides_face(&self, block: u16, state: u16) -> bool {
-        (self.has(state, OCCLUDING) && !self.has(block, TRANSPARENT)) || (state == block && self.has(block, JOINS_ITS_LIKE))
-    }
-}
 
 /// The light of the cell in front of a face, or the average around each corner of it.
 #[derive(Clone, Copy, PartialEq)]
@@ -157,6 +132,7 @@ fn add_block(words: &mut Vec<u32>, states: &[u16], light: &[u8], traits: &BlockT
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block_traits::{JOINS_ITS_LIKE, OCCLUDING, TRANSPARENT};
     use crate::column_store::SNAPSHOT_VOLUME;
 
     const STONE: u16 = 1;

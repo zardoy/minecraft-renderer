@@ -352,6 +352,17 @@ impl Biomes {
         Self::Columns(Rc::new(columns))
     }
 
+    /// `index`: of the block in the section.
+    #[inline]
+    pub fn get(&self, index: usize) -> u16 {
+        let (x, z, y) = (index & 15, (index >> 4) & 15, index >> 8);
+        match self {
+            Self::Uniform(biome) => *biome,
+            Self::Cells(cells) => cells[x / 4 + z / 4 * 4 + y / 4 * 16],
+            Self::Columns(columns) => columns[x + z * 16],
+        }
+    }
+
     /// For a snapshot: 1, 64 or 256 entries, the length says which form it is.
     fn to_vec(&self) -> Vec<u16> {
         match self {
@@ -634,6 +645,14 @@ impl ColumnStore {
     }
 
     // ── reading ──
+
+    pub fn block(&self, x: i32, y: i32, z: i32) -> Option<u16> {
+        self.section(section_of(x, y, z)).map(|section| section.data.blocks.get(cell_index(x, y, z)))
+    }
+
+    pub fn biome(&self, x: i32, y: i32, z: i32) -> Option<u16> {
+        self.section(section_of(x, y, z)).map(|section| section.data.biomes.get(cell_index(x, y, z)))
+    }
 
     /// `None`: not loaded, or loaded without light so far.
     pub fn light(&self, x: i32, y: i32, z: i32, channel: Channel) -> Option<u8> {

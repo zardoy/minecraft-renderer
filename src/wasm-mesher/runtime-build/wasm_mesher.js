@@ -113,6 +113,10 @@ function decodeText(ptr, len) {
 
 let WASM_VECTOR_LEN = 0;
 
+const WasmLandBatchFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_wasmlandbatch_free(ptr >>> 0, 1));
+
 const WasmMesherFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_wasmmesher_free(ptr >>> 0, 1));
@@ -124,6 +128,78 @@ const WasmWorldFinalization = (typeof FinalizationRegistry === 'undefined')
 const WorldSnapshotFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_worldsnapshot_free(ptr >>> 0, 1));
+
+/**
+ * What some chunks look like from far away, 256 entries for each of them, x + z * 16. See `ChunkLand`.
+ */
+export class WasmLandBatch {
+    static __wrap(ptr) {
+        ptr = ptr >>> 0;
+        const obj = Object.create(WasmLandBatch.prototype);
+        obj.__wbg_ptr = ptr;
+        WasmLandBatchFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        WasmLandBatchFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_wasmlandbatch_free(ptr, 0);
+    }
+    /**
+     * Block light in the low half, sky light in the high half.
+     * @returns {Uint8Array}
+     */
+    takeLight() {
+        const ret = wasm.wasmlandbatch_takeLight(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * @returns {Uint16Array}
+     */
+    takeBiomes() {
+        const ret = wasm.wasmlandbatch_takeBiomes(this.__wbg_ptr);
+        var v1 = getArrayU16FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 2, 2);
+        return v1;
+    }
+    /**
+     * cx, cz, cx, ...
+     * @returns {Int32Array}
+     */
+    takeChunks() {
+        const ret = wasm.wasmlandbatch_takeChunks(this.__wbg_ptr);
+        var v1 = getArrayI32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
+     * @returns {Uint16Array}
+     */
+    takeStates() {
+        const ret = wasm.wasmlandbatch_takeStates(this.__wbg_ptr);
+        var v1 = getArrayU16FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 2, 2);
+        return v1;
+    }
+    /**
+     * World y above the highest block, -32768 where there is none.
+     * @returns {Int16Array}
+     */
+    takeTops() {
+        const ret = wasm.wasmlandbatch_takeTops(this.__wbg_ptr);
+        var v1 = getArrayI16FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 2, 2);
+        return v1;
+    }
+}
+if (Symbol.dispose) WasmLandBatch.prototype[Symbol.dispose] = WasmLandBatch.prototype.free;
 
 /**
  * Makes the visible faces of snapshots. Knows the block states of one version and keeps nothing of the world.
@@ -244,6 +320,15 @@ export class WasmWorld {
         return ret >>> 0;
     }
     /**
+     * The page wants the land of these chunks (cx, cz, cx, ...), as far as it is known.
+     * @param {Int32Array} chunks
+     */
+    requestLand(chunks) {
+        const ptr0 = passArray32ToWasm0(chunks, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.wasmworld_requestLand(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
      * The same order, block light in the low half, sky light in the high half. One entry when all are equal.
      * @param {number} sx
      * @param {number} sy
@@ -289,6 +374,12 @@ export class WasmWorld {
         return v1;
     }
     /**
+     * Other colours: all known land has to be sent again.
+     */
+    sendLandAgain() {
+        wasm.wasmworld_sendLandAgain(this.__wbg_ptr);
+    }
+    /**
      * Section y (blocks / 16) below which nothing is meshed.
      * @param {number} sy
      */
@@ -297,7 +388,7 @@ export class WasmWorld {
     }
     /**
      * `emission`, `light_block`, `faces`: the light tables of the version (lightTablesRuntime.ts), empty when there are none: then
-     * light only comes from the server. `invisible_states`: block states that are never drawn, like air.
+     * light only comes from the server. `traits`: of every block state, see `getBlockTraits`.
      * `use_server_light`: off means all light is calculated here.
      * `light_has_own_packets`: 1.14 to 1.17, a column without light waits for its light packet.
      * @param {number} world_min_y
@@ -308,16 +399,16 @@ export class WasmWorld {
      * @param {Uint8Array} emission
      * @param {Uint8Array} light_block
      * @param {Uint32Array} faces
-     * @param {Uint16Array} invisible_states
+     * @param {Uint8Array} traits
      */
-    constructor(world_min_y, world_height, has_sky_light, use_server_light, light_has_own_packets, emission, light_block, faces, invisible_states) {
+    constructor(world_min_y, world_height, has_sky_light, use_server_light, light_has_own_packets, emission, light_block, faces, traits) {
         const ptr0 = passArray8ToWasm0(emission, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
         const ptr1 = passArray8ToWasm0(light_block, wasm.__wbindgen_malloc);
         const len1 = WASM_VECTOR_LEN;
         const ptr2 = passArray32ToWasm0(faces, wasm.__wbindgen_malloc);
         const len2 = WASM_VECTOR_LEN;
-        const ptr3 = passArray16ToWasm0(invisible_states, wasm.__wbindgen_malloc);
+        const ptr3 = passArray8ToWasm0(traits, wasm.__wbindgen_malloc);
         const len3 = WASM_VECTOR_LEN;
         const ret = wasm.wasmworld_new(world_min_y, world_height, has_sky_light, use_server_light, light_has_own_packets, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3);
         if (ret[2]) {
@@ -349,7 +440,7 @@ export class WasmWorld {
     }
     /**
      * For F3: loaded columns, lit by the server, calculated, waited for the server's light in vain, changed blocks relit,
-     * mesh jobs given out, sections without anything to draw, sections waiting for a job.
+     * mesh jobs given out, sections without anything to draw, sections waiting for a job, chunks of known land.
      * @returns {Uint32Array}
      */
     stats() {
@@ -377,6 +468,13 @@ export class WasmWorld {
     revision(sx, sy, sz) {
         const ret = wasm.wasmworld_revision(this.__wbg_ptr, sx, sy, sz);
         return ret >>> 0;
+    }
+    /**
+     * On: keeps what every chunk looks like from far away, also after it was unloaded. Off: forgets it.
+     * @param {boolean} on
+     */
+    setLand(on) {
+        wasm.wasmworld_setLand(this.__wbg_ptr, on);
     }
     /**
      * Section coordinates (blocks / 16). Undefined when the section is not loaded.
@@ -416,6 +514,15 @@ export class WasmWorld {
     setBlock(x, y, z, state, urgent) {
         const ret = wasm.wasmworld_setBlock(this.__wbg_ptr, x, y, z, state, urgent);
         return ret;
+    }
+    /**
+     * Land of up to `limit` chunks that is new or was asked for, nearest first.
+     * @param {number} limit
+     * @returns {WasmLandBatch | undefined}
+     */
+    takeLand(limit) {
+        const ret = wasm.wasmworld_takeLand(this.__wbg_ptr, limit);
+        return ret === 0 ? undefined : WasmLandBatch.__wrap(ret);
     }
 }
 if (Symbol.dispose) WasmWorld.prototype[Symbol.dispose] = WasmWorld.prototype.free;

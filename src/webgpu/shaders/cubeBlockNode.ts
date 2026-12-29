@@ -90,7 +90,7 @@ function selectVec3(table: readonly (readonly [number, number, number])[], idx: 
 }
 
 /** Mirrors `applyLightmap` in blockEntityLighting.ts / APPLY_LIGHTMAP_GLSL. */
-const applyLightmapTsl = (L: any, u: CubeBlockUniforms) => {
+export const applyLightmapTsl = (L: any, u: CubeBlockUniforms) => {
   const curved = L.div(float(4).sub(L.mul(3)))
   const shaped = mix(L, curved, u.lightCurve)
   const lifted = mix(u.minBrightness, float(1), shaped)
@@ -98,7 +98,7 @@ const applyLightmapTsl = (L: any, u: CubeBlockUniforms) => {
 }
 
 /** Mirrors `sideShadingFromFaceId`. */
-const sideShadingTsl = (faceId: any, theme: any, cardinal: any) => {
+export const sideShadingTsl = (faceId: any, theme: any, cardinal: any) => {
   const n = selectVec3(FACE_NORMAL, faceId)
   const hc = float(0.8).add(max(float(0), n.x.mul(0.66).add(n.y.mul(0.66)).add(n.z.mul(0.33))).mul(0.5))
   const nether = float(0.5).add(abs(n.x.mul(0.1).add(n.y.mul(0.4)).add(n.z.mul(0.3))))

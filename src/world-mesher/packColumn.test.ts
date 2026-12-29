@@ -20,7 +20,7 @@ const random = (seed: number) => () => {
 }
 
 const makeWorld = (minY: number, height: number) =>
-  new wasm.WasmWorld(minY, height, true, true, false, new Uint8Array(), new Uint8Array(), new Uint32Array(), new Uint16Array())
+  new wasm.WasmWorld(minY, height, true, true, false, new Uint8Array(), new Uint8Array(), new Uint32Array(), new Uint8Array(1 << 16))
 
 const VERSIONS = [
   { version: '1.8.8', minY: 0, height: 256 },

@@ -1,6 +1,26 @@
 /* tslint:disable */
 /* eslint-disable */
 
+export class WasmLandBatch {
+  private constructor();
+  free(): void;
+  [Symbol.dispose](): void;
+  /**
+   * Block light in the low half, sky light in the high half.
+   */
+  takeLight(): Uint8Array;
+  takeBiomes(): Uint16Array;
+  /**
+   * cx, cz, cx, ...
+   */
+  takeChunks(): Int32Array;
+  takeStates(): Uint16Array;
+  /**
+   * World y above the highest block, -32768 where there is none.
+   */
+  takeTops(): Int16Array;
+}
+
 export class WasmMesher {
   free(): void;
   [Symbol.dispose](): void;
@@ -34,6 +54,10 @@ export class WasmWorld {
    */
   loadColumn(cx: number, cz: number, words: Uint32Array, now: number): void;
   /**
+   * The page wants the land of these chunks (cx, cz, cx, ...), as far as it is known.
+   */
+  requestLand(chunks: Int32Array): void;
+  /**
    * The same order, block light in the low half, sky light in the high half. One entry when all are equal.
    */
   sectionLight(sx: number, sy: number, sz: number): Uint8Array | undefined;
@@ -47,16 +71,20 @@ export class WasmWorld {
    */
   sectionStates(sx: number, sy: number, sz: number): Uint16Array | undefined;
   /**
+   * Other colours: all known land has to be sent again.
+   */
+  sendLandAgain(): void;
+  /**
    * Section y (blocks / 16) below which nothing is meshed.
    */
   setLowestSection(sy: number): void;
   /**
    * `emission`, `light_block`, `faces`: the light tables of the version (lightTablesRuntime.ts), empty when there are none: then
-   * light only comes from the server. `invisible_states`: block states that are never drawn, like air.
+   * light only comes from the server. `traits`: of every block state, see `getBlockTraits`.
    * `use_server_light`: off means all light is calculated here.
    * `light_has_own_packets`: 1.14 to 1.17, a column without light waits for its light packet.
    */
-  constructor(world_min_y: number, world_height: number, has_sky_light: boolean, use_server_light: boolean, light_has_own_packets: boolean, emission: Uint8Array, light_block: Uint8Array, faces: Uint32Array, invisible_states: Uint16Array);
+  constructor(world_min_y: number, world_height: number, has_sky_light: boolean, use_server_light: boolean, light_has_own_packets: boolean, emission: Uint8Array, light_block: Uint8Array, faces: Uint32Array, traits: Uint8Array);
   /**
    * One piece of light work. 0: call again, more than 0: call again after this many milliseconds, -1: nothing left to do.
    */
@@ -67,7 +95,7 @@ export class WasmWorld {
   light(x: number, y: number, z: number): number;
   /**
    * For F3: loaded columns, lit by the server, calculated, waited for the server's light in vain, changed blocks relit,
-   * mesh jobs given out, sections without anything to draw, sections waiting for a job.
+   * mesh jobs given out, sections without anything to draw, sections waiting for a job, chunks of known land.
    */
   stats(): Uint32Array;
   /**
@@ -78,6 +106,10 @@ export class WasmWorld {
    * 0 when the section is not loaded.
    */
   revision(sx: number, sy: number, sz: number): number;
+  /**
+   * On: keeps what every chunk looks like from far away, also after it was unloaded. Off: forgets it.
+   */
+  setLand(on: boolean): void;
   /**
    * Section coordinates (blocks / 16). Undefined when the section is not loaded.
    */
@@ -90,6 +122,10 @@ export class WasmWorld {
    * The state that was there, -1 when the place is not loaded. `urgent`: the player is waiting for it.
    */
   setBlock(x: number, y: number, z: number, state: number, urgent: boolean): number;
+  /**
+   * Land of up to `limit` chunks that is new or was asked for, nearest first.
+   */
+  takeLand(limit: number): WasmLandBatch | undefined;
   readonly memoryBytes: number;
 }
 
@@ -128,9 +164,15 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 
 export interface InitOutput {
   readonly memory: WebAssembly.Memory;
+  readonly __wbg_wasmlandbatch_free: (a: number, b: number) => void;
   readonly __wbg_wasmmesher_free: (a: number, b: number) => void;
   readonly __wbg_wasmworld_free: (a: number, b: number) => void;
   readonly __wbg_worldsnapshot_free: (a: number, b: number) => void;
+  readonly wasmlandbatch_takeBiomes: (a: number) => [number, number];
+  readonly wasmlandbatch_takeChunks: (a: number) => [number, number];
+  readonly wasmlandbatch_takeLight: (a: number) => [number, number];
+  readonly wasmlandbatch_takeStates: (a: number) => [number, number];
+  readonly wasmlandbatch_takeTops: (a: number) => [number, number];
   readonly wasmmesher_faces: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
   readonly wasmmesher_new: (a: number, b: number) => [number, number, number];
   readonly wasmworld_heightmap: (a: number, b: number, c: number) => [number, number];
@@ -141,15 +183,19 @@ export interface InitOutput {
   readonly wasmworld_meshAllAgain: (a: number) => void;
   readonly wasmworld_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => [number, number, number];
   readonly wasmworld_nextJob: (a: number, b: number) => number;
+  readonly wasmworld_requestLand: (a: number, b: number, c: number) => void;
   readonly wasmworld_revision: (a: number, b: number, c: number, d: number) => number;
   readonly wasmworld_sectionLight: (a: number, b: number, c: number, d: number) => [number, number];
   readonly wasmworld_sectionStates: (a: number, b: number, c: number, d: number) => [number, number];
+  readonly wasmworld_sendLandAgain: (a: number) => void;
   readonly wasmworld_setBlock: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
   readonly wasmworld_setCamera: (a: number, b: number, c: number, d: number, e: number) => void;
+  readonly wasmworld_setLand: (a: number, b: number) => void;
   readonly wasmworld_setLowestSection: (a: number, b: number) => void;
   readonly wasmworld_snapshot: (a: number, b: number, c: number, d: number) => number;
   readonly wasmworld_stats: (a: number) => [number, number];
   readonly wasmworld_takeEmpty: (a: number) => [number, number];
+  readonly wasmworld_takeLand: (a: number, b: number) => number;
   readonly wasmworld_unloadColumn: (a: number, b: number, c: number) => void;
   readonly wasmworld_work: (a: number, b: number) => number;
   readonly worldsnapshot_biomes: (a: number) => [number, number];

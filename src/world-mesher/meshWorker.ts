@@ -1,12 +1,15 @@
-import { answerPing, type MeshJob, type MeshToPage, type MeshToWorld, type PageToMesh } from './messages'
+import { LandColors } from './landColors'
 import { describeError, isPanic, loadWasm } from './loadWasm'
+import { answerPing, type LandJob, type MeshJob, type MeshToPage, type MeshToWorld, type PageToMesh } from './messages'
 import { SectionMesher, transferablesOf } from './sectionMesher'
 
-/** Mesh worker: snapshots in, geometry out. See messages.ts. */
+/** Mesh worker: snapshots in, geometry out. The same for land beyond the render distance: blocks in, colours out. See messages.ts. */
 
 const scope = globalThis as unknown as DedicatedWorkerGlobalScope
 
 let mesher: SectionMesher | undefined
+/** Missing when no land is drawn. */
+let land: LandColors | undefined
 /** Number of the newest setup, `mesher` is missing until it is ready. */
 let setupNumber = -1
 let world: MessagePort | undefined
@@ -35,14 +38,27 @@ const doJob = ({ snapshot, customModels, world: worldId, group, groupSize }: Mes
   toWorld({ type: 'done', sx, sy, sz })
 }
 
+const paintLand = (job: LandJob) => {
+  try {
+    if (land) {
+      const cells = land.paint(job)
+      toPage({ type: 'land', world: job.world, chunks: job.chunks, cells }, [job.chunks.buffer, cells.buffer] as ArrayBuffer[])
+    }
+  } catch (error) {
+    console.error('[mesher] the land of some chunks has no colours:', error)
+  }
+  toWorld({ type: 'landDone' })
+}
+
 const useSetup = async (message: Extract<PageToMesh, { type: 'setup' }>) => {
   const { setup, mcData } = message
   setupNumber = setup
-  mesher = undefined
+  mesher = land = undefined
   Object.assign(globalThis, { mcData, loadedData: mcData })
   const wasm = await loadWasm()
   if (setup !== setupNumber) return // a newer one came while the module was loading
   mesher = new SectionMesher(wasm, message)
+  land = message.tileColors && new LandColors(message, mesher.models, message.tileColors)
   toWorld({ type: 'ready', setup })
 }
 
@@ -51,7 +67,7 @@ const handleMessage = async (message: PageToMesh) => {
     case 'world':
       world?.close()
       world = message.port
-      world.onmessage = ({ data }: MessageEvent<MeshJob>) => doJob(data)
+      world.onmessage = ({ data }: MessageEvent<MeshJob | LandJob>) => (data.type === 'job' ? doJob(data) : paintLand(data))
       if (mesher) toWorld({ type: 'ready', setup: setupNumber })
       break
     case 'setup':

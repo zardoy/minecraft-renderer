@@ -6,13 +6,19 @@
 use wasm_bindgen::prelude::*;
 
 use crate::column_dump::parse_column;
+use crate::block_traits::BlockTraits;
 use crate::column_store::{Channel, Snapshot, SNAPSHOT_VOLUME};
-use crate::faces::{visible_faces, BlockTraits, FaceLight};
+use crate::faces::{visible_faces, FaceLight};
+use crate::land::LandBatch;
 use crate::light_solver::LightTables;
 use crate::world::{Group, Job, Work, World, WorldOptions};
 
 fn error(message: impl std::fmt::Display) -> JsError {
     JsError::new(&message.to_string())
+}
+
+fn block_traits(traits: Vec<u8>) -> Result<BlockTraits, JsError> {
+    BlockTraits::new(traits).ok_or_else(|| error("there have to be the traits of 65536 block states"))
 }
 
 /// The only copy of the world in the renderer: blocks, light and biomes, and what has to be meshed next.
@@ -86,10 +92,48 @@ impl WorldSnapshot {
     }
 }
 
+/// What some chunks look like from far away, 256 entries for each of them, x + z * 16. See `ChunkLand`.
+#[wasm_bindgen]
+pub struct WasmLandBatch {
+    batch: LandBatch,
+}
+
+/// Each array can be taken once.
+#[wasm_bindgen]
+impl WasmLandBatch {
+    /// cx, cz, cx, ...
+    #[wasm_bindgen(js_name = takeChunks)]
+    pub fn take_chunks(&mut self) -> Vec<i32> {
+        std::mem::take(&mut self.batch.chunks)
+    }
+
+    #[wasm_bindgen(js_name = takeStates)]
+    pub fn take_states(&mut self) -> Vec<u16> {
+        std::mem::take(&mut self.batch.states)
+    }
+
+    #[wasm_bindgen(js_name = takeBiomes)]
+    pub fn take_biomes(&mut self) -> Vec<u16> {
+        std::mem::take(&mut self.batch.biomes)
+    }
+
+    /// World y above the highest block, -32768 where there is none.
+    #[wasm_bindgen(js_name = takeTops)]
+    pub fn take_tops(&mut self) -> Vec<i16> {
+        std::mem::take(&mut self.batch.tops)
+    }
+
+    /// Block light in the low half, sky light in the high half.
+    #[wasm_bindgen(js_name = takeLight)]
+    pub fn take_light(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.batch.light)
+    }
+}
+
 #[wasm_bindgen]
 impl WasmWorld {
     /// `emission`, `light_block`, `faces`: the light tables of the version (lightTablesRuntime.ts), empty when there are none: then
-    /// light only comes from the server. `invisible_states`: block states that are never drawn, like air.
+    /// light only comes from the server. `traits`: of every block state, see `getBlockTraits`.
     /// `use_server_light`: off means all light is calculated here.
     /// `light_has_own_packets`: 1.14 to 1.17, a column without light waits for its light packet.
     #[wasm_bindgen(constructor)]
@@ -102,7 +146,7 @@ impl WasmWorld {
         emission: &[u8],
         light_block: &[u8],
         faces: &[u32],
-        invisible_states: &[u16],
+        traits: Vec<u8>,
     ) -> Result<WasmWorld, JsError> {
         if world_min_y % 16 != 0 || world_height % 16 != 0 || world_height <= 0 {
             return Err(error(format!("world from {world_min_y}, {world_height} high: only whole sections are possible")));
@@ -112,7 +156,7 @@ impl WasmWorld {
         }
         let options = WorldOptions { use_server_light, light_has_own_packets, ..WorldOptions::new(world_min_y, world_height, has_sky_light) };
         let tables = (!emission.is_empty()).then(|| LightTables::new(emission, light_block, faces));
-        Ok(Self { world: World::new(options, tables, invisible_states) })
+        Ok(Self { world: World::new(options, tables, block_traits(traits)?) })
     }
 
     /// A column of any version, made by `packColumn`, see column_dump.rs.
@@ -183,6 +227,30 @@ impl WasmWorld {
         self.world.mesh_again(None);
     }
 
+    /// On: keeps what every chunk looks like from far away, also after it was unloaded. Off: forgets it.
+    #[wasm_bindgen(js_name = setLand)]
+    pub fn set_land(&mut self, on: bool) {
+        self.world.set_land(on);
+    }
+
+    /// The page wants the land of these chunks (cx, cz, cx, ...), as far as it is known.
+    #[wasm_bindgen(js_name = requestLand)]
+    pub fn request_land(&mut self, chunks: &[i32]) {
+        self.world.request_land(chunks.chunks_exact(2).map(|key| (key[0], key[1])));
+    }
+
+    /// Other colours: all known land has to be sent again.
+    #[wasm_bindgen(js_name = sendLandAgain)]
+    pub fn send_land_again(&mut self) {
+        self.world.send_land_again();
+    }
+
+    /// Land of up to `limit` chunks that is new or was asked for, nearest first.
+    #[wasm_bindgen(js_name = takeLand)]
+    pub fn take_land(&mut self, limit: usize) -> Option<WasmLandBatch> {
+        self.world.take_land(limit).map(|batch| WasmLandBatch { batch })
+    }
+
     /// World y of the highest visible block per block column, x + z * 16, -32768 where there is none.
     pub fn heightmap(&self, cx: i32, cz: i32) -> Option<Vec<i16>> {
         self.world.heightmap((cx, cz))
@@ -221,15 +289,16 @@ impl WasmWorld {
 
     #[wasm_bindgen(getter, js_name = memoryBytes)]
     pub fn memory_bytes(&self) -> usize {
-        self.world.store().memory_bytes()
+        self.world.store().memory_bytes() + self.world.land().map_or(0, |land| land.memory_bytes())
     }
 
     /// For F3: loaded columns, lit by the server, calculated, waited for the server's light in vain, changed blocks relit,
-    /// mesh jobs given out, sections without anything to draw, sections waiting for a job.
+    /// mesh jobs given out, sections without anything to draw, sections waiting for a job, chunks of known land.
     pub fn stats(&self) -> Vec<u32> {
         let (stats, store) = (&self.world.stats, self.world.store());
+        let land = self.world.land().map_or(0, |land| land.chunk_count());
         let (lit, gave_up) = (stats.columns_lit_by_server, stats.light_gave_up);
-        vec![store.column_count() as u32, lit, stats.columns_calculated, gave_up, stats.edits_relit, stats.jobs, stats.empty_sections, store.dirty_count() as u32]
+        vec![store.column_count() as u32, lit, stats.columns_calculated, gave_up, stats.edits_relit, stats.jobs, stats.empty_sections, store.dirty_count() as u32, land as u32]
     }
 }
 
@@ -244,7 +313,7 @@ impl WasmMesher {
     /// The traits of every block state, see `getBlockTraits`.
     #[wasm_bindgen(constructor)]
     pub fn new(traits: Vec<u8>) -> Result<Self, JsError> {
-        BlockTraits::new(traits).map(|traits| Self { traits }).ok_or_else(|| error("there have to be the traits of 65536 block states"))
+        Ok(Self { traits: block_traits(traits)? })
     }
 
     /// See `visible_faces`. `states` and `light` of a snapshot.

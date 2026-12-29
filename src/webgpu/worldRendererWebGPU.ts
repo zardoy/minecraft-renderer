@@ -50,9 +50,12 @@ import { loadThreeJsTextureFromBitmap } from '../three/threeJsUtils'
 import { animateBlocksAtlas, type AnimatedBlockTextures } from '../three/blockAnimations'
 import { createPostFrameInfo, POST_EFFECTS_OFF, updatePostFrameInfo, type PostEffectSettings, type PostFrameInfo } from '../three/postFrame'
 import { createAtlasFrameWriter } from './atlasFrameWriter'
+import { readPixels } from './atlasMipmaps'
 import { PostProcessingGPU } from './postProcessingGPU'
 import type { ItemSpecificContextProperties } from '../playerState/types'
 import { DocumentRendererGPU, type FrameStats } from './documentRendererGPU'
+import { averageTiles } from '../world-mesher/landColors'
+import { FarLandLayer } from './farLand/farLandLayer'
 import type { GlobalLegacyBufferGPU, LegacySectionGeometry } from './globalLegacyBufferGPU'
 
 /** Section indices (world block coords / 16) from the "x,y,z" section key. */
@@ -136,6 +139,12 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   readonly fireworks: FireworksManager
   /** Videos and images placed in the world. */
   readonly media: ThreeJsMedia
+  /** Coloured columns beyond the render distance (`farLandDistance`). */
+  readonly farLand: FarLandLayer
+  /** They stay the same as long as the atlas does. */
+  private tileColors?: { image: ImageBitmap; colors: Uint8Array }
+  /** Behind the farthest land: hills in front of the sun hide it. */
+  readonly skyBodyScale = 30
   readonly ambientLight = new THREE.AmbientLight(0xcc_cc_cc, LEGACY_TO_PHYSICAL_LIGHT)
   readonly directionalLight = new THREE.DirectionalLight(0xff_ff_ff, 0.5 * LEGACY_TO_PHYSICAL_LIGHT)
   private skyLevel = 1
@@ -180,6 +189,8 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.cursorBlock = new CursorBlock(this, cursorLinesWebGPU)
     this.sectionBorders = new SectionBorders(this.scene, this.sceneOrigin)
     this.waypoints = new WaypointsRenderer(this)
+    this.farLand = new FarLandLayer(this)
+    this.farLand.setSource({ request: chunks => this.mesher.requestLand(chunks) })
     this.fireworks = new FireworksManager(this.scene, this.sceneOrigin, { look: createFireworkLookGPU() })
     this.entityLightController = new EntityLightController({
       getLight: this.lightAt,
@@ -217,6 +228,11 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.valtioUnsubs.push(
       this.onReactiveConfigUpdated('defaultSkybox', value => this.skyboxRenderer.updateDefaultSkybox(value)),
       this.onReactiveConfigUpdated('showChunkBorders', value => this.updateShowChunksBorder(value)),
+      this.onReactiveConfigUpdated('farLandDistance', distance => {
+        this.mesher.setLand(distance > 0)
+        // the mesh workers get the colours with their setup
+        if (distance > 0 && !this.tileColors) this.planSetup()
+      }),
       this.onReactiveConfigUpdated('*' as any, () => this.modules.updateFromConfig())
     )
   }
@@ -432,6 +448,20 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     if (this.worldRendererConfig.showChunkBorders) this.sectionBorders.set(key, onScreen)
   }
 
+  override showLand(cx: number, cz: number, cells: Uint32Array): void {
+    this.farLand.addColumn(cx, cz, cells)
+  }
+
+  protected override getTileColors(): Uint8Array | undefined {
+    const { blocksAtlasImage: image, blocksAtlasJson } = this.resourcesManager.currentResources ?? {}
+    if (this.worldRendererConfig.farLandDistance === 0 || !image || !blocksAtlasJson) return undefined
+    if (this.tileColors?.image !== image) {
+      const pixels = readPixels(image)
+      this.tileColors = pixels && { image, colors: averageTiles(pixels.data, pixels.width, pixels.height, blocksAtlasJson.tileSize) }
+    }
+    return this.tileColors?.colors
+  }
+
   removeColumn(x: number, z: number): void {
     super.removeColumn(x, z)
     this.documentRenderer.occlusion.removeColumn(Math.floor(x / 16), Math.floor(z / 16))
@@ -442,6 +472,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
       this.sectionBorders.set(`${x},${y},${z}`, false)
     }
     this.documentRenderer.fade.columnForgotten(x, z)
+    this.farLand.realChunkRemoved(x, z)
   }
 
   /** First-person camera: the player's feet position plus the eye height (sneaking lowers it). */
@@ -545,6 +576,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
       camera.updateProjectionMatrix()
     }
 
+    this.farLand.update(start, deltaTime)
     this.skyboxRenderer.update(this.getCameraPosition(), this.viewDistance, deltaTime)
     const fog = this.scene.fog as THREE.Fog | null
     if (fog) this.scene.fogNode ??= createSceneFogNode(fog)
@@ -621,6 +653,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.sectionBorders.clear()
     this.waypoints.clear()
     this.fireworks.clear()
+    this.farLand.realChunksCleared()
     this.documentRenderer.clearWorld()
   }
 
@@ -637,6 +670,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.holdingBlockLeft.dispose()
     this.blockAnimations?.dispose()
     this.postProcessing.dispose()
+    this.farLand.dispose()
     super.destroy()
     this.documentRenderer.clearWorld()
   }

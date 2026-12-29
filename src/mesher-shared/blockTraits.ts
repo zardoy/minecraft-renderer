@@ -3,7 +3,7 @@ import PrismarineBlockLoader from 'prismarine-block'
 import moreBlockData from '../lib/moreBlockDataGenerated.json'
 import legacyBlocks from '../lib/preflatMap.json'
 
-/** Bits, the same as in `faces.rs`. */
+/** Bits, the same as in `block_traits.rs`. */
 export const BlockTrait = {
   /** Never drawn, like air. */
   invisible: 1,
@@ -15,7 +15,11 @@ export const BlockTrait = {
   /** An opaque full cube, nothing behind it can be seen. */
   occluding: 16,
   /** The collision boxes are one whole block. */
-  fullCube: 32
+  fullCube: 32,
+  /** From far above only what is below it counts: air, plants, torches. */
+  lookThrough: 64,
+  /** From far above it gives the block below another colour, but no height: a layer of snow, a carpet. */
+  cover: 128
 } as const
 
 type Block = import('prismarine-block').Block
@@ -58,6 +62,18 @@ export const describeBlock = (block: Block, isLegacy: boolean): { name: string; 
 export const isSeeThrough = (name: string, transparent: boolean): boolean =>
   name in noOcclusions || (transparent && /glass|ice|leaves|copper_grate|spawner|^vault$/.test(name))
 
+/** They have no property that says so. */
+export const ALWAYS_IN_WATER = new Set(['seagrass', 'tall_seagrass', 'kelp', 'kelp_plant', 'bubble_column'])
+
+/** Without collision boxes, but not to be looked through from above. */
+const SEEN_FROM_ABOVE = new Set(['water', 'lava', 'powder_snow', 'nether_portal', 'end_portal', 'end_gateway'])
+
+const isLookedThrough = (block: Block, name: string): boolean => {
+  if (name in invisibleBlocks) return true
+  if (block.boundingBox !== 'empty' || SEEN_FROM_ABOVE.has(name) || ALWAYS_IN_WATER.has(name)) return false
+  return String(block.getProperties().waterlogged) !== 'true'
+}
+
 export const traitsOf = (block: Block, name: string): number => {
   const [box, more] = (block.shapes as number[][] | undefined) ?? []
   const fullCube = box !== undefined && more === undefined && box.every((value, index) => value === (index < 3 ? 0 : 1))
@@ -70,7 +86,8 @@ export const traitsOf = (block: Block, name: string): number => {
     (isWall ? BlockTrait.shadesCorners : 0) |
     (/glass|ice/.test(name) ? BlockTrait.joinsItsLike : 0) |
     (isWall && !transparent ? BlockTrait.occluding : 0) |
-    (fullCube ? BlockTrait.fullCube : 0)
+    (fullCube ? BlockTrait.fullCube : 0) |
+    (/^snow$|carpet$|^lily_pad$/.test(name) ? BlockTrait.cover : isLookedThrough(block, name) ? BlockTrait.lookThrough : 0)
   )
 }
 
@@ -86,11 +103,8 @@ export const getBlockTraits = (version: string): Uint8Array => {
       const block = fromState(state)
       table[state] = traitsOf(block, describeBlock(block, isLegacy).name)
     }
-    table[0]! |= BlockTrait.invisible
+    table[0]! |= BlockTrait.invisible | BlockTrait.lookThrough
     tables.set(version, table)
   }
   return table
 }
-
-export const statesWith = (traits: Uint8Array, trait: number): Uint16Array =>
-  Uint16Array.from([...traits.keys()].filter(state => (traits[state]! & trait) !== 0))

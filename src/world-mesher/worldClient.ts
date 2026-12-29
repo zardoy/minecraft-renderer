@@ -23,6 +23,8 @@ export type WorldClientHost = {
   onHeightmap: (cx: number, cz: number, heightmap: Int16Array) => void
   onModelInfo: (info: Record<string, BlockStateModelInfo>) => void
   onStats?: (stats: WorldStats) => void
+  /** What a chunk looks like from far away, in the format of `farLandCells.ts`. The array is only valid during the call. */
+  onLand?: (cx: number, cz: number, cells: Uint32Array) => void
   /** The world worker had to be replaced and knows nothing: all chunks have to come again. */
   reloadChunks: () => void
 }
@@ -57,6 +59,7 @@ export class WorldClient {
   private worldId = 0
   private setup?: MeshSetup
   private camera?: Extract<PageToWorld, { type: 'camera' }>
+  private isLandOn = false
   private readonly results: SectionResults
   private queue: SectionResult[] = []
   private spentInFrame = 0
@@ -140,6 +143,18 @@ export class WorldClient {
     this.toWorld(this.camera)
   }
 
+  /** On: `onLand` gets what every chunk looks like from far away, those that were unloaded since included when they are asked for. */
+  setLand(on: boolean) {
+    if (on === this.isLandOn) return
+    this.isLandOn = on
+    this.toWorld({ type: 'land', on })
+  }
+
+  /** cx, cz, cx, ... What is not known comes as soon as it is. */
+  requestLand(chunks: Int32Array) {
+    this.toWorld({ type: 'landWanted', chunks })
+  }
+
   destroy() {
     this.world?.terminate()
     this.world = undefined
@@ -177,6 +192,7 @@ export class WorldClient {
     world.onerror = event => {
       if (this.world === world) this.replaceWorldWorker(event.message || 'the script could not be loaded')
     }
+    if (this.isLandOn) this.toWorld({ type: 'land', on: true })
   }
 
   private startMesher(index: number) {
@@ -272,6 +288,14 @@ export class WorldClient {
       return
     }
     if (message.world !== this.worldId) return
+    if (message.type === 'land') {
+      const { chunks, cells } = message
+      const words = (cells.length / chunks.length) * 2
+      for (let index = 0; index * 2 < chunks.length; index++) {
+        this.host.onLand?.(chunks[index * 2]!, chunks[index * 2 + 1]!, cells.subarray(index * words, (index + 1) * words))
+      }
+      return
+    }
     const { sx, sy, sz, revision, group, groupSize, geometry, modelInfo, ms } = message
     this.jobTime.average += (ms - this.jobTime.average) / Math.min(++this.jobTime.count, 500)
     this.jobTime.max = Math.max(this.jobTime.max, ms)

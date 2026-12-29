@@ -9,7 +9,7 @@ const options: Omit<WorldOptions, 'id'> = {
   height: 32,
   lowestSection: 0,
   light: { hasSkyLight: true, useServerLight: true, lightHasOwnPackets: false },
-  invisibleStates: new Uint16Array()
+  blockTraits: new Uint8Array()
 }
 const setup = { version: '1.21.4', mcData: {}, blockstatesModels: {}, blocksAtlas: { latest: {} }, config: {} as any }
 
@@ -18,6 +18,7 @@ describe('WorldClient', () => {
   let frames: SectionResult[][]
   let loaded: Set<string>
   let reloads: number
+  let land: Array<[number, number, Uint32Array]>
   let clock: number
   /** Time it takes to show one section. */
   let showTime: number
@@ -50,6 +51,7 @@ describe('WorldClient', () => {
     workers = []
     frames = []
     reloads = 0
+    land = []
     showTime = 0
     loaded = new Set(['0,0', '1,0', '2,0', '3,0'])
     client = new WorldClient({
@@ -65,6 +67,7 @@ describe('WorldClient', () => {
       },
       onHeightmap: () => {},
       onModelInfo: () => {},
+      onLand: (...chunk) => land.push(chunk),
       reloadChunks: () => reloads++
     })
     client.setWorkerCount(2)
@@ -260,5 +263,20 @@ describe('WorldClient', () => {
     vi.advanceTimersByTime(1000)
     expect(workers.every(worker => worker.terminated)).toBe(true)
     expect(shown()).toEqual([])
+  })
+
+  it('gives out the land chunk by chunk, and a new world worker keeps it on', () => {
+    client.setLand(true)
+    client.startWorld(options)
+    expect(world().take('land')).toEqual([{ type: 'land', on: true }])
+    const cells = Uint32Array.from({ length: 1024 }, (_, index) => index)
+    mesher(0).receive({ type: 'land', world: client.options!.id, chunks: Int32Array.of(5, -3, 6, -3), cells })
+    mesher(0).receive({ type: 'land', world: client.options!.id - 1, chunks: Int32Array.of(9, 9), cells: cells.subarray(512) })
+    expect(land.map(([cx, cz, words]) => [cx, cz, words.length, words[0]])).toEqual([
+      [5, -3, 512, 0],
+      [6, -3, 512, 512]
+    ])
+    world().fail('gone')
+    expect(world().take('land')).toEqual([{ type: 'land', on: true }])
   })
 })

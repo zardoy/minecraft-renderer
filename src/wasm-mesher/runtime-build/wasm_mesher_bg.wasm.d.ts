@@ -1,9 +1,15 @@
 /* tslint:disable */
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
+export const __wbg_wasmlandbatch_free: (a: number, b: number) => void;
 export const __wbg_wasmmesher_free: (a: number, b: number) => void;
 export const __wbg_wasmworld_free: (a: number, b: number) => void;
 export const __wbg_worldsnapshot_free: (a: number, b: number) => void;
+export const wasmlandbatch_takeBiomes: (a: number) => [number, number];
+export const wasmlandbatch_takeChunks: (a: number) => [number, number];
+export const wasmlandbatch_takeLight: (a: number) => [number, number];
+export const wasmlandbatch_takeStates: (a: number) => [number, number];
+export const wasmlandbatch_takeTops: (a: number) => [number, number];
 export const wasmmesher_faces: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
 export const wasmmesher_new: (a: number, b: number) => [number, number, number];
 export const wasmworld_heightmap: (a: number, b: number, c: number) => [number, number];
@@ -14,15 +20,19 @@ export const wasmworld_meshAgain: (a: number, b: number, c: number, d: number) =
 export const wasmworld_meshAllAgain: (a: number) => void;
 export const wasmworld_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => [number, number, number];
 export const wasmworld_nextJob: (a: number, b: number) => number;
+export const wasmworld_requestLand: (a: number, b: number, c: number) => void;
 export const wasmworld_revision: (a: number, b: number, c: number, d: number) => number;
 export const wasmworld_sectionLight: (a: number, b: number, c: number, d: number) => [number, number];
 export const wasmworld_sectionStates: (a: number, b: number, c: number, d: number) => [number, number];
+export const wasmworld_sendLandAgain: (a: number) => void;
 export const wasmworld_setBlock: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
 export const wasmworld_setCamera: (a: number, b: number, c: number, d: number, e: number) => void;
+export const wasmworld_setLand: (a: number, b: number) => void;
 export const wasmworld_setLowestSection: (a: number, b: number) => void;
 export const wasmworld_snapshot: (a: number, b: number, c: number, d: number) => number;
 export const wasmworld_stats: (a: number) => [number, number];
 export const wasmworld_takeEmpty: (a: number) => [number, number];
+export const wasmworld_takeLand: (a: number, b: number) => number;
 export const wasmworld_unloadColumn: (a: number, b: number, c: number) => void;
 export const wasmworld_work: (a: number, b: number) => number;
 export const worldsnapshot_biomes: (a: number) => [number, number];

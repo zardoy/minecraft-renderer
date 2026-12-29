@@ -1,6 +1,6 @@
 import legacyBlocks from '../lib/preflatMap.json'
 import { type BlockEntity, blockEntityOf } from '../mesher-shared/blockEntityMetadata'
-import { type BlockProperties, blocksOf, BlockTrait, describeBlock, isSeeThrough, traitsOf } from '../mesher-shared/blockTraits'
+import { ALWAYS_IN_WATER, type BlockProperties, blocksOf, BlockTrait, describeBlock, isSeeThrough, traitsOf } from '../mesher-shared/blockTraits'
 
 /** What meshing needs to know about one block state. Names and properties are those of 1.13 and later, whatever the version. */
 export type BlockFacts = {
@@ -28,8 +28,6 @@ export type BlockFacts = {
   /** 1.12 and older: where to look for the properties that are not part of the state. */
   completedBy?: 'sides' | 'above' | 'otherHalf'
 }
-
-const ALWAYS_IN_WATER = new Set(['seagrass', 'tall_seagrass', 'kelp', 'kelp_plant', 'bubble_column'])
 
 const calculated = legacyBlocks.clientCalculatedBlocks as Record<string, string[]>
 const completedBy = (name: string): BlockFacts['completedBy'] => {

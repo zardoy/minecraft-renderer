@@ -21,7 +21,7 @@ import type { PlayerStateReactive } from '../playerState/playerState'
 import type { WorldViewWorker, LoadChunkData } from '../worldView'
 import { getCameraCollisionSolidityTable, isStateIdSolidForCameraCollision } from '../three/cameraCollisionSolidity'
 import { resolveLightingMode, type LightingDebugInfo } from '../lighting/lightingDebugInfo'
-import { BlockTrait, getBlockTraits, statesWith } from '../mesher-shared/blockTraits'
+import { getBlockTraits } from '../mesher-shared/blockTraits'
 import { calculatedLightBlockReason, worldLightOptions } from '../world-mesher/lightOptions'
 import type { WorldOptions } from '../world-mesher/messages'
 import { meshSignature } from '../world-mesher/meshSignature'
@@ -97,6 +97,7 @@ export abstract class WorldRendererCommon {
     onStats: ({ waiting, running }) => {
       this.reactiveState.world.mesherWork = waiting > 0 || running > 0
     },
+    onLand: (cx, cz, cells) => this.showLand?.(cx, cz, cells),
     reloadChunks: () => void this.requestLoadedChunksReload()
   })
 
@@ -412,7 +413,7 @@ export abstract class WorldRendererCommon {
       height: worldHeight,
       lowestSection: this.worldMinYRender >> 4,
       light: worldLightOptions(this.version, this.worldRendererConfig, !this.playerStateReactive.lightingDisabled),
-      invisibleStates: statesWith(getBlockTraits(this.version), BlockTrait.invisible)
+      blockTraits: getBlockTraits(this.version)
     }
   }
 
@@ -449,6 +450,12 @@ export abstract class WorldRendererCommon {
 
   /** Puts a finished section on the screen. `geometry` is missing when there is nothing to draw in it. */
   abstract showSection(key: string, geometry: MesherGeometryOutput | undefined): void
+
+  /** What a chunk looks like from far away (`farLandCells.ts`), for renderers that draw land beyond the render distance. */
+  showLand?(cx: number, cz: number, cells: Uint32Array): void
+
+  /** Average colour of every tile of the blocks atlas, for `showLand`. Undefined while no land is drawn. */
+  protected getTileColors?(): Uint8Array | undefined
 
   /** All of them go on the screen in the same frame. */
   private showSections(results: SectionResult[]) {
@@ -578,7 +585,7 @@ export abstract class WorldRendererCommon {
   }
 
   /** Several settings often change together. */
-  private planSetup() {
+  protected planSetup() {
     if (!this.active || !this.resourcesManager.currentResources?.allReady) return
     this.setupTimer ??= setTimeout(() => this.sendSetup(), 0)
   }
@@ -593,7 +600,8 @@ export abstract class WorldRendererCommon {
       mcData: mcDataForWorkers(this.version, dynamicMcDataFiles, mcData),
       blockstatesModels,
       blocksAtlas: { latest: blocksAtlasJson },
-      config: this.getMesherConfig()
+      config: this.getMesherConfig(),
+      tileColors: this.getTileColors?.()
     })
   }
 

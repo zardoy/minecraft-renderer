@@ -98,6 +98,7 @@ export class SunMoonModule implements RendererModuleController {
   private create(): void {
     this.pivot = new THREE.Group()
     this.pivot.name = 'sun-moon'
+    this.pivot.scale.setScalar(this.worldRenderer.skyBodyScale ?? 1)
 
     const sunGeometry = new THREE.PlaneGeometry(SUN_SIZE, SUN_SIZE)
     sunGeometry.rotateX(Math.PI / 2)
