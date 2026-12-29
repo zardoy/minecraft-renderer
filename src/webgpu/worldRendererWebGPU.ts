@@ -55,6 +55,7 @@ import { PostProcessingGPU } from './postProcessingGPU'
 import type { ItemSpecificContextProperties } from '../playerState/types'
 import { DocumentRendererGPU, type FrameStats } from './documentRendererGPU'
 import { averageTiles } from '../world-mesher/landColors'
+import { BlockEntityObjects } from '../three/blockEntityObjects'
 import { FarLandLayer } from './farLand/farLandLayer'
 import { landAtOnce } from './farLand/landPace'
 import type { GlobalLegacyBufferGPU, LegacySectionGeometry } from './globalLegacyBufferGPU'
@@ -137,6 +138,8 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   private readonly modules: RendererModules<ModuleHost>
   private lastChunkShown = 0
   private readonly sectionBorders: SectionBorders
+  /** Sign texts, player heads, banners. */
+  readonly blockEntities: BlockEntityObjects
   readonly waypoints: WaypointsRenderer
   readonly fireworks: FireworksManager
   /** Videos and images placed in the world. */
@@ -212,6 +215,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
       lightingEnabled: () => this.worldRendererConfig.enableLighting !== false && this.worldRendererConfig.enableEntityLighting !== false
     })
     this.entities = new Entities(this, (globalThis as any).mcData)
+    this.blockEntities = new BlockEntityObjects(this)
     this.soundSystem = new ThreeJsSound(this)
     this.media = new ThreeJsMedia(this)
     this.onWorldSwitched.push(() => {
@@ -458,6 +462,21 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     else if (!wasOnScreen && this.finishedChunks[`${sx * 16},${sz * 16}`]) fade.sectionShownWithoutFade(key)
     else if (!wasOnScreen) fade.sectionShown(key)
     if (this.worldRendererConfig.showChunkBorders) this.sectionBorders.set(key, onScreen)
+
+    const blockEntities = this.blockEntities.showSection(key, geometry)
+    if (blockEntities) this.scene.add(blockEntities)
+  }
+
+  protected override showBlockEntityData(data: Record<string, unknown>): void {
+    this.blockEntities.setData(data)
+  }
+
+  /** Like the blocks around them: with their chunk, and not where the camera cannot see into. */
+  private updateBlockEntityVisibility(): void {
+    for (const [key, { group }] of this.blockEntities.groups) {
+      const [x, y, z] = key.split(',').map(Number) as [number, number, number]
+      group.visible = !!this.finishedChunks[`${x},${z}`] && this.isPositionOcclusionVisible(x, y, z)
+    }
   }
 
   override showLand(cx: number, cz: number, cells: Uint32Array): void {
@@ -486,6 +505,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
       this.documentRenderer.removeSection(`${x},${y},${z}`)
       this.documentRenderer.fade.sectionForgotten(`${x},${y},${z}`)
       this.sectionBorders.set(`${x},${y},${z}`, false)
+      this.blockEntities.removeSection(`${x},${y},${z}`)
     }
     this.documentRenderer.fade.columnForgotten(x, z)
     this.farLand.realChunkRemoved(x, z)
@@ -571,6 +591,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     const skyLevel = calculateSkyLightSimple(timeOfDay) / 15
     this.skyLevel = skyLevel
     this.documentRenderer.setSkyLevel(skyLevel)
+    this.blockEntities.lights.setSkyLevel(skyLevel)
   }
 
   /** Called by the backend once per animation frame, before the GPU frame is submitted. `draw`: to the screen, or in VR to the eyes. */
@@ -604,6 +625,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     // from where the third-person camera is, not the player: it can see sections around a corner that the player cannot
     if (this.playerStateUtils.isThirdPerson()) from.add(camera.getWorldPosition(this._cameraOffset))
     this.documentRenderer.updateOcclusion(this.isSmartCullEnabled(), Math.floor(from.x / 16), Math.floor(from.y / 16), Math.floor(from.z / 16))
+    this.updateBlockEntityVisibility()
     // it would need a depth pyramid per eye
     this.documentRenderer.depthCulling = this.cameraGroupVr ? 'off' : this.worldRendererConfig.depthCulling
     this.blockAnimations?.update(this.atlasFrames, start, this.worldRendererConfig.animatedTextures)
@@ -668,6 +690,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   worldStop(): void {
     this.media.onWorldStop()
     this.entities.clear()
+    this.blockEntities.clear()
     this.sectionBorders.clear()
     this.waypoints.clear()
     this.fireworks.clear()
@@ -677,6 +700,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
 
   destroy(): void {
     this.entities.clear()
+    this.blockEntities.dispose()
     this.media.onWorldGone()
     this.modules.dispose()
     this.skyboxRenderer.dispose()

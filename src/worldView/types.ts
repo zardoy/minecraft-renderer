@@ -54,6 +54,8 @@ export interface GeneratedLandData {
 /** What a renderer asks its world view for. One in a worker posts it to the page. */
 export type WorldViewRequest =
   | { type: 'reloadLoadedChunks' }
+  /** Answered with a `blockEntities` event. */
+  | { type: 'blockEntities'; positions: string[] }
   /** What chunks (cx, cz, cx, ...) look like from far away that were never loaded. Every request gets a `generatedLand` event. */
   | { type: 'generateLand'; chunks: Int32Array }
 
@@ -70,7 +72,8 @@ export type WorldViewEvents = {
   /** 0 = full moon … 7 (vanilla order). Hosts should re-emit on day change (`bot.time.moonPhase`). */
   moonPhase: (phase: number) => void
   renderDistance: (viewDistance: number) => void
-  blockEntities: (data: Record<string, any> | { blockEntities: Record<string, any> }) => void
+  /** Data (NBT) of signs, heads and banners by "x,y,z", `undefined` for none: asked for, or because it changed. */
+  blockEntities: (data: Record<string, unknown>) => void
   markAsLoaded: (data: ChunkPos) => void
   unloadChunk: (data: UnloadChunkData) => void
   generatedLand: (data: GeneratedLandData) => void

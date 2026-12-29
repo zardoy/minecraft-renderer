@@ -2,7 +2,6 @@ import * as THREE from 'three'
 import { Vec3 } from 'vec3'
 import { createCanvas } from '../lib/utils'
 import { tintBannerMaterial } from '../lib/blockEntityLightRegistry'
-import type { WorldRendererThree } from '../webgl/worldRendererThree'
 
 type BannerBlockEntity = {
   Patterns?: Array<{
@@ -160,7 +159,7 @@ export const renderBanner = (
 // Banner texture cache with reference counting
 const bannerTextureCache = new Map<string, { texture: THREE.Texture; refCount: number }>()
 
-export function getBannerTexture(worldRenderer: WorldRendererThree, blockName: string, blockEntity: any): THREE.Texture | undefined {
+export function getBannerTexture(blockName: string, blockEntity: any): THREE.Texture | undefined {
   // Extract base color from block name
   const baseColor = getBannerBaseColor(blockName)
 

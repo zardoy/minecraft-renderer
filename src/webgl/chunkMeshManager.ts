@@ -1,5 +1,4 @@
 import * as THREE from 'three'
-import * as nbt from 'prismarine-nbt'
 import { Vec3 } from 'vec3'
 import { MesherGeometryOutput } from '../mesher-shared/shared'
 import { getTintPaletteTexture } from '../three/shaders/tintPalette'
@@ -26,13 +25,9 @@ import { GlobalBlockBuffer } from './globalBlockBuffer'
 import { buildVisibleCubeSpans } from './cubeDrawSpans'
 import { GlobalLegacyBuffer, type LegacySectionGeometry, type VisibleSectionSpan } from './globalLegacyBuffer'
 import { computeShaderSectionRaycastAabb, type ShaderSectionRaycastEntry } from '../three/sectionRaycastAabb'
-import { getMesh } from '../three/entity/EntityMesh'
 import type { WorldRendererThree } from './worldRendererThree'
-import { armorModel } from '../three/entity/armorModels'
 import { disposeObject } from '../three/threeJsUtils'
-import { getBannerTexture, createBannerMesh, releaseBannerTexture } from '../three/bannerRenderer'
-import { getSignTexture, releaseSignTexture, disposeAllSignTextures } from '../three/signTextureCache'
-import { BlockEntityLightRegistry } from '../lib/blockEntityLightRegistry'
+import { BlockEntityObjects } from '../three/blockEntityObjects'
 import { SectionOcclusionCull, hsvToRgb } from './occlusion/sectionOcclusionCull'
 import { createSectionBorder, disposeSectionBorder } from '../three/world/sectionBorder'
 import { SectionFadePass } from './sectionFadePass'
@@ -52,9 +47,6 @@ export interface SectionObject extends THREE.Group {
   tilesCount?: number
   blocksCount?: number
 
-  signsContainer?: THREE.Group
-  headsContainer?: THREE.Group
-  bannersContainer?: THREE.Group
   boxHelper?: THREE.BoxHelper
   /**
    * World-space coordinates of the section origin. Cached so that
@@ -92,14 +84,6 @@ export type GlobalBufferStats = {
   legacyBlend: GlobalBufferSlotStats | null
 }
 
-/** How a sign, head or banner object can be reused by a re-mesh of its section (see ChunkMeshManager.reusableBlockEntities). */
-interface BlockEntityReuse {
-  kind: 'sign' | 'head' | 'banner'
-  posKey: string
-  signature: string
-  entity: unknown
-}
-
 export class ChunkMeshManager {
   private static readonly REBASE_THRESHOLD = 65536
 
@@ -125,8 +109,7 @@ export class ChunkMeshManager {
   private poolSize!: number
   private maxPoolSize!: number
   private minPoolSize!: number
-  private readonly signHeadsRenderer: SignHeadsRenderer
-  private readonly blockEntityLightRegistry = new BlockEntityLightRegistry()
+  readonly blockEntities: BlockEntityObjects
   /** Shared across all sections — atlas/tint uniforms updated via {@link syncCubeShaderUniforms}. */
   private cubeShaderMaterial: THREE.ShaderMaterial | null = null
   /** Per-section blend meshes — atlas + camera origin updated each frame. */
@@ -198,8 +181,8 @@ export class ChunkMeshManager {
     public worldHeight: number,
     viewDistance = 3
   ) {
+    this.blockEntities = new BlockEntityObjects(worldRenderer)
     this.updateViewDistance(viewDistance)
-    this.signHeadsRenderer = new SignHeadsRenderer(worldRenderer)
 
     this.initializePool()
   }
@@ -270,16 +253,16 @@ export class ChunkMeshManager {
     if (this.legacyShaderMaterial) setLegacySkyLevel(this.legacyShaderMaterial, value)
     if (this.globalLegacyShaderMaterial) setLegacySkyLevel(this.globalLegacyShaderMaterial, value)
     if (this.globalLegacyBlendShaderMaterial) setLegacySkyLevel(this.globalLegacyBlendShaderMaterial, value)
-    this.blockEntityLightRegistry.setSkyLevel(value)
+    this.blockEntities.lights.setSkyLevel(value)
     this.worldRenderer.entityLightController?.setSkyLevel(value)
   }
 
   getSkyLevel(): number {
-    return this.blockEntityLightRegistry.getSkyLevel()
+    return this.blockEntities.lights.getSkyLevel()
   }
 
   getLightmapParams(): BlockLightmapParams {
-    return this.blockEntityLightRegistry.getLightmapParams()
+    return this.blockEntities.lights.getLightmapParams()
   }
 
   setShadingTheme(theme: 'vanilla' | 'high-contrast', cardinalLight: string): void {
@@ -294,7 +277,7 @@ export class ChunkMeshManager {
     if (this.legacyShaderMaterial) setLegacyLightmapParams(this.legacyShaderMaterial, params)
     if (this.globalLegacyShaderMaterial) setLegacyLightmapParams(this.globalLegacyShaderMaterial, params)
     if (this.globalLegacyBlendShaderMaterial) setLegacyLightmapParams(this.globalLegacyBlendShaderMaterial, params)
-    this.blockEntityLightRegistry.setLightmapParams(params)
+    this.blockEntities.lights.setLightmapParams(params)
     this.worldRenderer.entityLightController?.setLightmapParams(params)
   }
 
@@ -867,79 +850,7 @@ export class ChunkMeshManager {
     return poolEntry
   }
 
-  /**
-   * Sign and banner textures released by a re-mesh. The re-mesh cleans the old section first and builds the new one after it: releasing
-   * right away dropped the shared textures to zero users, so the new section drew the sign text (640x280 canvas) or banner again and
-   * uploaded it, for every re-mesh of a section with signs or banners (light updates, neighbouring chunks arriving).
-   */
-  private deferredTextureReleases: Array<[(texture: THREE.Texture) => void, THREE.Texture]> | undefined
-
-  /**
-   * Signs, heads and banners of the section being re-meshed, by `${kind}|${posKey}`. A re-mesh (light update, neighbour chunk) rebuilt
-   * all of them: new meshes and new materials, whose program parameters three.js computes again on the first draw. With 100 banners
-   * around a spawn that was ~20 new materials per second and most of the remaining program lookups on a Mali-G57 phone. One with the
-   * same block entity object (bot.world keeps it until the server changes it), position, rotation and light is moved to the new section.
-   */
-  private reusableBlockEntities: Map<string, THREE.Object3D> | undefined
-
-  private stashReusableBlockEntities(container: THREE.Object3D | undefined) {
-    if (!container || !this.reusableBlockEntities) return
-    for (const child of [...container.children]) {
-      const reuse = child.userData.blockEntityReuse as BlockEntityReuse | undefined
-      if (!reuse) continue
-      container.remove(child)
-      this.reusableBlockEntities.set(`${reuse.kind}|${reuse.posKey}`, child)
-    }
-  }
-
-  private takeReusableBlockEntity(kind: BlockEntityReuse['kind'], posKey: string, signature: string, entity: unknown): THREE.Object3D | undefined {
-    const key = `${kind}|${posKey}`
-    const object = this.reusableBlockEntities?.get(key)
-    if (!object) return undefined
-    const reuse = object.userData.blockEntityReuse as BlockEntityReuse
-    if (reuse.signature !== signature || reuse.entity !== entity) return undefined
-    this.reusableBlockEntities!.delete(key)
-    return object
-  }
-
-  private disposeBlockEntityObject(object: THREE.Object3D) {
-    const reuse = object.userData.blockEntityReuse as BlockEntityReuse | undefined
-    const withTextures = object as THREE.Object3D & { bannerMaterial?: THREE.MeshBasicMaterial; bannerTexture?: THREE.Texture; signTexture?: THREE.Texture }
-    if (withTextures.bannerMaterial) this.blockEntityLightRegistry.unregister(withTextures.bannerMaterial)
-    if (withTextures.bannerTexture) this.releaseBlockEntityTexture(releaseBannerTexture, withTextures.bannerTexture)
-    if (withTextures.signTexture) this.releaseBlockEntityTexture(releaseSignTexture, withTextures.signTexture)
-    this.worldRenderer.sceneOrigin.removeAndUntrackAll(object)
-    object.removeFromParent()
-    // sign and banner textures are shared (released above), head skins belong to the head
-    disposeObject(object, reuse?.kind === 'head')
-  }
-
-  private releaseBlockEntityTexture(release: (texture: THREE.Texture) => void, texture: THREE.Texture) {
-    if (this.deferredTextureReleases) this.deferredTextureReleases.push([release, texture])
-    else release(texture)
-  }
-
   updateSection(sectionKey: string, geometryData: MesherGeometryOutput): SectionObject | null {
-    const outer = this.deferredTextureReleases === undefined
-    if (outer) {
-      this.deferredTextureReleases = []
-      this.reusableBlockEntities = new Map()
-    }
-    try {
-      return this.updateSectionInner(sectionKey, geometryData)
-    } finally {
-      if (outer) {
-        const leftovers = this.reusableBlockEntities!
-        this.reusableBlockEntities = undefined
-        for (const object of leftovers.values()) this.disposeBlockEntityObject(object)
-        const releases = this.deferredTextureReleases!
-        this.deferredTextureReleases = undefined
-        for (const [release, texture] of releases) release(texture)
-      }
-    }
-  }
-
-  private updateSectionInner(sectionKey: string, geometryData: MesherGeometryOutput): SectionObject | null {
     const hasOpaque = geometryData.positions.length > 0
     const hasBlend = (geometryData.blend?.positions.length ?? 0) > 0
     const hasLegacy = hasOpaque || hasBlend
@@ -1051,100 +962,8 @@ export class ChunkMeshManager {
     this.registerSectionOcclusion(sectionKey, geometryData)
     sectionObject.name = 'chunk'
 
-    try {
-      // Add signs container
-      if (Object.keys(geometryData.signs).length > 0) {
-        const signsContainer = new THREE.Group()
-        signsContainer.name = 'signs'
-        signsContainer.matrixAutoUpdate = false
-        for (const [posKey, { isWall, isHanging, rotation }] of Object.entries(geometryData.signs)) {
-          const signBlockEntity = this.worldRenderer.blockEntities[posKey]
-          if (!signBlockEntity) continue
-          const signature = `${isWall}|${isHanging}|${rotation}`
-          const reused = this.takeReusableBlockEntity('sign', posKey, signature, signBlockEntity)
-          if (reused) {
-            signsContainer.add(reused)
-            continue
-          }
-          const [x, y, z] = posKey.split(',')
-          const sign = this.signHeadsRenderer.renderSign(new Vec3(+x, +y, +z), rotation, isWall, isHanging, nbt.simplify(signBlockEntity))
-          if (!sign) continue
-          sign.userData.blockEntityReuse = { kind: 'sign', posKey, signature, entity: signBlockEntity } satisfies BlockEntityReuse
-          signsContainer.add(sign)
-        }
-        sectionObject.add(signsContainer)
-        sectionObject.signsContainer = signsContainer
-      }
-
-      // Add heads container
-      if (Object.keys(geometryData.heads).length > 0) {
-        const headsContainer = new THREE.Group()
-        headsContainer.name = 'heads'
-        headsContainer.matrixAutoUpdate = false
-        for (const [posKey, { isWall, rotation }] of Object.entries(geometryData.heads)) {
-          const headBlockEntity = this.worldRenderer.blockEntities[posKey]
-          if (!headBlockEntity) continue
-          const signature = `${isWall}|${rotation}`
-          const reused = this.takeReusableBlockEntity('head', posKey, signature, headBlockEntity)
-          if (reused) {
-            headsContainer.add(reused)
-            continue
-          }
-          const [x, y, z] = posKey.split(',')
-          const head = this.signHeadsRenderer.renderHead(new Vec3(+x, +y, +z), rotation, isWall, nbt.simplify(headBlockEntity))
-          if (!head) continue
-          head.userData.blockEntityReuse = { kind: 'head', posKey, signature, entity: headBlockEntity } satisfies BlockEntityReuse
-          headsContainer.add(head)
-        }
-        sectionObject.add(headsContainer)
-        sectionObject.headsContainer = headsContainer
-      }
-
-      // Add banners container
-      if (Object.keys(geometryData.banners).length > 0) {
-        const bannersContainer = new THREE.Group()
-        bannersContainer.name = 'banners'
-        bannersContainer.matrixAutoUpdate = false
-        sectionObject.bannersContainer = bannersContainer
-        sectionObject.add(bannersContainer)
-        for (const [posKey, bannerMeta] of Object.entries(geometryData.banners)) {
-          const { isWall, rotation, blockName, blockLightNorm = 0, skyLightNorm = 1 } = bannerMeta
-          const bannerBlockEntity = this.worldRenderer.blockEntities[posKey]
-          if (!bannerBlockEntity) continue
-          const signature = `${isWall}|${rotation}|${blockName}|${blockLightNorm}|${skyLightNorm}`
-          const reused = this.takeReusableBlockEntity('banner', posKey, signature, bannerBlockEntity)
-          if (reused) {
-            bannersContainer.add(reused)
-            continue
-          }
-          const [x, y, z] = posKey.split(',')
-          const bannerTexture = getBannerTexture(this.worldRenderer, blockName, nbt.simplify(bannerBlockEntity))
-          if (!bannerTexture) continue
-          const skyLevel = this.blockEntityLightRegistry.getSkyLevel()
-          const banner = createBannerMesh(new Vec3(+x, +y, +z), rotation, isWall, bannerTexture, blockLightNorm, skyLightNorm, skyLevel)
-          if (banner.bannerMaterial) {
-            this.blockEntityLightRegistry.register({
-              material: banner.bannerMaterial,
-              blockLightNorm,
-              skyLightNorm
-            })
-          }
-          banner.userData.blockEntityReuse = { kind: 'banner', posKey, signature, entity: bannerBlockEntity } satisfies BlockEntityReuse
-          const { x: bwx, y: bwy, z: bwz } = banner.position
-          // static: matrices computed once (and again when the scene origin moves), not composed every frame
-          for (const child of banner.children) {
-            child.matrixAutoUpdate = false
-            child.updateMatrix()
-          }
-          banner.matrixAutoUpdate = false
-          this.worldRenderer.sceneOrigin.track(banner, { updateMatrix: true })
-          banner.position.set(bwx, bwy, bwz)
-          bannersContainer.add(banner)
-        }
-      }
-    } catch (err) {
-      console.error('ChunkMeshManager: Error adding signs, heads, or banners to section', err)
-    }
+    const blockEntities = this.blockEntities.showSection(sectionKey, geometryData)
+    if (blockEntities) sectionObject.add(blockEntities)
 
     // Store and add to scene
     this.sectionObjects[sectionKey] = sectionObject
@@ -1266,25 +1085,9 @@ export class ChunkMeshManager {
           if (list.length === 0) delete this.waitingChunksToDisplay[chunkKey]
         }
       }
-      if (opts?.forRemesh) {
-        this.stashReusableBlockEntities(sectionObject.signsContainer)
-        this.stashReusableBlockEntities(sectionObject.headsContainer)
-        this.stashReusableBlockEntities(sectionObject.bannersContainer)
-      }
-      // Cleanup banner textures before disposing
-      if (sectionObject.bannersContainer) {
-        for (const child of sectionObject.bannersContainer.children) {
-          const banner = child as THREE.Group & { bannerMaterial?: THREE.MeshBasicMaterial; bannerTexture?: THREE.Texture }
-          if (banner.bannerMaterial) {
-            this.blockEntityLightRegistry.unregister(banner.bannerMaterial)
-          }
-          if (banner.bannerTexture) {
-            this.releaseBlockEntityTexture(releaseBannerTexture, banner.bannerTexture)
-          }
-        }
-        // the banner textures are shared (released above), only the meshes go
-        this.disposeContainer(sectionObject.bannersContainer, false)
-      }
+      // a new mesh takes them over
+      if (opts?.forRemesh) this.blockEntities.groups.get(sectionKey)?.group.removeFromParent()
+      else this.blockEntities.removeSection(sectionKey)
       if (!opts?.forRemesh) {
         this.globalBlockBuffer?.removeSection(sectionKey)
         this.globalLegacyBuffer?.removeSection(sectionKey)
@@ -1293,17 +1096,6 @@ export class ChunkMeshManager {
         this.unregisterShaderSectionRaycastBox(sectionKey)
       }
       this.markCullDirty()
-      // Release shared sign textures (refcount) before disposing meshes
-      if (sectionObject.signsContainer) {
-        for (const child of sectionObject.signsContainer.children) {
-          const sign = child as THREE.Group & { signTexture?: THREE.Texture }
-          if (sign.signTexture) this.releaseBlockEntityTexture(releaseSignTexture, sign.signTexture)
-        }
-        this.disposeContainer(sectionObject.signsContainer, false)
-      }
-      if (sectionObject.headsContainer) {
-        this.disposeContainer(sectionObject.headsContainer)
-      }
       this.worldRenderer.sceneOrigin.removeAndUntrackAll(sectionObject)
       this.scene.remove(sectionObject)
       // boxHelper lives directly on the scene (so it stays world-anchored
@@ -1590,7 +1382,7 @@ export class ChunkMeshManager {
       this.releaseSection(sectionKey)
     }
 
-    this.signHeadsRenderer.dispose()
+    this.blockEntities.dispose()
 
     // Dispose all meshes and geometries
     for (const poolEntry of this.meshPool) {
@@ -1745,10 +1537,6 @@ export class ChunkMeshManager {
     }
   }
 
-  private disposeContainer(container: THREE.Group, cleanTextures = true) {
-    disposeObject(container, cleanTextures)
-  }
-
   /**
    * Record render time for performance monitoring
    */
@@ -1851,93 +1639,6 @@ export class ChunkMeshManager {
 
       sectionObject.visible = distance <= this.performanceOverrideDistance
     }
-  }
-}
-
-/**
- * How far (blocks) the sign text plane floats in front of the board's face. It has to be clear of the depth noise between the text
- * mesh and the block shaders (both write the logarithmic depth, and the values differ by a position dependent amount): with 0.0001
- * the text was hidden by its own board at about a third of the player positions (measured over 60 random positions near a sign: 19
- * with hidden text, up to all 6 signs at once; 0 with 0.0011). 0.004 is about 1/16 of a texel: not visible, even at grazing angles.
- */
-const SIGN_TEXT_DEPTH_GAP = 0.004
-
-class SignHeadsRenderer {
-  constructor(public worldRendererThree: WorldRendererThree) {}
-
-  dispose() {
-    disposeAllSignTextures()
-  }
-
-  renderHead(position: Vec3, rotation: number, isWall: boolean, blockEntity) {
-    let textureData: string
-    if (blockEntity.SkullOwner) {
-      textureData = blockEntity.SkullOwner.Properties?.textures?.[0]?.Value
-    } else {
-      textureData = blockEntity.profile?.properties?.find(p => p.name === 'textures')?.value
-    }
-    if (!textureData) return
-
-    try {
-      const decodedData = JSON.parse(Buffer.from(textureData, 'base64').toString())
-      let skinUrl = decodedData.textures?.SKIN?.url
-      const { skinTexturesProxy } = this.worldRendererThree.worldRendererConfig
-      if (skinTexturesProxy) {
-        skinUrl = skinUrl?.replace('http://textures.minecraft.net/', skinTexturesProxy).replace('https://textures.minecraft.net/', skinTexturesProxy)
-      }
-
-      const mesh = getMesh(this.worldRendererThree, skinUrl, armorModel.head as any)
-      const group = new THREE.Group()
-      if (isWall) {
-        mesh.position.set(0, 0.3125, 0.3125)
-      }
-      // move head model down as armor have a different offset than blocks
-      mesh.position.y -= 23 / 16
-      group.add(mesh)
-      this.worldRendererThree.sceneOrigin.track(group)
-      group.position.set(position.x + 0.5, position.y + 0.045, position.z + 0.5)
-      group.rotation.set(0, -THREE.MathUtils.degToRad(rotation * (isWall ? 90 : 45 / 2)), 0)
-      group.scale.set(0.8, 0.8, 0.8)
-      return group
-    } catch (err) {
-      console.error('Error decoding player texture:', err)
-    }
-  }
-
-  renderSign(position: Vec3, rotation: number, isWall: boolean, isHanging: boolean, blockEntity) {
-    const tex = getSignTexture(this.worldRendererThree, blockEntity, isHanging)
-
-    if (!tex) return
-
-    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: tex, transparent: true }))
-    mesh.renderOrder = 999
-
-    const lineHeight = 7 / 16
-    const scaleFactor = isHanging ? 1.3 : 1
-    mesh.scale.set(1 * scaleFactor, lineHeight * scaleFactor, 1 * scaleFactor)
-
-    const thickness = (isHanging ? 2 : 1.5) / 16
-    const wallSpacing = 0.25 / 16
-    if (isWall && !isHanging) {
-      mesh.position.set(0, 0, -0.5 + thickness + wallSpacing + SIGN_TEXT_DEPTH_GAP)
-    } else {
-      mesh.position.set(0, 0, thickness / 2 + SIGN_TEXT_DEPTH_GAP)
-    }
-
-    const group = new THREE.Group() as THREE.Group & { signTexture?: THREE.Texture }
-    group.rotation.set(0, -THREE.MathUtils.degToRad(rotation * (isWall ? 90 : 45 / 2)), 0)
-    group.add(mesh)
-    group.signTexture = tex
-    const height = (isHanging ? 10 : 8) / 16
-    const heightOffset = (isHanging ? 0 : isWall ? 4.333 : 9.333) / 16
-    const textPosition = height / 2 + heightOffset
-    // static: matrices computed once (and again when the scene origin moves), not composed every frame
-    mesh.matrixAutoUpdate = false
-    mesh.updateMatrix()
-    group.matrixAutoUpdate = false
-    this.worldRendererThree.sceneOrigin.track(group, { updateMatrix: true })
-    group.position.set(position.x + 0.5, position.y + textPosition, position.z + 0.5)
-    return group
   }
 }
 

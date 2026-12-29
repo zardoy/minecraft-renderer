@@ -1,7 +1,6 @@
 import * as THREE from 'three'
 import PrismarineChatLoader from 'prismarine-chat'
 import { renderSign } from '../sign-renderer'
-import type { WorldRendererThree } from '../webgl/worldRendererThree'
 
 const signTextureCache = new Map<string, { texture: THREE.Texture; refCount: number }>()
 
@@ -23,7 +22,7 @@ function createSignCacheKey(blockEntity: any, isHanging: boolean, backSide: bool
   return `${isHanging ? 1 : 0}|${backSide ? 1 : 0}|${color}|${lines.join('\0')}`
 }
 
-export function getSignTexture(worldRenderer: WorldRendererThree, blockEntity: any, isHanging: boolean, backSide = false): THREE.Texture | undefined {
+export function getSignTexture(worldRenderer: { version: string }, blockEntity: any, isHanging: boolean, backSide = false): THREE.Texture | undefined {
   const cacheKey = createSignCacheKey(blockEntity, isHanging, backSide)
   const cached = signTextureCache.get(cacheKey)
   if (cached) {

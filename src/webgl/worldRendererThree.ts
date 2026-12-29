@@ -724,6 +724,10 @@ export class WorldRendererThree extends WorldRendererCommon {
     this.chunkMeshManager.finishChunkDisplay(chunkKey)
   }
 
+  protected override showBlockEntityData(data: Record<string, unknown>): void {
+    this.chunkMeshManager.blockEntities.setData(data)
+  }
+
   showSection(key: string, geometry: MesherGeometryOutput | undefined): void {
     if (geometry && this.chunkMeshManager.sectionHasRenderableContent(geometry)) {
       this.chunkMeshManager.updateSection(key, geometry)

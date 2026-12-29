@@ -128,9 +128,6 @@ export abstract class WorldRendererCommon {
   chunksLength = 0
   allChunksFinished = false
 
-  /** Sign texts, heads and banners by "x,y,z". */
-  blockEntities = {}
-
   private shownSinceStats = 0
   geometryReceiveCountPerSec = 0
   /** Time the renderer spent on putting sections on the screen (`getSectionsDebugState`). */
@@ -350,6 +347,15 @@ export abstract class WorldRendererCommon {
     if ('handleRequest' in worldView) await worldView.handleRequest(request)
     else self.postMessage(request)
   }
+
+  /** What is on the signs, heads and banners at these positions ("x,y,z"): comes to `showBlockEntityData`. */
+  requestBlockEntities(positions: string[]) {
+    this.askWorldView({ type: 'blockEntities', positions }).catch(err => {
+      console.error('[renderer] could not get the data of signs, heads and banners:', err)
+    })
+  }
+
+  protected showBlockEntityData?(data: Record<string, unknown>): void
 
   /** Chunks the world generator is asked about that it has not answered yet. */
   protected landInGenerator = 0
@@ -728,9 +734,7 @@ export abstract class WorldRendererCommon {
     on('blockUpdate', ({ pos, stateId }) => this.onceActive(() => this.mesher.setBlock(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z), stateId)))
     on('markAsLoaded', ({ x, z }) => this.onceActive(() => this.markAsLoaded(x, z)))
     // todo remove and use other architecture instead so data flow is clear
-    on('blockEntities', blockEntities => {
-      this.blockEntities = blockEntities
-    })
+    on('blockEntities', data => this.showBlockEntityData?.(data))
 
     on('generatedLand', ({ requested, land }) => {
       this.landInGenerator = Math.max(this.landInGenerator - requested, 0)

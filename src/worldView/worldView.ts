@@ -228,6 +228,7 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
   /** A renderer needs something, see `WorldViewRequest`. */
   async handleRequest(request: WorldViewRequest): Promise<void> {
     if (request.type === 'reloadLoadedChunks') await this.reloadLoadedChunks()
+    else if (request.type === 'blockEntities') this.sendBlockEntities(request.positions)
     else await this.generateLand(request.chunks)
   }
 
@@ -297,8 +298,7 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
       this.emit('playerEntity', bot.entity)
     }
 
-    // Emit block entities if not in offscreen/worker context
-    this.emitterGotConnected(bot)
+    if (bot) this.blockEntityAt = position => bot.world.getBlock(position)?.entity
 
     this.lastPos.update(pos)
     const [botX, botZ] = chunkPos(pos)
@@ -596,27 +596,19 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
     delete this.debugChunksInfo[`${pos.x},${pos.z}`]
   }
 
-  /**
-   * Emit block entities when connected.
-   * Only works in main thread (not offscreen/worker context).
-   */
-  emitterGotConnected(bot?: any): void {
-    // Skip if in offscreen/worker context
-    const isOffscreen = typeof (globalThis as any).WorkerGlobalScope !== 'undefined' && globalThis instanceof (globalThis as any).WorkerGlobalScope
+  private blockEntityAt?: (position: Vec3) => unknown
 
-    if (isOffscreen || !bot) return
-
+  /** Call it when the data of signs, heads or banners changed ("x,y,z"): their text can come after the block. */
+  sendBlockEntities(positions: string[]): void {
+    const { blockEntityAt } = this
+    if (!blockEntityAt) return
     this.emit(
       'blockEntities',
-      new Proxy(
-        {},
-        {
-          get(_target, posKey, receiver) {
-            if (typeof posKey !== 'string') return
-            const [x, y, z] = posKey.split(',').map(Number)
-            return bot.world.getBlock(new Vec3(x, y, z))?.entity
-          }
-        }
+      Object.fromEntries(
+        positions.map(position => {
+          const [x, y, z] = position.split(',').map(Number) as [number, number, number]
+          return [position, blockEntityAt(new Vec3(x, y, z))]
+        })
       )
     )
   }
