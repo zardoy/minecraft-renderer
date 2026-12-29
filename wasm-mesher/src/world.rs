@@ -116,6 +116,9 @@ pub struct World {
     /// Jobs of the last group that are not given out yet. Their snapshots are from the same moment.
     grouped: VecDeque<Job>,
     last_group: u32,
+    /// What is left of the column that is being meshed. It is finished first, even when another one is nearer by now: a column that is
+    /// only half on the screen has holes.
+    started: VecDeque<SectionKey>,
     empty: Vec<Empty>,
     traits: BlockTraits,
     /// Only while the page draws land beyond the render distance.
@@ -142,6 +145,7 @@ impl World {
             urgent: Vec::new(),
             grouped: VecDeque::new(),
             last_group: 0,
+            started: VecDeque::new(),
             empty: Vec::new(),
             traits,
             land: None,
@@ -317,7 +321,13 @@ impl World {
 
     fn next_nearest(&mut self, now: f64) -> Option<Snapshot> {
         loop {
-            let column = self
+            while let Some(key) = self.started.pop_front() {
+                let is_ready = self.progress.get(&(key.0, key.2)).is_some_and(Progress::light_is_settled);
+                if let Some(snapshot) = is_ready.then(|| self.take(key)).flatten() {
+                    return Some(snapshot);
+                }
+            }
+            let (cx, cz) = self
                 .progress
                 .iter()
                 .filter(|(&key, progress)| {
@@ -331,13 +341,9 @@ impl World {
                 .1;
             // from the camera up and down
             let camera_y = self.camera.1;
-            let mut sections = self.store.dirty_in_column(column.0, column.1);
+            let mut sections = self.store.dirty_in_column(cx, cz);
             sections.sort_unstable_by_key(|&sy| ((sy - camera_y).abs(), sy));
-            for sy in sections {
-                if let Some(snapshot) = self.take((column.0, sy, column.1)) {
-                    return Some(snapshot);
-                }
-            }
+            self.started.extend(sections.into_iter().map(|sy| (cx, sy, cz)));
         }
     }
 

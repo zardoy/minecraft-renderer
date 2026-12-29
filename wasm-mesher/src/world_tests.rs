@@ -252,6 +252,23 @@ fn near_the_camera_first_and_only_in_reach() {
 }
 
 #[test]
+fn a_column_is_finished_before_the_next_one_starts() {
+    let mut world = world(|_| {});
+    load_square(&mut world, 5, 0.0);
+    while world.work(1000.0) == Work::Done {}
+    let mut random = Random(5);
+    let mut columns = Vec::new();
+    while let Some(Job { snapshot: job, .. }) = world.next_job(1000.0) {
+        columns.push((job.key.0, job.key.2));
+        world.set_camera(random.next(80) as f64, 20.0, random.next(80) as f64, 9);
+    }
+    let jobs = columns.len();
+    columns.dedup();
+    assert!(jobs > columns.len(), "some have more than one section");
+    assert_eq!(columns.len(), 25, "the camera moved and a half finished column had to wait");
+}
+
+#[test]
 fn nothing_is_meshed_below_the_lowest_section() {
     let mut world = world(|_| {});
     world.lowest_section = 1;
