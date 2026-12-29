@@ -11,7 +11,7 @@ import TypedEmitter from 'typed-emitter'
 import type { WorldViewEvents, WorldViewRequest, ChunkPosKey, WorldSizeParams } from './types'
 import { ColumnLoadQueue, type ColumnPos } from './columnLoadQueue'
 import { sanitizeWorkerEventArgs } from '../lib/workerMessageSanitize'
-import type { LandChunks } from '../world-mesher/messages'
+import { landBuffers, type LandChunks } from '../world-mesher/messages'
 import { packColumn } from '../world-mesher/packColumn'
 
 /**
@@ -200,8 +200,7 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
         const message = { class: WorldViewWorker.restorerName, type: 'event', eventName }
         if (eventName === 'generatedLand') {
           const [{ requested, land }] = args as Parameters<WorldViewEvents['generatedLand']>
-          const arrays = land ? [land.chunks, land.states, land.biomes, land.tops] : []
-          worker.postMessage({ ...message, args: [{ requested, land }] }, arrays.map(values => values.buffer) as ArrayBuffer[])
+          worker.postMessage({ ...message, args: [{ requested, land }] }, land ? landBuffers(land) : [])
           return
         }
         if (eventName === 'loadChunk') {

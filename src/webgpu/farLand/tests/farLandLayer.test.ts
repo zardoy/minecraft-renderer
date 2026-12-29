@@ -18,7 +18,7 @@ function setup(config: { farLandDistance: number; cardinalLight: string } = { fa
     documentRenderer: {
       fade,
       setFarLand(on: boolean) {
-        gpu = on ? ({ tiles: new FarLandTiles({ write() {} }), uniforms: { worldMinY: { value: 0 } } } as unknown as FarLandGPU) : undefined
+        gpu = on ? ({ tiles: new FarLandTiles({ write() {} }, { write() {} }), uniforms: { worldMinY: { value: 0 } } } as unknown as FarLandGPU) : undefined
         return gpu
       }
     },

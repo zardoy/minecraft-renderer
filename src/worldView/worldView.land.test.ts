@@ -5,7 +5,9 @@ import { WorldView } from './worldView'
 
 const landOf = (chunks: Int32Array): LandChunks => {
   const columns = (chunks.length / 2) * 256
-  return { chunks, states: new Uint16Array(columns), biomes: new Uint16Array(columns), tops: new Int16Array(columns) }
+  const heights = () => new Int16Array(columns)
+  const ids = () => new Uint16Array(columns)
+  return { chunks, states: ids(), biomes: ids(), tops: heights(), crownStates: ids(), crownTops: heights(), crownLows: heights() }
 }
 
 describe('land that nobody has loaded yet', () => {
@@ -57,6 +59,7 @@ describe('land that nobody has loaded yet', () => {
     await ask(1, 1)
     const [message, moved] = postMessage.mock.calls[0]!
     expect(message).toMatchObject({ type: 'event', eventName: 'generatedLand', args: [{ requested: 1 }] })
-    expect(moved).toHaveLength(4)
+    // chunks, and three arrays each for the ground and for the crowns above it
+    expect(moved).toHaveLength(7)
   })
 })

@@ -76,7 +76,10 @@ export type PageToWorld =
   /** What nobody has seen yet, as the world generator says. What is known by now stays as it is. */
   | { type: 'generatedLand'; world: number; land: LandChunks }
 
-/** The highest block of every block column of some chunks: 256 entries per chunk and array, x + z * 16. */
+/**
+ * What some chunks look like from far away: 256 block columns per chunk, x + z * 16. The crown of a tree is apart from what is below it, the
+ * trunk or the ground.
+ */
 export type LandChunks = {
   /** cx, cz, cx, ... */
   chunks: Int32Array
@@ -84,9 +87,20 @@ export type LandChunks = {
   biomes: Uint16Array
   /** World y above the block, `NO_LAND` where there is none. */
   tops: Int16Array
+  crownStates: Uint16Array
+  /** World y above the crown, `NO_LAND` where there is none. */
+  crownTops: Int16Array
+  /** World y of its lower side. */
+  crownLows: Int16Array
 }
 
 export const NO_LAND = -32_768
+
+/** To hand over instead of copying. */
+export const landBuffers = (land: LandChunks): ArrayBuffer[] =>
+  Object.values(land)
+    .filter(value => ArrayBuffer.isView(value))
+    .map(({ buffer }) => buffer as ArrayBuffer)
 
 /** "sx,sy,sz" */
 export type SectionId = string
@@ -143,6 +157,7 @@ export type LandJob = LandChunks & {
   setup: number
   /** Above the block: block light in the low half, sky light in the high half. */
   light: Uint8Array
+  crownLight: Uint8Array
 }
 
 export type MeshToWorld =

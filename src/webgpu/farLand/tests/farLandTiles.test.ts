@@ -1,7 +1,19 @@
 import { describe, expect, it } from 'vitest'
 
 import { cellTop, COLUMN_WORDS, FAR_LAND_LEVELS, packCell, TOP_BIAS } from '../farLandCells'
-import { Beyond, FarLandTiles, MAX_REACH, MAX_TILES, RING_TILES, TILE_CELLS, TILE_RECORD, TILES_PER_LEVEL, TOTAL_CELLS, VOID_WALL } from '../farLandTiles'
+import {
+  Beyond,
+  FarLandTiles,
+  MAX_REACH,
+  MAX_TILES,
+  RING_TILES,
+  TILE_CELLS,
+  TILE_RECORD,
+  TILES_PER_LEVEL,
+  TOTAL_CELLS,
+  TOTAL_CROWNS,
+  VOID_WALL
+} from '../farLandTiles'
 
 /** Every chunk has its own height, so a cell tells which chunk it belongs to. */
 const heightOf = (cx: number, cz: number): number => ((cx * 7 + cz * 131) & 1023) + 1
@@ -14,12 +26,13 @@ const column = (cx: number, cz: number): Uint32Array => {
 
 function setup() {
   const gpu = new Uint32Array(TOTAL_CELLS * 2)
-  const tiles = new FarLandTiles({
-    write(start, words, count) {
-      if (start < 0 || start + count > TOTAL_CELLS) throw new Error('outside of the buffer')
-      gpu.set(words.subarray(0, count * 2), start * 2)
+  const buffer = (size: number, target?: Uint32Array) => ({
+    write(start: number, words: Uint32Array, count: number) {
+      if (start < 0 || start + count > size) throw new Error('outside of the buffer')
+      target?.set(words.subarray(0, count * 2), start * 2)
     }
   })
+  const tiles = new FarLandTiles(buffer(TOTAL_CELLS, gpu), buffer(TOTAL_CROWNS))
   const list = () =>
     Array.from({ length: tiles.count }, (_, i) => {
       const [tx, tz, level, top, mask, edges] = tiles.records.subarray(i * TILE_RECORD) as unknown as number[]

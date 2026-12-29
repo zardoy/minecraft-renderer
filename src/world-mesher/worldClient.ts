@@ -3,6 +3,7 @@ import {
   MESH_WORKER_SCRIPT,
   WORLD_WORKER_SCRIPT,
   type MeshSetup,
+  landBuffers,
   type LandChunks,
   type MeshToPage,
   type PageToMesh,
@@ -163,9 +164,7 @@ export class WorldClient {
 
   /** What the chunks of `onUnknownLand` will look like. What was loaded in the meantime stays as it is. */
   addGeneratedLand(land: LandChunks) {
-    const { chunks, states, biomes, tops } = land
-    if (this.options)
-      this.toWorld({ type: 'generatedLand', world: this.options.id, land }, [chunks, states, biomes, tops].map(values => values.buffer) as ArrayBuffer[])
+    if (this.options) this.toWorld({ type: 'generatedLand', world: this.options.id, land }, landBuffers(land))
   }
 
   destroy() {

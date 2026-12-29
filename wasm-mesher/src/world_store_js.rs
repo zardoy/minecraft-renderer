@@ -117,6 +117,26 @@ impl WasmLandBatch {
         std::mem::take(&mut self.batch.biomes)
     }
 
+    #[wasm_bindgen(js_name = takeCrownStates)]
+    pub fn take_crown_states(&mut self) -> Vec<u16> {
+        std::mem::take(&mut self.batch.crown_states)
+    }
+
+    #[wasm_bindgen(js_name = takeCrownTops)]
+    pub fn take_crown_tops(&mut self) -> Vec<i16> {
+        std::mem::take(&mut self.batch.crown_tops)
+    }
+
+    #[wasm_bindgen(js_name = takeCrownLows)]
+    pub fn take_crown_lows(&mut self) -> Vec<i16> {
+        std::mem::take(&mut self.batch.crown_lows)
+    }
+
+    #[wasm_bindgen(js_name = takeCrownLight)]
+    pub fn take_crown_light(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.batch.crown_light)
+    }
+
     /// World y above the highest block, -32768 where there is none.
     #[wasm_bindgen(js_name = takeTops)]
     pub fn take_tops(&mut self) -> Vec<i16> {

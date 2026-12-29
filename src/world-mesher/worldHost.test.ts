@@ -417,7 +417,17 @@ describe('land beyond the render distance', () => {
       const count = chunks.length / 2
       // every chunk has its own height
       const tops = Int16Array.from({ length: count * 256 }, (_, column) => chunks[(column >> 8) * 2]! * 10)
-      return { chunks: Int32Array.from(chunks), states: new Uint16Array(count * 256).fill(states.stone!), biomes: new Uint16Array(count * 256), tops }
+      // leaves over the second column
+      const crownTops = Int16Array.from(tops, (top, column) => (column % 256 === 1 ? top + 6 : -32_768))
+      return {
+        chunks: Int32Array.from(chunks),
+        states: new Uint16Array(count * 256).fill(states.stone!),
+        biomes: new Uint16Array(count * 256),
+        tops,
+        crownStates: new Uint16Array(count * 256).fill(states.leaves ?? 7),
+        crownTops,
+        crownLows: crownTops.map(top => top - 3)
+      }
     }
     game.load(6, 0, ground())
     run(game)
@@ -430,7 +440,10 @@ describe('land beyond the render distance', () => {
     run(game)
     const [land] = game.ports.flatMap(landOf)
     expect([...land!.chunks]).toEqual([7, 0, 8, 0])
-    expect([land!.tops[0], land!.tops[256], land!.light[0], land!.states.length]).toEqual([70, 80, 0xf0, 512])
+    expect([land!.tops[0], land!.tops[256], land!.states.length]).toEqual([70, 80, 512])
+    expect([land!.crownTops[0], land!.crownTops[1], land!.crownTops[257], land!.crownLows[257]]).toEqual([-32_768, 76, 86, 83])
+    // darker below the leaves
+    expect([land!.light[0], land!.light[1], land!.crownLight[1]]).toEqual([0xf0, 0xc0, 0xf0])
     answer(game)
     expect(receive(game)).toEqual([])
   })

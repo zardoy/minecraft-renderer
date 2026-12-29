@@ -5,13 +5,14 @@ import type { BlockModels, LiquidTexture, ModelFace } from './blockModels'
 import { type LandJob, type MeshSetup, NO_LAND } from './messages'
 import { SIDES } from './sides'
 
-/** Block columns of a chunk, and words per column: see `farLandCells.ts`. */
+/** Block columns of a chunk, and its words: two per column for the ground, then two for the crowns of trees. See `farLandCells.ts`. */
 const CELLS = 256
-export const LAND_WORDS = CELLS * 2
+const LAYER_WORDS = CELLS * 2
+export const LAND_WORDS = LAYER_WORDS * 2
 
 type Look = { color: Color; tint: Tint | TintTable; isWater: boolean }
 
-const UP = SIDES.findIndex(({ name }) => name === 'up')
+const [UP, DOWN] = ['up', 'down'].map(side => SIDES.findIndex(({ name }) => name === side))
 const UNKNOWN: Color = [120, 120, 120]
 
 /**
@@ -37,9 +38,17 @@ export const averageTiles = (pixels: Uint8Array | Uint8ClampedArray, width: numb
   return out
 }
 
+/** Colour and light, word 0 of a cell. */
+const paintedWord = ({ color, tint }: Look, biome: string, light: number): number => {
+  const by = (typeof tint === 'function' ? tint(biome) : tint).color
+  const [r, g, b] = [0, 1, 2].map(channel => Math.min(255, Math.round(color[channel]! * by[channel]!))) as [number, number, number]
+  return r | (g << 8) | (b << 16) | (brightened(light & 15) << 24) | (brightened(light >> 4) << 28)
+}
+
 /** Turns the highest blocks of a chunk into coloured cells. */
 export class LandColors {
   private readonly looks: Look[] = []
+  private readonly trunks: Look[] = []
   private readonly biomes: Record<number, { name: string }>
   private readonly atlas: { width: number; height: number; tileSize: number }
 
@@ -52,29 +61,38 @@ export class LandColors {
     this.atlas = setup.blocksAtlas.latest as LandColors['atlas']
   }
 
-  paint({ chunks, states, biomes, tops, light }: Omit<LandJob, 'type' | 'world' | 'setup'>): Uint32Array {
+  paint(land: Omit<LandJob, 'type' | 'world' | 'setup'>): Uint32Array {
+    const { chunks, states, biomes, tops, light, crownStates, crownTops, crownLows, crownLight } = land
     const cells = new Uint32Array((chunks.length / 2) * LAND_WORDS)
     for (let cell = 0; cell < states.length; cell++) {
-      const top = tops[cell]!
-      if (top === NO_LAND) continue
-      const { color, tint, isWater } = (this.looks[states[cell]!] ??= this.lookOf(states[cell]!))
-      const by = (typeof tint === 'function' ? tint(this.biomes[biomes[cell]!]?.name ?? 'plains') : tint).color
-      const [r, g, b] = [0, 1, 2].map(channel => Math.min(255, Math.round(color[channel]! * by[channel]!))) as [number, number, number]
-      const [blockLight, skyLight] = [brightened(light[cell]! & 15), brightened(light[cell]! >> 4)]
-      cells[cell * 2] = r | (g << 8) | (b << 16) | (blockLight << 24) | (skyLight << 28)
-      cells[cell * 2 + 1] = (top + 4096) | (isWater ? 1 << 13 : 0)
+      const at = Math.floor(cell / CELLS) * LAND_WORDS + (cell % CELLS) * 2
+      const [top, crownTop] = [tops[cell]!, crownTops[cell]!]
+      const biome = this.biomes[biomes[cell]!]?.name ?? 'plains'
+      const [state, crownState] = [states[cell]!, crownStates[cell]!]
+      const hasCrown = crownTop !== NO_LAND
+      if (top !== NO_LAND) {
+        const isTrunk = hasCrown && top === crownLows[cell]
+        const look = isTrunk ? (this.trunks[state] ??= this.lookOf(state, true)) : (this.looks[state] ??= this.lookOf(state))
+        cells[at] = paintedWord(look, biome, light[cell]!)
+        cells[at + 1] = (top + 4096) | (look.isWater ? 1 << 13 : 0)
+      }
+      if (hasCrown) {
+        cells[at + LAYER_WORDS] = paintedWord((this.looks[crownState] ??= this.lookOf(crownState)), biome, crownLight[cell]!)
+        cells[at + LAYER_WORDS + 1] = (crownTop + 4096) | ((crownTop - crownLows[cell]!) << 16)
+      }
     }
     return cells
   }
 
-  private lookOf(state: number): Look {
+  /** `asTrunk`: only the sides of it can be seen. */
+  private lookOf(state: number, asTrunk = false): Look {
     const block = this.models.facts.of(state)
     if (block.liquid === 'water' && (block.onlyLiquid || block.empty)) return { color: this.colorAt(this.models.water), tint: waterTint, isWater: true }
     if (block.liquid === 'lava') return { color: this.colorAt(this.models.lava), tint: NO_TINT, isWater: false }
     // the air state: nothing around it that could change its looks
     const air = this.models.facts.of(0)
     const { faces } = this.models.of(block, () => air)
-    const face = topFace(faces)
+    const face = (asTrunk && faces.find(({ side }) => side !== UP && side !== DOWN)) || topFace(faces)
     return face ? { color: this.colorOf(face), tint: face.tint, isWater: false } : { color: UNKNOWN, tint: NO_TINT, isWater: false }
   }
 

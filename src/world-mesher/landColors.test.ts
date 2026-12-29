@@ -4,7 +4,7 @@ import MinecraftData from 'minecraft-data'
 import { describe, expect, it } from 'vitest'
 import { BlockTrait, getBlockTraits } from '../mesher-shared/blockTraits'
 import { defaultMesherConfig } from '../mesher-shared/shared'
-import { averageTiles, LandColors } from './landColors'
+import { averageTiles, LAND_WORDS, LandColors } from './landColors'
 import { BlockModels } from './blockModels'
 import { stateOf } from './testSection'
 
@@ -28,20 +28,31 @@ const setup = {
 const colors = new LandColors(setup, new BlockModels(setup), tileColors)
 const biomeOf = (name: string) => MinecraftData(VERSION).biomesArray.find(biome => biome.name === name)!.id
 
-const paint = (state: number, { biome = 'plains', top = 70, light = 0xf0 } = {}) => {
-  const [word0, word1] = colors.paint({
-    chunks: Int32Array.of(0, 0),
-    states: new Uint16Array(256).fill(state),
-    biomes: new Uint16Array(256).fill(biomeOf(biome)),
-    tops: new Int16Array(256).fill(top),
-    light: new Uint8Array(256).fill(light)
-  }) as unknown as [number, number]
+const paint = (state: number, { biome = 'plains', top = 70, light = 0xf0, crown = { state: 0, top: -32_768, low: -32_768 } } = {}) => {
+  // two chunks: every one has its cells first and then its crowns
+  const cells = colors.paint({
+    chunks: Int32Array.of(0, 0, 1, 0),
+    states: new Uint16Array(512).fill(state),
+    biomes: new Uint16Array(512).fill(biomeOf(biome)),
+    tops: new Int16Array(512).fill(top),
+    light: new Uint8Array(512).fill(light),
+    crownStates: new Uint16Array(512).fill(crown.state),
+    crownTops: new Int16Array(512).fill(crown.top),
+    crownLows: new Int16Array(512).fill(crown.low),
+    crownLight: new Uint8Array(512).fill(0xf0)
+  })
+  expect(cells.subarray(0, LAND_WORDS)).toEqual(cells.subarray(LAND_WORDS))
+  return { ...unpack(cells, 0), crown: unpack(cells, LAND_WORDS / 2) }
+}
+const unpack = (cells: Uint32Array, at: number) => {
+  const [word0, word1] = cells.subarray(at) as unknown as [number, number]
   return {
     color: [word0 & 255, (word0 >> 8) & 255, (word0 >> 16) & 255],
     blockLight: (word0 >>> 24) & 15,
     skyLight: word0 >>> 28,
     top: (word1 & 0x1f_ff) - 4096,
     isWater: ((word1 >> 13) & 1) === 1,
+    height: word1 >>> 16,
     isNothing: word0 === 0 && word1 === 0
   }
 }
@@ -86,6 +97,16 @@ describe('the colour of a block from far above', () => {
     expect(paint(1, { light: 0xff })).toMatchObject({ blockLight: 15, skyLight: 15 })
   })
 
+  it('has the crown of a tree apart from its trunk, which shows its bark', () => {
+    const [log, leaves] = [stateOf(VERSION, 'oak_log', { axis: 'y' }), stateOf(VERSION, 'birch_leaves')]
+    const trunk = paint(log, { top: 75, crown: { state: leaves, top: 78, low: 75 } })
+    expect(trunk).toMatchObject({ color: colorOfTexture('oak_log'), top: 75, height: 0 })
+    expect(trunk.crown).toMatchObject({ color: tinted(colorOfTexture('birch_leaves'), 8_431_445), top: 78, height: 3 })
+    // cut off below the leaves
+    expect(paint(log, { top: 72, crown: { state: leaves, top: 78, low: 75 } }).color).toEqual(colorOfTexture('oak_log_top'))
+    expect(paint(log).crown.isNothing).toBe(true)
+  })
+
   it('knows places without any block, and heights below zero', () => {
     expect(paint(0, { top: -32_768 }).isNothing).toBe(true)
     expect(paint(1, { top: -63 }).top).toBe(-63)
@@ -94,7 +115,7 @@ describe('the colour of a block from far above', () => {
 
 describe('what counts from above', () => {
   const traits = getBlockTraits(VERSION)
-  const has = (trait: number, name: string, properties = {}) => (traits[stateOf(VERSION, name, properties)]! & trait) !== 0
+  const has = (trait: number, name: string, properties = {}) => (traits[stateOf(VERSION, name, properties)]! & BlockTrait.crown) === trait
 
   it.each(['air', 'cave_air', 'barrier', 'short_grass', 'poppy', 'torch', 'rail', 'redstone_wire', 'oak_sapling', 'vine'])('%s is looked through', name => {
     expect(has(BlockTrait.lookThrough, name)).toBe(true)
@@ -106,6 +127,11 @@ describe('what counts from above', () => {
       expect(has(BlockTrait.lookThrough, name)).toBe(false)
     }
   )
+
+  it('leaves and the caps of huge mushrooms hang above the ground', () => {
+    const names = ['oak_leaves', 'cherry_leaves', 'red_mushroom_block', 'nether_wart_block', 'mushroom_stem', 'oak_log', 'red_mushroom', 'grass_block']
+    expect(names.filter(name => has(BlockTrait.crown, name))).toEqual(['oak_leaves', 'cherry_leaves', 'red_mushroom_block', 'nether_wart_block'])
+  })
 
   it('only thin layers are covers', () => {
     const names = ['snow', 'moss_carpet', 'lily_pad', 'snow_block', 'oak_slab', 'grass_block', 'short_grass']

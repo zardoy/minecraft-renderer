@@ -1,6 +1,7 @@
 import type { CustomBlockModels } from '../mesher-shared/shared'
 import type { WasmWorld } from '../wasm-mesher/runtime-build/wasm_mesher'
 import type { WasmModule } from './loadWasm'
+import { landBuffers, NO_LAND } from './messages'
 import type { LandChunks, LandJob, MeshJob, MeshToWorld, PageToWorld, SectionId, WorldOptions, WorldStats, WorldToPage } from './messages'
 
 /** What the scheduler needs from a `MessagePort`. */
@@ -19,11 +20,13 @@ type MeshWorker = {
 /** One job is worked on, one is there already when it is done. More would only be in the way of a block that the player changes. */
 const JOBS_PER_WORKER = 2
 const STATS_INTERVAL = 500
+/** Sky light (high half) on the ground below a tree that stands alone: most of it comes from the sides. */
+const LIGHT_BELOW_TREES = 0xc0
 /** Of land in one message. The page uploads that many in about 0.3 ms. */
 const LAND_CHUNKS = 64
 const CHUNK_COLUMNS = 256
 
-type LitLand = LandChunks & Pick<LandJob, 'light'>
+type LitLand = LandChunks & Pick<LandJob, 'light' | 'crownLight'>
 
 /**
  * The world worker without the worker: owns the `WasmWorld`, does its light work in small pieces and gives its mesh jobs to the mesh
@@ -236,33 +239,56 @@ export class WorldHost {
     worker.land = land.chunks
     const job: LandJob = { type: 'land', world: this.options!.id, setup: this.setup, ...land }
     // `chunks` is still needed here
-    worker.port.postMessage(job, [land.states.buffer, land.biomes.buffer, land.tops.buffer, land.light.buffer] as ArrayBuffer[])
+    worker.port.postMessage(
+      job,
+      landBuffers(land).filter(buffer => buffer !== land.chunks.buffer)
+    )
   }
 
   private takeSeenLand(): LitLand | undefined {
     const batch = this.world!.takeLand(LAND_CHUNKS)
     if (!batch) return undefined
-    const land = { chunks: batch.takeChunks(), states: batch.takeStates(), biomes: batch.takeBiomes(), tops: batch.takeTops(), light: batch.takeLight() }
+    const land = {
+      chunks: batch.takeChunks(),
+      states: batch.takeStates(),
+      biomes: batch.takeBiomes(),
+      tops: batch.takeTops(),
+      light: batch.takeLight(),
+      crownStates: batch.takeCrownStates(),
+      crownTops: batch.takeCrownTops(),
+      crownLows: batch.takeCrownLows(),
+      crownLight: batch.takeCrownLight()
+    }
     batch.free()
     return land
   }
 
-  /** Without the chunks that were loaded since they were asked for. Nothing is known about their light: it is that of the open sky. */
+  /** Without the chunks that were loaded since they were asked for. Nothing is known about their light: it is that of the open sky, a bit less below trees. */
   private takeGeneratedLand(): LitLand | undefined {
     for (;;) {
       const land = this.generatedLand.shift()
       if (!land) return undefined
-      const { chunks, states, biomes, tops } = land
+      const { chunks } = land
       const unknown = [...chunks.keys()].filter(at => at % 2 === 0 && !this.world!.knowsLand(chunks[at]!, chunks[at + 1]!)).map(at => at / 2)
       if (unknown.length === 0) continue
-      const light = new Uint8Array(unknown.length * CHUNK_COLUMNS).fill(this.options!.light.hasSkyLight ? 0xf0 : 0)
-      if (unknown.length * 2 === chunks.length) return { ...land, light }
       const pick = <T extends Int32Array | Uint16Array | Int16Array>(values: T, size: number): T => {
         const picked = values.slice(0, unknown.length * size) as T
         for (const [to, from] of unknown.entries()) picked.set(values.subarray(from * size, (from + 1) * size), to * size)
         return picked
       }
-      return { chunks: pick(chunks, 2), states: pick(states, CHUNK_COLUMNS), biomes: pick(biomes, CHUNK_COLUMNS), tops: pick(tops, CHUNK_COLUMNS), light }
+      const crownTops = pick(land.crownTops, CHUNK_COLUMNS)
+      const { hasSkyLight } = this.options!.light
+      return {
+        chunks: pick(chunks, 2),
+        states: pick(land.states, CHUNK_COLUMNS),
+        biomes: pick(land.biomes, CHUNK_COLUMNS),
+        tops: pick(land.tops, CHUNK_COLUMNS),
+        light: Uint8Array.from(crownTops, top => (hasSkyLight ? (top === NO_LAND ? 0xf0 : LIGHT_BELOW_TREES) : 0)),
+        crownStates: pick(land.crownStates, CHUNK_COLUMNS),
+        crownTops,
+        crownLows: pick(land.crownLows, CHUNK_COLUMNS),
+        crownLight: new Uint8Array(crownTops.length).fill(hasSkyLight ? 0xf0 : 0)
+      }
     }
   }
 

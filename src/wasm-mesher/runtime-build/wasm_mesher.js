@@ -189,6 +189,42 @@ export class WasmLandBatch {
         return v1;
     }
     /**
+     * @returns {Int16Array}
+     */
+    takeCrownLows() {
+        const ret = wasm.wasmlandbatch_takeCrownLows(this.__wbg_ptr);
+        var v1 = getArrayI16FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 2, 2);
+        return v1;
+    }
+    /**
+     * @returns {Int16Array}
+     */
+    takeCrownTops() {
+        const ret = wasm.wasmlandbatch_takeCrownTops(this.__wbg_ptr);
+        var v1 = getArrayI16FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 2, 2);
+        return v1;
+    }
+    /**
+     * @returns {Uint8Array}
+     */
+    takeCrownLight() {
+        const ret = wasm.wasmlandbatch_takeCrownLight(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * @returns {Uint16Array}
+     */
+    takeCrownStates() {
+        const ret = wasm.wasmlandbatch_takeCrownStates(this.__wbg_ptr);
+        var v1 = getArrayU16FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 2, 2);
+        return v1;
+    }
+    /**
      * World y above the highest block, -32768 where there is none.
      * @returns {Int16Array}
      */

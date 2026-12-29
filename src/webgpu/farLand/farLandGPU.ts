@@ -10,11 +10,11 @@ import type { CubeBlockUniforms } from '../shaders/cubeBlockNode'
 import { setWorkgroups, type WorldPassShared } from '../worldPass'
 import { WORDS_PER_CELL } from './farLandCells'
 import { createFarLandCull, createFarLandMaterial, createFarLandUniforms } from './farLandNode'
-import { FarLandTiles, MAX_TILES, TILE_CELLS, TILE_RECORD, TOTAL_CELLS } from './farLandTiles'
+import { FarLandTiles, MAX_TILES, TILE_CELLS, TILE_RECORD, TOTAL_CELLS, TOTAL_CROWNS } from './farLandTiles'
 
 /** After all opaque blocks (they hide much of it), before the sections that are fading in over it. */
 const RENDER_ORDER = 3
-/** The top and one side per axis. */
+/** The top and one side per axis. A cell with a crown can have six, but never all tiles are in sight, and all of them forest. */
 const FACES_PER_CELL = 3
 
 export type FarLandShared = Pick<WorldPassShared, 'renderer' | 'storage' | 'scene' | 'chunkIndex' | 'frustumPlanes'> & {
@@ -28,6 +28,7 @@ export class FarLandGPU {
   readonly tiles: FarLandTiles
   readonly uniforms = createFarLandUniforms()
   private readonly cells: GpuStorage
+  private readonly crowns: GpuStorage
   private readonly records: THREE.StorageBufferAttribute
   private readonly visible: THREE.StorageBufferAttribute
   private readonly args = createDrawArgs()
@@ -42,7 +43,8 @@ export class FarLandGPU {
   constructor(private readonly shared: FarLandShared) {
     const { storage, scene, cullUniforms, blockUniforms, frustumPlanes, pyramid } = shared
     this.cells = new GpuStorage(storage, TOTAL_CELLS, WORDS_PER_CELL, WORDS_PER_CELL)
-    this.tiles = new FarLandTiles(this.cells)
+    this.crowns = new GpuStorage(storage, TOTAL_CROWNS, WORDS_PER_CELL, WORDS_PER_CELL)
+    this.tiles = new FarLandTiles(this.cells, this.crowns)
     this.records = new THREE.StorageBufferAttribute(this.tiles.records, 4)
     this.visible = createVisibleList(storage, MAX_TILES * TILE_CELLS * FACES_PER_CELL)
 
@@ -67,7 +69,7 @@ export class FarLandGPU {
   }
 
   private get resources() {
-    return { cells: this.cells.attribute, tiles: this.records, visible: this.visible }
+    return { cells: this.cells.attribute, crowns: this.crowns.attribute, tiles: this.records, visible: this.visible }
   }
 
   private updateMaterial(): void {
@@ -100,7 +102,7 @@ export class FarLandGPU {
   }
 
   get gpuBytes(): number {
-    return this.cells.byteLength + this.visible.count * 4 + this.tiles.records.byteLength
+    return this.cells.byteLength + this.crowns.byteLength + this.visible.count * 4 + this.tiles.records.byteLength
   }
 
   dispose(): void {
@@ -112,6 +114,7 @@ export class FarLandGPU {
     ;(this.mesh.material as THREE.Material).dispose()
     for (const step of [this.cull, this.depthCull, this.finalize]) step.dispose()
     this.cells.dispose()
+    this.crowns.dispose()
     storage.release(this.visible)
     const attributes = (renderer as any)._attributes
     attributes?.delete(this.args)

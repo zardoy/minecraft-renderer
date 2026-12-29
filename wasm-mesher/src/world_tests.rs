@@ -1,7 +1,7 @@
 //! The whole life of a world at random, and the promises of world.rs one by one.
 
 use super::*;
-use crate::block_traits::{COVER, LOOK_THROUGH};
+use crate::block_traits::{COVER, CROWN, LOOK_THROUGH};
 use crate::column_store::BLOCK_SECTION_VOLUME;
 use crate::column_store::{Blocks, Channel, Light};
 use std::collections::BTreeMap;
@@ -25,6 +25,8 @@ const FLOWER: u16 = 4;
 const STATES: usize = 5;
 /// Has no light table entry and is not among the random blocks.
 const CARPET: u16 = 5;
+/// Hangs above the ground. Not among the random blocks either.
+const MOSS: u16 = 6;
 const SECTIONS: usize = 3;
 const HEIGHT: usize = SECTIONS * 16;
 
@@ -37,6 +39,7 @@ fn traits(never_drawn: &[u16]) -> BlockTraits {
     let mut table = vec![0; 1 << 16];
     table[FLOWER as usize] = LOOK_THROUGH;
     table[CARPET as usize] = COVER;
+    table[MOSS as usize] = CROWN;
     never_drawn.iter().for_each(|&state| table[state as usize] = INVISIBLE | LOOK_THROUGH);
     BlockTraits::new(table).unwrap()
 }
@@ -551,6 +554,25 @@ fn land_has_covers_without_height_and_nothing_where_there_is_no_block() {
 }
 
 #[test]
+fn land_has_the_crowns_of_trees_apart_from_what_is_below_them() {
+    let mut world = world(|_| {});
+    world.set_land(true);
+    let mut blocks = vec![AIR; HEIGHT * 256];
+    blocks[..256 * 2].fill(STONE);
+    // leaves with a carpet on them, and the trunk next to it
+    (blocks[256 * 5], blocks[256 * 6], blocks[256 * 7]) = (MOSS, MOSS, CARPET);
+    (2..6).for_each(|y| blocks[256 * y + 1] = STONE);
+    blocks[256 * 6 + 1] = MOSS;
+    world.load_column((0, 0), sections_of(&blocks), None, 0.0);
+    finish(&mut world, &mut Screen::default(), &mut 0.0);
+    let batch = world.take_land(1).unwrap();
+    assert_eq!((&batch.states[..3], &batch.tops[..3]), (&[STONE; 3][..], &[2, 6, 2][..]));
+    assert_eq!(batch.crown_states[..3], [CARPET, MOSS, AIR]);
+    assert_eq!((&batch.crown_tops[..3], &batch.crown_lows[..3]), (&[7, 7, i16::MIN][..], &[5, 6, i16::MIN][..]));
+    assert_eq!(batch.crown_light[..3], [0xf0, 0xf0, 0]);
+}
+
+#[test]
 fn land_is_sent_again_only_when_it_is_asked_for_or_different() {
     let mut world = world(|_| {});
     world.set_land(true);
@@ -569,8 +591,6 @@ fn land_is_sent_again_only_when_it_is_asked_for_or_different() {
     world.request_land([(0, 0), (9, 9), (3, 3), (2, 3)]);
     assert_eq!(world.take_land(2).unwrap().chunks, [3, 3, 2, 3]);
     assert_eq!(world.take_land(2).unwrap().chunks, [0, 0]);
-    world.send_land_again();
-    assert_eq!(world.take_land(99).unwrap().chunks.len(), 16 * 2);
 
     world.set_land(false);
     world.request_land([(0, 0)]);

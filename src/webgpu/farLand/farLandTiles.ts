@@ -11,7 +11,7 @@
  * are `covered` and left out.
  */
 
-import { ColumnLevels, FAR_LAND_LEVELS, TOP_BIAS } from './farLandCells'
+import { ColumnLevels, CROWN_LEVELS, FAR_LAND_LEVELS, TOP_BIAS } from './farLandCells'
 
 /** Tiles per side of the square that is kept of every level. */
 export const RING_TILES = 32
@@ -19,6 +19,7 @@ export const TILES_PER_LEVEL = RING_TILES * RING_TILES
 /** Cells of a tile. */
 export const TILE_CELLS = 256
 export const TOTAL_CELLS = FAR_LAND_LEVELS * TILES_PER_LEVEL * TILE_CELLS
+export const TOTAL_CROWNS = CROWN_LEVELS * TILES_PER_LEVEL * TILE_CELLS
 
 const COARSEST = FAR_LAND_LEVELS - 1
 /** Chunks per side that are kept (of the coarsest level). */
@@ -116,7 +117,11 @@ export class FarLandTiles {
   private readonly levels = new ColumnLevels()
   private readonly states = Array.from({ length: FAR_LAND_LEVELS }, () => new Uint8Array(TILES_PER_LEVEL))
 
-  constructor(private readonly cells: CellWriter) {}
+  /** `crowns` are in the same places as the cells they are above. */
+  constructor(
+    private readonly cells: CellWriter,
+    private readonly crowns: CellWriter
+  ) {}
 
   /** Once per frame. `reach`: how far land is drawn, in blocks. Returns whether other tiles have to be picked for it. */
   moveTo(x: number, z: number, reach: number): boolean {
@@ -186,7 +191,9 @@ export class FarLandTiles {
       const count = (16 >> level) ** 2
       const side = (1 << level) - 1
       const inTile = ((cz & side) << level) + (cx & side)
-      this.cells.write((level * TILES_PER_LEVEL + tileSlot(tx, tz)) * TILE_CELLS + inTile * count, this.levels.words[level]!, count)
+      const start = (level * TILES_PER_LEVEL + tileSlot(tx, tz)) * TILE_CELLS + inTile * count
+      this.cells.write(start, this.levels.words[level]!, count)
+      if (level < CROWN_LEVELS) this.crowns.write(start, this.levels.crowns[level]!, count)
       this.chunks[entry]! |= PRESENT << level
     }
     this.tops[entry] = this.levels.maxTop

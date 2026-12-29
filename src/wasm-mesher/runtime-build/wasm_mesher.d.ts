@@ -15,6 +15,10 @@ export class WasmLandBatch {
    */
   takeChunks(): Int32Array;
   takeStates(): Uint16Array;
+  takeCrownLows(): Int16Array;
+  takeCrownTops(): Int16Array;
+  takeCrownLight(): Uint8Array;
+  takeCrownStates(): Uint16Array;
   /**
    * World y above the highest block, -32768 where there is none.
    */
@@ -167,6 +171,10 @@ export interface InitOutput {
   readonly __wbg_worldsnapshot_free: (a: number, b: number) => void;
   readonly wasmlandbatch_takeBiomes: (a: number) => [number, number];
   readonly wasmlandbatch_takeChunks: (a: number) => [number, number];
+  readonly wasmlandbatch_takeCrownLight: (a: number) => [number, number];
+  readonly wasmlandbatch_takeCrownLows: (a: number) => [number, number];
+  readonly wasmlandbatch_takeCrownStates: (a: number) => [number, number];
+  readonly wasmlandbatch_takeCrownTops: (a: number) => [number, number];
   readonly wasmlandbatch_takeLight: (a: number) => [number, number];
   readonly wasmlandbatch_takeStates: (a: number) => [number, number];
   readonly wasmlandbatch_takeTops: (a: number) => [number, number];

@@ -8,6 +8,7 @@ pub const JOINS_ITS_LIKE: u8 = 8;
 pub const OCCLUDING: u8 = 16;
 pub const LOOK_THROUGH: u8 = 64;
 pub const COVER: u8 = 128;
+pub const CROWN: u8 = LOOK_THROUGH | COVER;
 
 /// What a block is for somebody who looks down from far away.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +18,8 @@ pub enum FromAbove {
     Block,
     /// A layer of snow or a carpet: gives the colour, but no height.
     Cover,
+    /// Leaves and the caps of huge mushrooms: there can be a gap between them and the ground.
+    Crown,
 }
 
 pub struct BlockTraits(Box<[u8; 1 << 16]>);
@@ -37,12 +40,11 @@ impl BlockTraits {
     }
 
     pub fn from_above(&self, state: u16) -> FromAbove {
-        if self.has(state, LOOK_THROUGH) {
-            FromAbove::Nothing
-        } else if self.has(state, COVER) {
-            FromAbove::Cover
-        } else {
-            FromAbove::Block
+        match self.0[state as usize] & CROWN {
+            LOOK_THROUGH => FromAbove::Nothing,
+            COVER => FromAbove::Cover,
+            CROWN => FromAbove::Crown,
+            _ => FromAbove::Block,
         }
     }
 }

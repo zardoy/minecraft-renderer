@@ -1,6 +1,7 @@
-//! The land as it is seen from far above: for every block column its highest block, how high that is and how bright.
+//! The land as it is seen from far away: for every block column its highest block, how high that is and how bright. Trees are
+//! split: the crown is kept for itself, and the column is what is below it, the trunk or the ground.
 //!
-//! Beyond the render distance the renderer draws coloured columns of it instead of blocks. About 1 KB per chunk, so what
+//! Beyond the render distance the renderer draws coloured columns of it instead of blocks. 1 to 2 KB per chunk, so what
 //! was seen once is kept when the chunk is unloaded. Block states and biomes are kept, not colours: those depend on the
 //! resource pack, the mesh workers know them.
 
@@ -13,12 +14,28 @@ type ColumnKey = (i32, i32);
 
 /// Block columns of a chunk.
 pub const LAND_CELLS: usize = 16 * 16;
-/// About 21 MB. The land that can be drawn at once is 13,000 chunks.
+/// 21 to 50 MB. The land that can be drawn at once is 13,000 chunks.
 const MAX_CHUNKS: usize = 20_000;
 /// Changed blocks are looked at again after this time, so that a farm or a machine does not cost anything.
 const SETTLE_MS: f64 = 1000.0;
+/// Leaves with at most this many blocks between them are one crown.
+const LEAF_GAP: i32 = 2;
+/// Wood that goes on for more blocks than this is a trunk, not a branch.
+const BRANCH: i32 = 6;
 
-/// The highest blocks of a chunk, x + z * 16.
+/// The top of a tree in one block column.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Crown {
+    state: u16,
+    /// World y above the highest block.
+    top: i16,
+    cell: u8,
+    /// Blocks from `top` down to its lower side.
+    height: u8,
+    light: u8,
+}
+
+/// What a chunk looks like. Of every block column, x + z * 16, the highest block that is not in a crown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChunkLand {
     /// State and biome. 256 cells never have more than 256 of them.
@@ -28,23 +45,62 @@ pub struct ChunkLand {
     tops: [i16; LAND_CELLS],
     /// Above the block: block light in the low half, sky light in the high half.
     light: [u8; LAND_CELLS],
+    crowns: Vec<Crown>,
+}
+
+/// The lowest block of the crown whose highest one is at `top`, and the highest block that does not belong to it any more.
+/// `None` when there is nothing below it.
+fn below_crown(top: i32, from_above: impl Fn(i32) -> Option<FromAbove>) -> Option<(i32, i32)> {
+    let mut low = top;
+    let mut y = top - 1;
+    loop {
+        match from_above(y)? {
+            FromAbove::Nothing => y -= 1,
+            FromAbove::Crown if low - y <= LEAF_GAP + 1 => {
+                low = y;
+                y -= 1;
+            }
+            // another tree below this one
+            FromAbove::Crown => return Some((low, y)),
+            _ => {
+                let end = (y - BRANCH..y).rev().find(|&below| from_above(below) == Some(FromAbove::Nothing));
+                let Some(end) = end.filter(|_| low - y <= LEAF_GAP + 1) else { return Some((low, y)) };
+                low = end + 1;
+                y = end - 1;
+            }
+        }
+    }
 }
 
 impl ChunkLand {
     /// `None` when the chunk is not loaded.
     pub fn of(store: &ColumnStore, (cx, cz): ColumnKey, traits: &BlockTraits) -> Option<Self> {
         let heights = store.heightmap(cx, cz, |state| traits.from_above(state) != FromAbove::Nothing)?;
-        let mut land = Self { palette: Vec::new(), cells: [0; LAND_CELLS], tops: [NO_BLOCK; LAND_CELLS], light: [0; LAND_CELLS] };
+        let mut land = Self { palette: Vec::new(), cells: [0; LAND_CELLS], tops: [NO_BLOCK; LAND_CELLS], light: [0; LAND_CELLS], crowns: Vec::new() };
         for (cell, &height) in heights.iter().enumerate().filter(|(_, &height)| height != NO_BLOCK) {
-            let (x, y, z) = (cx * 16 + (cell & 15) as i32, height as i32, cz * 16 + (cell >> 4) as i32);
-            let (state, biome) = (store.block(x, y, z)?, store.biome(x, y, z)?);
-            land.cells[cell] = land.index_of((state, biome));
-            let top = if traits.from_above(state) == FromAbove::Cover { y } else { y + 1 };
-            land.tops[cell] = top as i16;
-            // what is not known yet, or above the world, is as bright as outside
-            let sky = store.light(x, top, z, Channel::Sky).unwrap_or(if store.has_sky_light() { 15 } else { 0 });
-            land.light[cell] = store.light(x, top, z, Channel::Block).unwrap_or(0) | (sky << 4);
+            let (x, z) = (cx * 16 + (cell & 15) as i32, cz * 16 + (cell >> 4) as i32);
+            let from_above = |y| store.block(x, y, z).map(|state| traits.from_above(state));
+            let top_of = |y| if from_above(y) == Some(FromAbove::Cover) { y } else { y + 1 };
+            let light_at = |y| {
+                // what is not known yet, or above the world, is as bright as outside
+                let sky = store.light(x, y, z, Channel::Sky).unwrap_or(if store.has_sky_light() { 15 } else { 0 });
+                store.light(x, y, z, Channel::Block).unwrap_or(0) | (sky << 4)
+            };
+            let mut y = height as i32;
+            let top = top_of(y);
+            // also below snow
+            if from_above(top - 1) == Some(FromAbove::Crown) {
+                if let Some((low, below)) = below_crown(top - 1, from_above) {
+                    let height = (top - low).min(255) as u8;
+                    land.crowns.push(Crown { state: store.block(x, y, z)?, top: top as i16, cell: cell as u8, height, light: light_at(top) });
+                    y = below;
+                }
+            }
+            land.cells[cell] = land.index_of((store.block(x, y, z)?, store.biome(x, y, z)?));
+            land.tops[cell] = top_of(y) as i16;
+            land.light[cell] = light_at(top_of(y));
         }
+        land.crowns.shrink_to_fit();
         Some(land)
     }
 
@@ -57,7 +113,7 @@ impl ChunkLand {
     }
 
     fn memory_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.palette.capacity() * std::mem::size_of::<(u16, u16)>()
+        std::mem::size_of::<Self>() + self.palette.capacity() * std::mem::size_of::<(u16, u16)>() + self.crowns.capacity() * std::mem::size_of::<Crown>()
     }
 }
 
@@ -70,6 +126,12 @@ pub struct LandBatch {
     pub biomes: Vec<u16>,
     pub tops: Vec<i16>,
     pub light: Vec<u8>,
+    pub crown_states: Vec<u16>,
+    /// `NO_BLOCK` where there is no crown.
+    pub crown_tops: Vec<i16>,
+    /// World y of the lower side.
+    pub crown_lows: Vec<i16>,
+    pub crown_light: Vec<u8>,
 }
 
 impl LandBatch {
@@ -82,6 +144,18 @@ impl LandBatch {
         }
         self.tops.extend(land.tops);
         self.light.extend(land.light);
+        let first = self.crown_tops.len();
+        self.crown_states.resize(first + LAND_CELLS, 0);
+        self.crown_tops.resize(first + LAND_CELLS, NO_BLOCK);
+        self.crown_lows.resize(first + LAND_CELLS, NO_BLOCK);
+        self.crown_light.resize(first + LAND_CELLS, 0);
+        for crown in &land.crowns {
+            let at = first + crown.cell as usize;
+            self.crown_states[at] = crown.state;
+            self.crown_tops[at] = crown.top;
+            self.crown_lows[at] = crown.top - crown.height as i16;
+            self.crown_light[at] = crown.light;
+        }
     }
 }
 
@@ -200,11 +274,34 @@ impl Land {
 mod tests {
     use super::*;
 
+    /// From the top down: L leaves, W wood, anything else is air. Returns how many blocks are above the lower side of the crown and
+    /// above the next block below it.
+    fn split(column: &str) -> Option<(i32, i32)> {
+        let from_above = |y: i32| {
+            column.chars().nth(-y as usize).map(|block| match block {
+                'L' => FromAbove::Crown,
+                'W' => FromAbove::Block,
+                _ => FromAbove::Nothing,
+            })
+        };
+        below_crown(0, from_above).map(|(low, below)| (1 - low, -below))
+    }
+
+    #[test]
+    fn a_crown_ends_where_the_trunk_or_the_air_begins() {
+        assert_eq!(split("LL...WWWWWWWWW"), Some((2, 5)), "leaves over the ground");
+        assert_eq!(split("LLWWWWWWWWWWWW"), Some((2, 2)), "a trunk");
+        assert_eq!(split("L..L.L...WWWWWWWWW"), Some((6, 9)), "the rings of a spruce");
+        assert_eq!(split("LLWW...WWWWWWWWW"), Some((4, 7)), "a branch");
+        assert_eq!(split("LL...LLWWWWWWWWW"), Some((2, 5)), "a bush below a tree");
+        assert_eq!(split("LL...."), None, "nothing below");
+    }
+
     #[test]
     fn the_farthest_land_is_forgotten_when_there_is_too_much() {
         let mut land = Land::default();
         for cx in 0..81 {
-            land.known.insert((cx, 0), ChunkLand { palette: vec![(1, 1)], cells: [0; LAND_CELLS], tops: [64; LAND_CELLS], light: [0xf0; LAND_CELLS] });
+            land.known.insert((cx, 0), ChunkLand { palette: vec![(1, 1)], cells: [0; LAND_CELLS], tops: [64; LAND_CELLS], light: [0xf0; LAND_CELLS], crowns: Vec::new() });
         }
         assert_eq!(land.request((0..82).map(|cx| (cx, 0))), [(81, 0)]);
         let distance = |(cx, _): ColumnKey| (cx as i64 - 40).pow(2);

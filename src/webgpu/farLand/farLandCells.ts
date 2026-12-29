@@ -1,20 +1,25 @@
 /**
- * The data of the far land: one cell per block column, and the coarser copies for farther away.
+ * The data of the far land: one cell per block column, and the coarser copies for farther away. On top of a cell there can be a second
+ * one that does not reach down to it: the crown of a tree.
  *
- * A column of 16x16 cells comes from the source as two words per cell, at `(x + z * 16) * 2`:
+ * A chunk comes from the source as 16x16 cells and then their 16x16 crowns, two words each, at `(x + z * 16) * 2`:
  *
  *   word 0: r | g << 8 | b << 16 | light << 24   (colour as displayed, already tinted; light: block low half, sky high half)
  *   word 1: (top + 4096) | flags << 13           (top: y of the highest block + 1; flag bit 0: water)
  *
- * Both words 0: there is no block in this column (void). On the GPU the free upper half of word 1 holds how far the lowest part of a
- * cell is below its top, which is 0 for single blocks: next to a finer level a wall has to reach down to there.
+ * Both words 0: there is no block in this column (void), or no crown. The upper half of word 1 is how far something is below the top: of a
+ * crown its lower side; of a cell the lowest part, which only coarse ones have (0 from the source): next to a finer level a wall has to
+ * reach down to there.
  */
 
 /** 1, 2 and 4 blocks per cell. */
 export const FAR_LAND_LEVELS = 3
+/** The levels that have crowns: up to 512 blocks. In the coarsest one trees are solid, the gap below them is too small to see there. */
+export const CROWN_LEVELS = FAR_LAND_LEVELS - 1
 export const WORDS_PER_CELL = 2
-/** Words of a 16x16 column as the source gives it. */
-export const COLUMN_WORDS = 16 * 16 * WORDS_PER_CELL
+const LAYER_WORDS = 16 * 16 * WORDS_PER_CELL
+/** Words of a chunk as the source gives it: cells and crowns. */
+export const COLUMN_WORDS = LAYER_WORDS * 2
 
 export const TOP_BIAS = 4096
 export const TOP_MASK = 0x1f_ff
@@ -82,9 +87,43 @@ export function halveCells(source: Uint32Array, side: number, out: Uint32Array):
   }
 }
 
+/** Colours and light halfway between two words 0. */
+const meanOfWords = (a: number, b: number): number => ((a & b) + (((a ^ b) & 0xee_fe_fe_fe) >>> 1)) >>> 0
+
+/**
+ * Coarser cells below crowns: where one of the four has a trunk the coarse one is a trunk as well, or else the crown would hang in the air.
+ * It is twice as wide as the real one, so its colour is half that of the ground: birches would be white dots. `cells` have been halved already.
+ */
+function keepTrunks(source: Uint32Array, sourceCrowns: Uint32Array, side: number, cells: Uint32Array, crowns: Uint32Array): void {
+  const half = side / 2
+  for (let at = 0; at < source.length; at += WORDS_PER_CELL) {
+    const crown = sourceCrowns[at + 1]!
+    const word1 = source[at + 1]!
+    if (crown === 0 || cellTop(word1) < cellLow(crown)) continue
+    const cell = at / WORDS_PER_CELL
+    const target = ((cell >> 1) % half) + (Math.floor(cell / side) >> 1) * half
+    if (crowns[target * WORDS_PER_CELL + 1] === 0) continue
+    const low = cellLow(cells[target * WORDS_PER_CELL + 1]!)
+    const top = cellTop(word1)
+    cells[target * WORDS_PER_CELL] = meanOfWords(cells[target * WORDS_PER_CELL]!, source[at]!)
+    cells[target * WORDS_PER_CELL + 1] = ((word1 & 0xff_ff) | (Math.max(top - low, 0) << DROP_SHIFT)) >>> 0
+  }
+}
+
+/** Trees as solid columns: the crown reaches down to the ground. */
+function mergeCrowns(cells: Uint32Array, crowns: Uint32Array, out: Uint32Array): void {
+  for (let at = 0; at < cells.length; at += WORDS_PER_CELL) {
+    const crown = crowns[at + 1]!
+    out[at] = crown === 0 ? cells[at]! : crowns[at]!
+    out[at + 1] = crown === 0 ? cells[at + 1]! : ((crown & 0xff_ff) | ((cellTop(crown) - cellLow(cells[at + 1]!)) << DROP_SHIFT)) >>> 0
+  }
+}
+
 /** The cells of one chunk for every level; reused for the next one. */
 export class ColumnLevels {
   readonly words = Array.from({ length: FAR_LAND_LEVELS }, (_, level) => new Uint32Array((16 >> level) ** 2 * WORDS_PER_CELL))
+  readonly crowns = this.words.slice(0, CROWN_LEVELS).map(words => new Uint32Array(words.length))
+  private readonly merged = new Uint32Array(this.crowns.at(-1)!.length)
   maxTop = 0
   /** Of all cells with land, the lowest height in them. */
   minLow = 0
@@ -92,9 +131,11 @@ export class ColumnLevels {
   fill(cells: Uint32Array): void {
     if (cells.length !== COLUMN_WORDS) throw new Error(`far land: a column has ${COLUMN_WORDS} words, got ${cells.length}`)
     const [full] = this.words as [Uint32Array]
+    const [crowns] = this.crowns as [Uint32Array]
     this.maxTop = -TOP_BIAS
     this.minLow = TOP_BIAS
-    for (let i = 0; i < COLUMN_WORDS; i += WORDS_PER_CELL) {
+    crowns.set(cells.subarray(LAYER_WORDS))
+    for (let i = 0; i < LAYER_WORDS; i += WORDS_PER_CELL) {
       // the upper half is ours
       const word1 = cells[i + 1]! & 0xff_ff
       full[i] = cells[i]!
@@ -102,9 +143,21 @@ export class ColumnLevels {
       if (word1 !== 0) {
         const top = cellTop(word1)
         this.maxTop = Math.max(this.maxTop, top)
-        this.minLow = Math.min(this.minLow, top - (word1 >>> DROP_SHIFT))
+        this.minLow = Math.min(this.minLow, top)
+      }
+      if (crowns[i + 1] !== 0) this.maxTop = Math.max(this.maxTop, cellTop(crowns[i + 1]!))
+    }
+    for (let level = 1; level < FAR_LAND_LEVELS; level++) {
+      const side = 16 >> (level - 1)
+      const [finer, finerCrowns, words] = [this.words[level - 1]!, this.crowns[level - 1]!, this.words[level]!]
+      if (level < CROWN_LEVELS) {
+        halveCells(finer, side, words)
+        halveCells(finerCrowns, side, this.crowns[level]!)
+        keepTrunks(finer, finerCrowns, side, words, this.crowns[level]!)
+      } else {
+        mergeCrowns(finer, finerCrowns, this.merged)
+        halveCells(this.merged, side, words)
       }
     }
-    for (let level = 1; level < FAR_LAND_LEVELS; level++) halveCells(this.words[level - 1]!, 16 >> (level - 1), this.words[level]!)
   }
 }

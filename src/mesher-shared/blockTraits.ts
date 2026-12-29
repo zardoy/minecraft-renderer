@@ -19,7 +19,9 @@ export const BlockTrait = {
   /** From far above only what is below it counts: air, plants, torches. */
   lookThrough: 64,
   /** From far above it gives the block below another colour, but no height: a layer of snow, a carpet. */
-  cover: 128
+  cover: 128,
+  /** Both bits: leaves and the caps of huge mushrooms. From far away they are drawn above the ground, not down to it. */
+  crown: 64 | 128
 } as const
 
 type Block = import('prismarine-block').Block
@@ -74,6 +76,12 @@ const isLookedThrough = (block: Block, name: string): boolean => {
   return String(block.getProperties().waterlogged) !== 'true'
 }
 
+const fromAbove = (block: Block, name: string): number => {
+  if (/_leaves$|mushroom_block$|wart_block$|^shroomlight$/.test(name)) return BlockTrait.crown
+  if (/^snow$|carpet$|^lily_pad$/.test(name)) return BlockTrait.cover
+  return isLookedThrough(block, name) ? BlockTrait.lookThrough : 0
+}
+
 export const traitsOf = (block: Block, name: string): number => {
   const [box, more] = (block.shapes as number[][] | undefined) ?? []
   const fullCube = box !== undefined && more === undefined && box.every((value, index) => value === (index < 3 ? 0 : 1))
@@ -87,7 +95,7 @@ export const traitsOf = (block: Block, name: string): number => {
     (/glass|ice/.test(name) ? BlockTrait.joinsItsLike : 0) |
     (isWall && !transparent ? BlockTrait.occluding : 0) |
     (fullCube ? BlockTrait.fullCube : 0) |
-    (/^snow$|carpet$|^lily_pad$/.test(name) ? BlockTrait.cover : isLookedThrough(block, name) ? BlockTrait.lookThrough : 0)
+    fromAbove(block, name)
   )
 }
 

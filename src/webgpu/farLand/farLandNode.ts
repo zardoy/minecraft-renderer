@@ -2,8 +2,9 @@
  * The far land on the GPU: finds the faces of the picked tiles that can be seen (compute) and draws them.
  *
  * Nothing is stored per face. A column is a box, of which at most three faces can be seen: the top from above, and one side per axis,
- * where the next column towards the camera is lower. The cull writes those into the visible list, one integer per face:
- * `tile << 11 | cell << 3 | face`, `tile` being the place in `FarLandTiles.records` and `face` numbered as for the blocks.
+ * where the next column towards the camera is lower. The crown of a tree is a second box that hangs above it, seen from above or from
+ * below. The cull writes the faces into the visible list, one integer each: `tile << 12 | cell << 4 | crown << 3 | face`, `tile` being the
+ * place in `FarLandTiles.records` and `face` numbered as for the blocks.
  */
 
 import * as THREE from 'three/webgpu'
@@ -29,6 +30,7 @@ import {
   smoothstep,
   uint,
   uniform,
+  uvec2,
   vec2,
   vec3,
   vec4,
@@ -44,8 +46,8 @@ import { colorGrade } from '../shaders/blockEffectsNode'
 import { applyLightmapTsl, sideShadingTsl, type CubeBlockUniforms } from '../shaders/cubeBlockNode'
 import { fogDistanceTsl } from '../shaders/fogNode'
 import { node, storageTyped, workgroupArrayTyped } from '../shaders/tslCompat'
-import { DROP_SHIFT, TOP_BIAS, TOP_MASK, WATER_BIT } from './farLandCells'
-import { Beyond, MAX_TILES, RING_TILES, TILES_PER_LEVEL, TILE_CELLS, TOTAL_CELLS, VOID_WALL } from './farLandTiles'
+import { CROWN_LEVELS, DROP_SHIFT, TOP_BIAS, TOP_MASK, WATER_BIT } from './farLandCells'
+import { Beyond, MAX_TILES, RING_TILES, TILES_PER_LEVEL, TILE_CELLS, TOTAL_CELLS, TOTAL_CROWNS, VOID_WALL } from './farLandTiles'
 
 /** How far the surface of water is below the top of its block. */
 const WATER_DROP = 1 - 8 / 9
@@ -59,15 +61,37 @@ const GRAIN = { pixel: 0.1, spot: 0.07, cell: 0.04 }
 /** Water has less of it. */
 const WATER_GRAIN = 0.35
 
-const FACE = { up: 0, east: 2, west: 3, south: 4, north: 5 }
+/**
+ * Walls next to real chunks go down to the bottom of the world and are seen through caves that end there: from the first to the second
+ * depth (blocks) they turn into stone in the dark.
+ */
+const UNDERGROUND = { from: 4, to: 14, light: 0.3 }
+
+const FACE = { up: 0, down: 1, east: 2, west: 3, south: 4, north: 5 }
+
+/** Where the parts of an entry of the visible list begin. */
+const CROWN_BIT = 3
+const CELL_SHIFT = 4
+const TILE_SHIFT = 12
 
 export type FarLandResources = {
   /** uvec2 per cell, see `farLandCells.ts`. */
   cells: THREE.StorageBufferAttribute
+  /** The same for the crowns above them, without those of the coarsest level. */
+  crowns: THREE.StorageBufferAttribute
   /** ivec4 x 2 per tile, see `TILE_RECORD`. */
   tiles: THREE.StorageBufferAttribute
   visible: THREE.StorageBufferAttribute
 }
+
+/** The buffers every shader here reads. Made once per shader: each `storage` node takes one of the few bindings a shader has (8 on phones). */
+type Land = { cells: any; crowns: any; tiles: any }
+
+const landOf = (res: FarLandResources): Land => ({
+  cells: storageTyped(res.cells, 'uvec2', TOTAL_CELLS).toReadOnly(),
+  crowns: storageTyped(res.crowns, 'uvec2', TOTAL_CROWNS).toReadOnly(),
+  tiles: storageTyped(res.tiles, 'ivec4', MAX_TILES * 2).toReadOnly()
+})
 
 export type FarLandUniforms = ReturnType<typeof createFarLandUniforms>
 
@@ -78,8 +102,7 @@ export const createFarLandUniforms = () => ({
 
 type Tile = { x: any; z: any; level: any; maxTop: any; mask: any; edges: any; low: any }
 
-function readTile(res: FarLandResources, index: any): Tile {
-  const tiles = storageTyped(res.tiles, 'ivec4', MAX_TILES * 2).toReadOnly()
+function readTile({ tiles }: Land, index: any): Tile {
   const a = tiles.element(index.mul(uint(2))).toVar()
   const b = tiles.element(index.mul(uint(2)).add(uint(1))).toVar()
   return { x: a.x, z: a.y, level: uint(a.z).toVar(), maxTop: a.w, mask: uint(b.x), edges: uint(b.y), low: b.z }
@@ -99,9 +122,8 @@ function cellPlace(cell: any, level: any): { x: any; z: any } {
   }
 }
 
-/** The other way round, and which of the tile's chunks it is in. `tileX`, `tileZ`: any tile of the level, `x`, `z`: 0..15 in it. */
-function readCell(res: FarLandResources, level: any, tileX: any, tileZ: any, x: any, z: any): any {
-  const cells = storageTyped(res.cells, 'uvec2', TOTAL_CELLS).toReadOnly()
+/** The other way round: where a cell is in the buffers. `tileX`, `tileZ`: any tile of the level, `x`, `z`: 0..15 in it. */
+function cellIndex(level: any, tileX: any, tileZ: any, x: any, z: any): any {
   const wrap = int(RING_TILES - 1)
   const slot = level
     .mul(uint(TILES_PER_LEVEL))
@@ -110,12 +132,21 @@ function readCell(res: FarLandResources, level: any, tileX: any, tileZ: any, x: 
   const bits = node(uint(4).sub(level)).toVar()
   const inside = node(uint(1)).shiftLeft(bits).sub(uint(1))
   const inChunk = node(z.bitAnd(inside)).shiftLeft(bits).bitOr(x.bitAnd(inside))
-  return cells.element(
-    slot
-      .mul(uint(TILE_CELLS))
-      .add(chunkInTile(level, x, z).shiftLeft(bits.mul(uint(2))))
-      .add(inChunk)
-  )
+  return slot
+    .mul(uint(TILE_CELLS))
+    .add(chunkInTile(level, x, z).shiftLeft(bits.mul(uint(2))))
+    .add(inChunk)
+}
+
+const readCell = ({ cells }: Land, index: any): any => cells.element(index)
+
+/** The crown above a cell, zeros where there is none. */
+function readCrown({ crowns }: Land, level: any, index: any): any {
+  const crown = uvec2(0, 0).toVar()
+  If(level.lessThan(uint(CROWN_LEVELS)), () => {
+    crown.assign(crowns.element(index))
+  })
+  return crown
 }
 
 const chunkInTile = (level: any, x: any, z: any): any => {
@@ -127,8 +158,11 @@ const chunkInTile = (level: any, x: any, z: any): any => {
 const surfaceOf = (cell: any): any =>
   float(int(cell.y.bitAnd(uint(TOP_MASK))).sub(int(TOP_BIAS))).sub(float(cell.y.shiftRight(uint(WATER_BIT)).bitAnd(uint(1))).mul(WATER_DROP))
 
-/** World y down to where the side `face` of a cell can be seen. At or above `surface`: not at all. */
-function sideBottom(res: FarLandResources, tile: Tile, x: any, z: any, face: any, surface: any, u: FarLandUniforms): any {
+/** World y of the lower side of a crown, or of the lowest part of a coarse cell. */
+const lowOf = (cell: any): any => surfaceOf(cell).sub(float(cell.y.shiftRight(uint(DROP_SHIFT))))
+
+/** What the side `face` of a cell stands against: `Beyond`, and where that cell is. */
+function nextTo(tile: Tile, x: any, z: any, face: any): { beyond: any; index: any } {
   const eastWest = face.lessThan(uint(FACE.south)).toVar()
   const step = select(face.equal(uint(FACE.east)).or(face.equal(uint(FACE.south))), int(1), int(-1)).toVar()
   const nx = int(x)
@@ -142,21 +176,47 @@ function sideBottom(res: FarLandResources, tile: Tile, x: any, z: any, face: any
   const inside = nx.equal(int(wrappedX)).and(nz.equal(int(wrappedZ)))
   const along = node(select(eastWest, z, x)).shiftRight(uint(4).sub(tile.level))
   const edge = tile.edges.shiftRight(face.sub(uint(FACE.east)).mul(uint(4)).add(along).mul(uint(2))).bitAnd(uint(3))
-  const beyond = node(select(inside, tile.mask.shiftRight(chunkInTile(tile.level, wrappedX, wrappedZ)).bitAnd(uint(1)), edge)).toVar()
+  return {
+    beyond: node(select(inside, tile.mask.shiftRight(chunkInTile(tile.level, wrappedX, wrappedZ)).bitAnd(uint(1)), edge)).toVar(),
+    index: node(cellIndex(tile.level, tile.x.add(nx.shiftRight(int(4))), tile.z.add(nz.shiftRight(int(4))), wrappedX, wrappedZ)).toVar()
+  }
+}
 
+/** World y down to where the side `face` of a cell can be seen. At or above `surface`: not at all. */
+function sideBottom(land: Land, tile: Tile, x: any, z: any, face: any, surface: any, u: FarLandUniforms): any {
+  const { beyond, index } = nextTo(tile, x, z, face)
   const bottom = float(u.worldMinY).toVar()
   If(beyond.notEqual(uint(Beyond.open)), () => {
-    const next = readCell(res, tile.level, tile.x.add(nx.shiftRight(int(4))), tile.z.add(nz.shiftRight(int(4))), wrappedX, wrappedZ).toVar()
-    const top = surfaceOf(next)
-    const low = top.sub(float(next.y.shiftRight(uint(DROP_SHIFT))))
-    const height = select(beyond.equal(uint(Beyond.finer)), low, top)
+    const next = readCell(land, index).toVar()
+    const height = select(beyond.equal(uint(Beyond.finer)), lowOf(next), surfaceOf(next))
     bottom.assign(node(max)(bottom, select(next.y.equal(uint(0)), surface.sub(VOID_WALL), height)))
   })
   return bottom
 }
 
-/** Whether the column at `x`, `z` (-1..16 in the tile) is higher than `surface`. Not known, so no, across a corner of the tile. */
-function isHigher(res: FarLandResources, tile: Tile, x: any, z: any, surface: any): any {
+/** The same for a crown, whose lower side is at `low`. Next to finer cells it is seen as a whole. */
+function crownSideBottom(land: Land, tile: Tile, x: any, z: any, face: any, low: any): any {
+  const { beyond, index } = nextTo(tile, x, z, face)
+  const bottom = float(low).toVar()
+  If(beyond.equal(uint(Beyond.same)), () => {
+    const next = readCell(land, index).toVar()
+    If(next.y.notEqual(uint(0)), () => {
+      bottom.assign(node(max)(bottom, surfaceOf(next)))
+    })
+    const crown = readCrown(land, tile.level, index)
+    // hidden from its lower side up, or else the part below the next crown can be seen
+    If(crown.y.notEqual(uint(0)).and(lowOf(crown).lessThanEqual(bottom)), () => {
+      bottom.assign(node(max)(bottom, surfaceOf(crown)))
+    })
+  })
+  return bottom
+}
+
+/**
+ * Whether the column at `x`, `z` (-1..16 in the tile) is higher than `surface`. Not known, so no, across a corner of the tile. Crowns
+ * count only for other crowns: they do not stand on the ground.
+ */
+function isHigher(land: Land, tile: Tile, x: any, z: any, surface: any, isCrown: any): any {
   const tileX = node(x.shiftRight(int(4))).toVar()
   const tileZ = node(z.shiftRight(int(4))).toVar()
   const wrappedX = uint(x.bitAnd(int(15))).toVar()
@@ -168,9 +228,21 @@ function isHigher(res: FarLandResources, tile: Tile, x: any, z: any, surface: an
   const known = node(select(inside, tile.mask.shiftRight(chunkInTile(tile.level, wrappedX, wrappedZ)).bitAnd(uint(1)), edge))
     .notEqual(uint(0))
     .and(tileX.equal(int(0)).or(tileZ.equal(int(0))))
-  const next = readCell(res, tile.level, tile.x.add(tileX), tile.z.add(tileZ), wrappedX, wrappedZ)
+  const index = node(cellIndex(tile.level, tile.x.add(tileX), tile.z.add(tileZ), wrappedX, wrappedZ)).toVar()
   // half a block: water is a bit lower than its block
-  return node(select(known.and(next.y.notEqual(uint(0))).and(surfaceOf(next).greaterThan(surface.add(0.5))), float(1), float(0)))
+  const rises = (cell: any) => cell.y.notEqual(uint(0)).and(surfaceOf(cell).greaterThan(surface.add(0.5)))
+  const higher = node(rises(readCell(land, index).toVar())).toVar()
+  If(isCrown, () => {
+    higher.assign(higher.or(rises(readCrown(land, tile.level, index))))
+  })
+  return node(select(known.and(higher), float(1), float(0)))
+}
+
+/** How many of the lowest `bits` bits are set. */
+const countBits = (value: any, bits: number): any => {
+  let sum = value.bitAnd(uint(1))
+  for (let bit = 1; bit < bits; bit++) sum = sum.add(value.shiftRight(uint(bit)).bitAnd(uint(1)))
+  return sum
 }
 
 /** The corner of a tile relative to the camera's section, in blocks. */
@@ -188,18 +260,22 @@ export function createFarLandCull(
   fog: Pick<CubeBlockUniforms, 'fogEnabled' | 'fogFar'>,
   pyramid?: DepthPyramid
 ) {
+  const land = landOf(res)
   const visible = storageTyped(res.visible, 'uint', res.visible.count)
   const args = storageTyped(res.args, 'uint', ARGS_LENGTH).toAtomic()
   const planes = storageTyped(res.frustumPlanes, 'vec4', 6).toReadOnly()
   /** 1 = the tile is in sight; then where its faces go in the visible list. */
   const shared = workgroupArrayTyped('uint', 2)
-  /** Faces of each cell: bit 0 top, 1 side along x, 2 side along z; from bit 3 on how many faces the cells before it have. */
+  /**
+   * Faces of each cell: bit 0 top, 1 side along x, 2 side along z, 3 top or lower side of the crown, 4 and 5 its sides; from bit 6 on how many
+   * faces the cells before it have.
+   */
   const faces = workgroupArrayTyped('uint', TILE_CELLS)
 
   return Fn(() => {
     const tileIndex = workgroupId.x.toVar()
     const lane = localId.x.toVar()
-    const tile = readTile(res, tileIndex)
+    const tile = readTile(land, tileIndex)
     const size = int(node(uint(1)).shiftLeft(tile.level)).toVar()
     const cornerX = tileCorner(tile, 'x', cull).toVar()
     const cornerZ = tileCorner(tile, 'z', cull).toVar()
@@ -250,25 +326,53 @@ export function createFarLandCull(
     const sideX = select(cameraX.greaterThan(startX), uint(FACE.east), uint(FACE.west)).toVar()
     const sideZ = select(cameraZ.greaterThan(startZ), uint(FACE.south), uint(FACE.north)).toVar()
     const mine = uint(0).toVar()
+    const crownEnd = uint(FACE.up).toVar()
     If(shared.element(uint(0)).equal(uint(1)), () => {
-      const cell = readCell(res, tile.level, tile.x, tile.z, place.x, place.z).toVar()
+      const index = node(cellIndex(tile.level, tile.x, tile.z, place.x, place.z)).toVar()
+      const cell = readCell(land, index).toVar()
       const drawn = tile.mask.shiftRight(chunkInTile(tile.level, place.x, place.z)).bitAnd(uint(1))
       If(drawn.equal(uint(1)).and(cell.y.notEqual(uint(0))), () => {
         const surface = surfaceOf(cell).toVar()
-        If(relativeY(surface, cull).add(shift.y).lessThan(cull.cameraOffset.y), () => {
-          mine.assign(uint(1))
+        const crown = readCrown(land, tile.level, index)
+        const hasCrown = crown.y.notEqual(uint(0)).toVar()
+        const crownTop = surfaceOf(crown).toVar()
+        const crownLow = lowOf(crown).toVar()
+        const isAboveEye = (y: any) => relativeY(y, cull).add(shift.y).greaterThanEqual(cull.cameraOffset.y)
+        // a trunk ends in the crown
+        If(
+          node(isAboveEye(surface))
+            .not()
+            .and(hasCrown.not().or(surface.lessThan(crownLow))),
+          () => {
+            mine.assign(uint(1))
+          }
+        )
+        If(hasCrown, () => {
+          If(node(isAboveEye(crownTop)).not(), () => {
+            mine.assign(mine.bitOr(uint(8)))
+          }).ElseIf(isAboveEye(crownLow), () => {
+            // where the trunk is nothing can be seen of the lower side
+            If(surface.lessThan(crownLow), () => {
+              crownEnd.assign(uint(FACE.down))
+              mine.assign(mine.bitOr(uint(8)))
+            })
+          })
         })
         // over the cell itself neither side of an axis can be seen
-        If(cameraX.lessThan(startX).or(cameraX.greaterThan(startX.add(float(size)))), () => {
-          If(sideBottom(res, tile, place.x, place.z, sideX, surface, u).lessThan(surface), () => {
-            mine.assign(mine.bitOr(uint(2)))
+        const addSide = (camera: any, start: any, side: any, bit: number) => {
+          If(camera.lessThan(start).or(camera.greaterThan(start.add(float(size)))), () => {
+            If(sideBottom(land, tile, place.x, place.z, side, surface, u).lessThan(surface), () => {
+              mine.assign(mine.bitOr(uint(bit)))
+            })
+            If(hasCrown, () => {
+              If(crownSideBottom(land, tile, place.x, place.z, side, crownLow).lessThan(crownTop), () => {
+                mine.assign(mine.bitOr(uint(bit << 3)))
+              })
+            })
           })
-        })
-        If(cameraZ.lessThan(startZ).or(cameraZ.greaterThan(startZ.add(float(size)))), () => {
-          If(sideBottom(res, tile, place.x, place.z, sideZ, surface, u).lessThan(surface), () => {
-            mine.assign(mine.bitOr(uint(4)))
-          })
-        })
+        }
+        addSide(cameraX, startX, sideX, 2)
+        addSide(cameraZ, startZ, sideZ, 4)
       })
     })
     faces.element(lane).assign(mine)
@@ -278,13 +382,8 @@ export function createFarLandCull(
       const total = uint(0).toVar()
       Loop({ start: uint(0), end: uint(TILE_CELLS), type: 'uint', condition: '<' }, ({ i }: { i: any }) => {
         const bits = node(faces.element(i)).toVar()
-        faces.element(i).assign(bits.bitOr(total.shiftLeft(uint(3))))
-        total.addAssign(
-          bits
-            .bitAnd(uint(1))
-            .add(bits.shiftRight(uint(1)).bitAnd(uint(1)))
-            .add(bits.shiftRight(uint(2)))
-        )
+        faces.element(i).assign(bits.bitOr(total.shiftLeft(uint(6))))
+        total.addAssign(countBits(bits, 6))
       })
       If(total.greaterThan(uint(0)), () => {
         shared.element(uint(1)).assign(atomicAdd(args.element(uint(ARG_COUNTER)), total))
@@ -293,21 +392,24 @@ export function createFarLandCull(
     workgroupBarrier()
 
     const entry = tileIndex
-      .shiftLeft(uint(11))
-      .bitOr(lane.shiftLeft(uint(3)))
+      .shiftLeft(uint(TILE_SHIFT))
+      .bitOr(lane.shiftLeft(uint(CELL_SHIFT)))
       .toVar()
-    const top = mine.bitAnd(uint(1)).toVar()
-    const alongX = mine.shiftRight(uint(1)).bitAnd(uint(1)).toVar()
     // no counter that goes up per face: three left its additions out of the shader
-    const put = (there: any, before: any, face: any) => {
-      If(there.notEqual(uint(0)), () => {
-        const first = node(shared.element(uint(1))).add(node(faces.element(lane)).shiftRight(uint(3)))
+    const put = (bit: number, face: any) => {
+      If(mine.bitAnd(uint(1 << bit)).notEqual(uint(0)), () => {
+        const first = node(shared.element(uint(1))).add(node(faces.element(lane)).shiftRight(uint(6)))
+        const before = bit === 0 ? uint(0) : countBits(mine, bit)
         visible.element(first.add(before)).assign(entry.bitOr(face))
       })
     }
-    put(top, uint(0), uint(FACE.up))
-    put(alongX, top, sideX)
-    put(mine.shiftRight(uint(2)), top.add(alongX), sideZ)
+    const crownFace = (face: any) => face.bitOr(uint(1 << CROWN_BIT))
+    put(0, uint(FACE.up))
+    put(1, sideX)
+    put(2, sideZ)
+    put(3, crownFace(crownEnd))
+    put(4, crownFace(sideX))
+    put(5, crownFace(sideZ))
   })().computeKernel([TILE_CELLS, 1, 1])
 }
 
@@ -338,6 +440,7 @@ export function createFarLandMaterial(res: FarLandResources, u: FarLandUniforms,
   // only faces towards the camera are in the list
   material.side = THREE.DoubleSide
 
+  const land = landOf(res)
   const visible = storageTyped(res.visible, 'uint', res.visible.count).toReadOnly()
   const vColor = vec3(0).toVar('vColor').toVarying()
   const vFogDepth = float(0).toVar('vFogDepth').toVarying()
@@ -345,6 +448,9 @@ export function createFarLandMaterial(res: FarLandResources, u: FarLandUniforms,
   const vPlace = vec2(0).toVar('vPlace').toVarying()
   /** x: shading of the corners of a top, y: blocks above the foot of a wall, z: how much of the shading of walls and of the grain (less on water). */
   const vDetail = vec3(1).toVar('vDetail').toVarying()
+
+  /** Blocks below the top of a wall next to real chunks, 0 on everything else. */
+  const vDepth = float(0).toVar('vDepth').toVarying()
 
   material.vertexNode = Fn(() => {
     const listed = visible
@@ -357,41 +463,59 @@ export function createFarLandMaterial(res: FarLandResources, u: FarLandUniforms,
     const live = listed.notEqual(uint(VISIBLE_SENTINEL)).toVar()
     const entry = select(live, listed, uint(0)).toVar()
     const face = entry.bitAnd(uint(7)).toVar()
-    const tile = readTile(res, entry.shiftRight(uint(11)))
-    const place = cellPlace(
-      entry
-        .shiftRight(uint(3))
-        .bitAnd(uint(TILE_CELLS - 1))
-        .toVar(),
-      tile.level
-    )
-    const cell = readCell(res, tile.level, tile.x, tile.z, place.x, place.z).toVar()
+    const isCrown = entry
+      .bitAnd(uint(1 << CROWN_BIT))
+      .notEqual(uint(0))
+      .toVar()
+    const tile = readTile(land, entry.shiftRight(uint(TILE_SHIFT)))
+    const cellInTile = entry
+      .shiftRight(uint(CELL_SHIFT))
+      .bitAnd(uint(TILE_CELLS - 1))
+      .toVar()
+    const place = cellPlace(cellInTile, tile.level)
+    const index = node(cellIndex(tile.level, tile.x, tile.z, place.x, place.z)).toVar()
+    const cell = readCell(land, index).toVar()
+    If(isCrown, () => {
+      cell.assign(readCrown(land, tile.level, index))
+    })
     const surface = surfaceOf(cell).toVar()
 
     const corner = uint(vertexIndex).bitAnd(uint(3)).toVar()
     const first = int(corner.bitAnd(uint(1))).toVar()
     const second = int(corner.shiftRight(uint(1))).toVar()
     const isTop = face.equal(uint(FACE.up)).toVar()
+    const isFlat = isTop.or(face.equal(uint(FACE.down))).toVar()
     const eastWest = face.equal(uint(FACE.east)).or(face.equal(uint(FACE.west)))
     const far = select(face.equal(uint(FACE.east)).or(face.equal(uint(FACE.south))), int(1), int(0)).toVar()
     // which edge of the cell, 0 or 1. Whole blocks until the end: corners that touch are the same point
-    const edgeX = select(isTop, first, select(eastWest, far, first))
-    const edgeZ = select(isTop, second, select(eastWest, first, far))
+    const edgeX = select(isFlat, first, select(eastWest, far, first))
+    const edgeZ = select(isFlat, second, select(eastWest, first, far))
     const size = int(node(uint(1)).shiftLeft(tile.level)).toVar()
     const x = tileCorner(tile, 'x', block).add(int(place.x).add(edgeX).mul(size))
     const z = tileCorner(tile, 'z', block).add(int(place.z).add(edgeZ).mul(size))
-    const y = surface.toVar()
+    const y = node(select(face.equal(uint(FACE.down)), lowOf(cell), surface)).toVar()
     const distance = length(vec2(float(x), float(z)).add(node(block.originDelta).xz).sub(node(block.cameraOriginFrac).xz)).toVar()
     const near = float(1)
       .sub(smoothstep(CORNERS_UNTIL * 0.7, CORNERS_UNTIL, distance))
       .toVar()
     const wall = float(1).toVar()
+    const depth = float(0).toVar()
     // the upper corners need the foot only for the shading there
-    If(isTop.not().and(second.equal(int(0)).or(near.greaterThan(0))), () => {
-      const bottom = node(sideBottom(res, tile, place.x, place.z, face, surface, u)).toVar()
-      wall.assign(select(second.equal(int(0)), float(0), surface.sub(bottom)))
+    If(isFlat.not().and(second.equal(int(0)).or(near.greaterThan(0))), () => {
+      const bottom = float(0).toVar()
+      /** 1 where the wall ends in the air: no foot. */
+      const hangs = float(0).toVar()
+      If(isCrown, () => {
+        const low = lowOf(cell).toVar()
+        bottom.assign(crownSideBottom(land, tile, place.x, place.z, face, low))
+        hangs.assign(select(bottom.greaterThan(low), float(0), float(1)))
+      }).Else(() => {
+        bottom.assign(sideBottom(land, tile, place.x, place.z, face, surface, u))
+      })
+      wall.assign(node(select(second.equal(int(0)), float(0), surface.sub(bottom))).add(hangs))
       If(second.equal(int(0)), () => {
         y.assign(bottom)
+        depth.assign(select(bottom.equal(u.worldMinY), surface.sub(bottom), float(0)))
       })
     })
     // from 1 on there is no shading
@@ -422,9 +546,9 @@ export function createFarLandMaterial(res: FarLandResources, u: FarLandUniforms,
         const nextZ = int(place.z)
           .add(second.mul(int(2)).sub(int(1)))
           .toVar()
-        const sideA = isHigher(res, tile, nextX, int(place.z), surface).toVar()
-        const sideB = isHigher(res, tile, int(place.x), nextZ, surface).toVar()
-        const across = isHigher(res, tile, nextX, nextZ, surface).toVar()
+        const sideA = isHigher(land, tile, nextX, int(place.z), surface, isCrown).toVar()
+        const sideB = isHigher(land, tile, int(place.x), nextZ, surface, isCrown).toVar()
+        const across = isHigher(land, tile, nextX, nextZ, surface, isCrown).toVar()
         // 0..3 as the mesher counts it for a block
         const open = select(sideA.add(sideB).greaterThan(1.5), float(0), float(3).sub(sideA).sub(sideB).sub(across))
         corners.assign(cornerShade(open, block))
@@ -432,11 +556,11 @@ export function createFarLandMaterial(res: FarLandResources, u: FarLandUniforms,
     )
     vDetail.assign(vec3(mix(float(1), corners, near), wall, mix(float(1), float(WATER_GRAIN), water)))
     // sides: along the wall and up
-    vPlace.assign(select(isTop, vec2(float(x), float(z)), vec2(select(eastWest, float(z), float(x)), relativeY(y, block))))
+    vPlace.assign(select(isFlat, vec2(float(x), float(z)), vec2(select(eastWest, float(z), float(x)), relativeY(y, block))))
     const cellId = uint(tile.x)
       .mul(uint(73856093))
       .bitXor(uint(tile.z).mul(uint(19349663)))
-      .bitXor(entry.shiftRight(uint(3)).bitAnd(uint(TILE_CELLS - 1)))
+      .bitXor(cellInTile)
     color.mulAssign(
       node(hash(cellId))
         .sub(0.5)
@@ -446,6 +570,7 @@ export function createFarLandMaterial(res: FarLandResources, u: FarLandUniforms,
     )
     const lit = color.mul(sideShadingTsl(int(face), block.shadingTheme, block.cardinalLight)).mul(light)
     vColor.assign(effects.switches.colorGrading ? colorGrade(lit, effects.uniforms) : lit)
+    vDepth.assign(depth)
     vFogDepth.assign(fogDistanceTsl(relativePos, block.fogNear))
 
     const clip = node(cameraProjectionMatrix.mul(modelViewMatrix.mul(vec4(relativePos, 1)))).toVar()
@@ -464,7 +589,13 @@ export function createFarLandMaterial(res: FarLandResources, u: FarLandUniforms,
     const shade = node(vDetail)
       .x.mul(mix(float(1), foot, node(vDetail).z))
       .mul(node(grain).mul(node(vDetail).z).add(1))
-    const out = vec4(node(vColor).mul(shade), 1).toVar()
+    const stone = vec3(
+      node(vColor)
+        .dot(vec3(0.3, 0.59, 0.11))
+        .mul(UNDERGROUND.light)
+    )
+    const color = mix(vColor, stone, smoothstep(UNDERGROUND.from, UNDERGROUND.to, vDepth))
+    const out = vec4(node(color).mul(shade), 1).toVar()
     If(block.fogEnabled.greaterThan(0.5), () => {
       out.rgb.assign(mix(out.rgb, block.fogColor, smoothstep(block.fogNear, block.fogFar, vFogDepth)))
     })
