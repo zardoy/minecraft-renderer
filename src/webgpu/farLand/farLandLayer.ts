@@ -1,6 +1,6 @@
 /**
- * Land beyond the render distance, as coloured columns. Off by default (`farLandDistance`), and never in the Nether: there the top of
- * a column is the bedrock roof.
+ * Land beyond the render distance, as coloured columns, up to `farLandDistance` chunks away. Never in the Nether: there the top of a
+ * column is the bedrock roof.
  *
  * The land itself comes from a `FarLandSource`; nothing here keeps a copy of it (the cells live on the GPU, `FarLandTiles` knows which
  * are there). This class connects the source with the world renderer: it hides far chunks whose real blocks are on screen, and tells

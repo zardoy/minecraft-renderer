@@ -35,7 +35,7 @@ export const defaultWorldRendererConfig = {
    * WebGPU: chunks up to which land beyond the render distance is drawn as coloured columns (at most 62), 0 = off. Needs a source of
    * that land, see `FarLandLayer`; not in the Nether.
    */
-  farLandDistance: 0,
+  farLandDistance: 32,
 
   // Performance settings
   /** Render full 1×1 cubes through the instanced shader path (requires WebGL2). */
