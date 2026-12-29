@@ -80,7 +80,7 @@ export function blockOfQuad(corners: any[]): any {
 export class RevealLook {
   /** xyz: place in the section, w: how much is there, already with the wave in it. */
   private readonly place = vec4(0, 0, 0, 1).toVar('vReveal').toVarying()
-  /** xy: sides of the quad, z: random per block, w: random per section (`scan`: how far through the column). */
+  /** xy: sides of the quad, z: random per block, w: how far through the column, away from the camera. */
   private readonly quad = vec4(0).toVar('vRevealQuad').toVarying()
 
   constructor(
@@ -113,7 +113,7 @@ export class RevealLook {
     // these two run through the column on their own
     const onItsOwn = this.reveal === 'fade' || this.reveal === 'scan'
     this.place.assign(vec4(place, onItsOwn ? there : t))
-    this.quad.assign(vec4(side, perBlock, this.reveal === 'scan' ? alongView : random(sectionPart)))
+    this.quad.assign(vec4(side, perBlock, alongView))
 
     if (this.reveal === 'rise') {
       return vec3(0, node(easeOutBack(t)).sub(1).mul(22), 0)
@@ -150,7 +150,7 @@ export class RevealLook {
     }
   }
 
-  /** Triangle edges as thin glowing lines with light running along them, then the blocks fade in under them, all at the same pace. */
+  /** Triangle edges as thin glowing lines, then the blocks fade in under them, all at the same pace. */
   private matrix(color: any, fog: any, opacity: any): any {
     const t = this.place.w
     const { now } = this
@@ -174,15 +174,13 @@ export class RevealLook {
     // quads of a few pixels are all line: as bright as thin lines would be on average
     wire.mulAssign(clamp(float(1.1).sub(node(max(perPixel.x, perPixel.y)).mul(2.6)), 0.12, 1))
 
-    // light running through the grid (the period fits into a section, so it goes on in the next one)
-    const run = fract(this.place.x.add(this.place.y.mul(2)).add(this.place.z).div(16).sub(now.mul(1.1)))
-    const head = node(pow(run, 9)).toVar()
-    const pulse = node(sin(now.mul(5).add(this.quad.w.mul(6.28))))
+    // everything brightens and dims together
+    const pulse = node(sin(now.mul(5)))
       .mul(0.12)
-      .add(0.5)
+      .add(0.55)
     const linesLeft = float(1).sub(smoothstep(0.6, 1, t))
     const glow = wire
-      .mul(pulse.add(head.mul(1.3)))
+      .mul(pulse)
       .mul(linesLeft)
       .mul(this.lineStrength)
       // nothing before its time
@@ -190,7 +188,7 @@ export class RevealLook {
       .mul(float(1).sub(node(fog).mul(0.6)))
       .toVar()
 
-    const lineColor = node(mix(vec3(...CYAN), vec3(0.75, 1, 1), clamp(head.mul(wire), 0, 1))).mul(glow)
+    const lineColor = node(vec3(...CYAN)).mul(glow)
     // covers a little of what is behind: many layers of lines stay a picture instead of adding up to plain cyan
     const lineAlpha = clamp(glow.mul(0.85), 0, 1)
     if (this.part === 'lines') {

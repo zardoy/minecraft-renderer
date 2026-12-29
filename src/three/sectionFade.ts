@@ -21,7 +21,7 @@ export abstract class SectionFadeTimes {
   /**
    * Start time per column ("x,z" in blocks): a column is revealed at once, so every section takes its column's start. A section that
    * gets its first mesh after the column was revealed joins in sync. If the column is already done it fades on its own
-   * (`lateSectionsFadeAlone`, the plain dissolve), or shows fully: with the futuristic look a late section would show only edges
+   * (`lateSectionsFadeAlone`, the plain dissolve), or shows fully: with the other looks a late section would show only lines
    * under a finished one (blocks standing on air).
    */
   private readonly columnStart = new Map<string, number>()

@@ -7,11 +7,14 @@
  * 16 blocks and fades fully from 32 (terrain.vsh), but there chunks near the player already exist; here late chunks (generated or
  * meshed after the ones around them) are often revealed close to the camera and popped in without any fade.
  *
- * The futuristic reveal is the same timing with another look: cyan block edges first, then the blocks fade in.
+ * The matrix reveal is the same timing with another look: every triangle side as a thin cyan line, seen through the ground, then the
+ * blocks fade in under them. The lines are a second draw of the fading sections (`SectionFadePass`). The WebGPU side is
+ * `webgpu/shaders/sectionFadeNode.ts`, keep the numbers the same.
  *
  * The start times live in a small ring texture (see sectionFade.ts): one float per section, 4 sections per RGBA texel
  * along x. A section is addressed by its world section coordinates: x and z modulo SECTION_FADE_RING, y from the lowest
- * section of the world. Defines: SECTION_FADE (on), SECTION_FADE_SCIFI (futuristic look).
+ * section of the world. Defines: SECTION_FADE (on), SECTION_FADE_MATRIX (that look) with
+ * SECTION_FADE_SET_ALPHA (its blocks), SECTION_FADE_LINES (its lines) or SECTION_FADE_MUL_ALPHA (both, for water and glass).
  */
 
 /** sections along x and z kept in the texture (render distance up to 31 chunks fits) */
@@ -31,9 +34,15 @@ uniform int u_sectionFadeMinY;
 uniform ivec3 u_sectionFadeOriginSection;
 uniform vec3 u_sectionFadeOriginRem;
 out float v_sectionFade;
-#ifdef SECTION_FADE_SCIFI
-/** position inside the block grid (fract = position in the block) */
-out vec3 v_sectionFadeLocal;
+#ifdef SECTION_FADE_MATRIX
+/** 0..1 along both sides of the quad: its two triangles meet where they add up to 1 */
+out vec2 v_sectionFadeSide;
+
+/** The far side of a column is a little later than the near one. fromCenter: place in the column, blocks. */
+float sectionFadeWave(float visibility, vec2 fromCenter, vec2 columnCenterRel) {
+    float alongView = dot(fromCenter, normalize(columnCenterRel + 0.001)) / 22.7 + 0.5;
+    return clamp(visibility * 1.3 - alongView * 0.3, 0.0, 1.0);
+}
 #endif
 
 /**
@@ -61,34 +70,57 @@ ivec3 sectionFadeSectionOf(vec3 originRel) {
 #endif
 `
 
-/** Fragment chunk: `applySectionFade(inout vec4 color)` (may discard in the futuristic look). */
+/** Fragment chunk: `applySectionFade(inout vec4 color)` (discards what is not there yet). */
 export const SECTION_FADE_FRAGMENT_GLSL = /* glsl */ `
 #ifdef SECTION_FADE
 in float v_sectionFade;
 
-#ifdef SECTION_FADE_SCIFI
-in vec3 v_sectionFadeLocal;
+#ifdef SECTION_FADE_MATRIX
+in vec2 v_sectionFadeSide;
+uniform highp vec2 u_sectionFadeTime;
 const vec3 SECTION_FADE_CYAN = vec3(0.05, 0.92, 0.93);
+
+/** How strong a triangle side is at this pixel. All of them are equally thin, near and far. */
+float sectionFadeLines(float t) {
+    vec2 side = v_sectionFadeSide;
+    vec2 perPixel = max(fwidth(side), vec2(1e-5));
+    vec2 edge = min(side, 1.0 - side) / perPixel;
+    float diagonal = abs(side.x + side.y - 1.0) / max(fwidth(side.x + side.y), 1e-5);
+    // the lines grow from one end to the other
+    float grown = smoothstep(0.0, 1.0, clamp(t * 3.3, 0.0, 1.0));
+    float alongX = min(edge.y, diagonal);
+    float wire = max((1.0 - smoothstep(0.2, 0.9, alongX)) * step(side.x, grown), (1.0 - smoothstep(0.2, 0.9, edge.x)) * step(side.y, grown));
+    // quads of a few pixels are all line: as bright as thin lines would be on average
+    wire *= clamp(1.1 - max(perPixel.x, perPixel.y) * 2.6, 0.12, 1.0);
+    float pulse = 0.55 + 0.12 * sin(u_sectionFadeTime.x * 5.0);
+    return wire * pulse * (1.0 - smoothstep(0.6, 1.0, t)) * smoothstep(0.0, 0.02, t);
+}
 #endif
 
 void applySectionFade(inout vec4 color) {
     float t = v_sectionFade;
+#ifdef SECTION_FADE_MATRIX
+    float solid = smoothstep(0.35, 0.85, t);
+#ifdef SECTION_FADE_LINES
+    float lines = sectionFadeLines(t);
+    if (lines < 0.01) discard;
+    color = vec4(SECTION_FADE_CYAN, lines);
+#elif defined(SECTION_FADE_SET_ALPHA)
+    if (solid < 0.01) discard;
+    color.a = solid;
+#elif defined(SECTION_FADE_MUL_ALPHA)
+    // water, glass: the lines over the block in one draw
+    float lines = sectionFadeLines(t);
     if (t >= 1.0) return;
-#ifdef SECTION_FADE_SCIFI
-    // distance to the nearest block edge on this face: on a face one axis is ~0, the edge distance is the middle one
-    vec3 f = fract(v_sectionFadeLocal + 0.0001);
-    vec3 d = min(f, 1.0 - f);
-    float edge = d.x + d.y + d.z - min(d.x, min(d.y, d.z)) - max(d.x, max(d.y, d.z));
-    float line = 1.0 - smoothstep(0.03, 0.07, edge);
-    // first only the glowing edges (the rest of the block is not drawn yet), then the blocks fill in
-    if (t < 0.35 && line < 0.5) discard;
-    float solid = smoothstep(0.35, 1.0, t);
-    vec3 glow = SECTION_FADE_CYAN * (0.35 + 0.9 * line);
-    color.rgb = mix(glow, color.rgb, solid) + SECTION_FADE_CYAN * line * 0.6 * (1.0 - solid);
+    float blockAlpha = color.a * solid * (1.0 - lines);
+    float alpha = lines + blockAlpha;
+    if (alpha < 0.01) discard;
+    color = vec4((SECTION_FADE_CYAN * lines + color.rgb * blockAlpha) / alpha, alpha);
+#endif
 #elif defined(SECTION_FADE_SET_ALPHA)
     // fade pass (opaque geometry of the sections still fading, drawn after the terrain with blending): the block over what is
     // behind it (sky, terrain), no colour of its own (fading from the fog colour like vanilla read as white chunks flashing)
-    color.a = t;
+    if (t < 1.0) color.a = t;
 #elif defined(SECTION_FADE_MUL_ALPHA)
     // already blended geometry (water, glass): fades with its own alpha
     color.a *= t;

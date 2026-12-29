@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as THREE from 'three'
 import { SectionFade } from '../sectionFade'
 import { BlockEffects } from '../blockEffects'
 import { SECTION_FADE_RING, SECTION_FADE_Y } from '../shaders/sectionFadeGlsl'
@@ -70,7 +71,7 @@ describe('section fade start times', () => {
     expect(startOf(fade, '32,64,48')).toBeGreaterThan(startOf(fade, '32,80,48')!)
   })
 
-  it('a section arriving after its column finished fades on its own (dissolve), or shows fully (futuristic look)', () => {
+  it('a section arriving after its column finished fades on its own (dissolve), or shows fully (the other looks)', () => {
     const fade = new SectionFade()
     fade.durationSec = 0.75
     fade.sectionShown('32,64,48', 1000)
@@ -102,7 +103,7 @@ describe('section fade start times', () => {
 })
 
 describe('BlockEffects section fade switch', () => {
-  it('reports the plain fade left for the fade pass: not in the camera column, not when done, not for the futuristic look', () => {
+  it('reports the plain fade left for the fade pass: not in the camera column, not when done, the same for the matrix look', () => {
     const effects = new BlockEffects()
     effects.setSectionFade('fade', 0.75)
     const now = performance.now()
@@ -115,8 +116,26 @@ describe('BlockEffects section fade switch', () => {
     expect(effects.sectionFadeRemaining('32,64,48', 41, 57, now)).toBe(0)
     // a section never shown
     expect(effects.sectionFadeRemaining('96,64,48', 0, 0, now)).toBe(0)
-    effects.setSectionFade('scifi', 1.4)
-    expect(effects.sectionFadeRemaining('32,64,48', 0, 0, now)).toBe(0)
+    effects.setSectionFade('matrix', 1.6)
+    expect(effects.sectionFadeRemaining('32,64,48', 0, 0, now)).toBeCloseTo(1.6, 2)
+  })
+
+  it('the matrix look is only in the draws of fading sections and in water, never in the terrain', () => {
+    const effects = new BlockEffects()
+    const kinds = ['cube', 'legacy', 'legacyBlended', 'cubeFade', 'legacyFade', 'cubeLines', 'legacyLines'] as const
+    const materials = kinds.map(kind => {
+      const material = new THREE.ShaderMaterial()
+      effects.register(material, kind)
+      return material
+    })
+    const withDefine = (name: string) => kinds.filter((_, i) => name in materials[i]!.defines)
+    effects.setSectionFade('matrix', 1.6)
+    expect(withDefine('SECTION_FADE_MATRIX')).toEqual(['legacyBlended', 'cubeFade', 'legacyFade', 'cubeLines', 'legacyLines'])
+    expect(withDefine('SECTION_FADE_SET_ALPHA')).toEqual(['cubeFade', 'legacyFade'])
+    expect(withDefine('SECTION_FADE_LINES')).toEqual(['cubeLines', 'legacyLines'])
+    effects.setSectionFade('fade', 0.75)
+    expect(withDefine('SECTION_FADE_MATRIX')).toEqual([])
+    expect(withDefine('SECTION_FADE_SET_ALPHA')).toEqual(['cubeFade', 'legacyFade'])
   })
 
   it('only marks sections while on; 0 s turns it off', () => {
@@ -127,8 +146,8 @@ describe('BlockEffects section fade switch', () => {
     expect(effects.getSectionFadeMode()).toBe('fade')
     effects.sectionShown('0,0,0')
     expect(startOf(effects.sectionFade!, '0,0,0')).toBeGreaterThan(0)
-    effects.setSectionFade('scifi', 1.4)
-    expect(effects.getSectionFadeMode()).toBe('scifi')
+    effects.setSectionFade('matrix', 1.6)
+    expect(effects.getSectionFadeMode()).toBe('matrix')
     expect(effects.uniforms.u_sectionFadeTex.value).toBe(effects.sectionFade!.texture)
   })
 })

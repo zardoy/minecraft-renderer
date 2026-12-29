@@ -3,15 +3,16 @@ import { SWAY_PERIOD, SWAY_TIME_PERIOD } from './shaders/foliageSwayGlsl'
 import { COLOR_GRADING_PRESETS, type ColorGradingPreset } from './colorGrading'
 import { SectionFade } from './sectionFade'
 
-/** how new sections appear: dissolving in (like vanilla's chunk fade), the futuristic edge reveal, or at once */
-export type SectionFadeMode = 'off' | 'fade' | 'scifi'
+/** how new sections appear: dissolving in (like vanilla's chunk fade), as lines that turn into blocks, or at once */
+export type SectionFadeMode = 'off' | 'fade' | 'matrix'
 
 /**
  * Which block shader family a material belongs to (decides the defines it gets). `legacyBlended` materials draw with
  * alpha blending, so their alpha output must stay the real texture alpha (no emission encoding). `cubeFade` / `legacyFade` draw the
  * sections that are still fading in, blended over the terrain (see ChunkMeshManager's fade pass): their alpha is the fade.
+ * `cubeLines` / `legacyLines`: the lines of the matrix reveal over them.
  */
-export type BlockMaterialKind = 'cube' | 'legacy' | 'legacyBlended' | 'cubeFade' | 'legacyFade'
+export type BlockMaterialKind = 'cube' | 'legacy' | 'legacyBlended' | 'cubeFade' | 'legacyFade' | 'cubeLines' | 'legacyLines'
 
 export type SunShadowsMode = 'off' | 'normal' | 'soft'
 
@@ -232,7 +233,7 @@ export class BlockEffects {
     }
     if (this.sectionFade) {
       this.sectionFade.durationSec = durationSec
-      this.sectionFade.lateSectionsFadeAlone = mode !== 'scifi'
+      this.sectionFade.lateSectionsFadeAlone = mode === 'fade'
     }
     if (this.sectionFadeMode === effective) return
     this.sectionFadeMode = effective
@@ -245,11 +246,11 @@ export class BlockEffects {
   }
 
   /**
-   * Seconds left of the section's plain fade (0 = drawn normally): mirrors the shader's `sectionFadeVisibility` (start time and
-   * the camera's own column), so the fade pass gets exactly the sections the shader would fade. Not for the futuristic look.
+   * Seconds until the section is there completely (0 = drawn normally): mirrors the shader's `sectionFadeVisibility` (start time and
+   * the camera's own column), so the fade pass gets exactly the sections the shader would fade.
    */
   sectionFadeRemaining(sectionKey: string, cameraWorldX: number, cameraWorldZ: number, nowMs = performance.now()): number {
-    if (this.sectionFadeMode !== 'fade' || !this.sectionFade) return 0
+    if (this.sectionFadeMode === 'off' || !this.sectionFade) return 0
     const start = this.sectionFade.startOf(sectionKey)
     if (start <= 0) return 0
     const remaining = start + this.uniforms.u_sectionFadeTime.value.y - this.sectionFade.now(nowMs)
@@ -277,8 +278,9 @@ export class BlockEffects {
   }
 
   /** Per frame while the fade is on: the clock of the fade. */
-  updateSectionFade(nowMs: number): void {
+  updateSectionFade(nowMs: number, around?: SectionFade['firstWave']): void {
     if (this.sectionFadeMode === 'off' || !this.sectionFade) return
+    this.sectionFade.firstWave = this.sectionFadeMode === 'matrix' ? around : undefined
     this.uniforms.u_sectionFadeTime.value.x = this.sectionFade.now(nowMs)
   }
 
@@ -309,13 +311,14 @@ export class BlockEffects {
     set('BLOCK_GRADING', this.colorGrading !== 'off')
     set('SUN_SHADOWS', this.sunShadows !== 'off')
     set('SUN_SHADOWS_SOFT', this.sunShadows === 'soft')
-    const fadePass = kind === 'cubeFade' || kind === 'legacyFade'
+    const lines = kind === 'cubeLines' || kind === 'legacyLines'
+    const fadePass = kind === 'cubeFade' || kind === 'legacyFade' || lines
     set('BLOCK_EMISSION', this.blockEmission && kind !== 'legacyBlended' && !fadePass)
     set('SECTION_FADE', this.sectionFadeMode !== 'off')
-    // the edge reveal discards fragments: not on blended geometry (water, glass), which only fades
-    set('SECTION_FADE_SCIFI', this.sectionFadeMode === 'scifi' && kind !== 'legacyBlended')
-    const plainFade = this.sectionFadeMode === 'fade'
-    set('SECTION_FADE_SET_ALPHA', plainFade && fadePass)
+    // not on the terrain: a shader that can discard is slower on phones, and nothing there is fading
+    set('SECTION_FADE_MATRIX', this.sectionFadeMode === 'matrix' && (fadePass || kind === 'legacyBlended'))
+    set('SECTION_FADE_LINES', lines)
+    set('SECTION_FADE_SET_ALPHA', this.sectionFadeMode !== 'off' && fadePass && !lines)
     set('SECTION_FADE_MUL_ALPHA', this.sectionFadeMode !== 'off' && kind === 'legacyBlended')
     material.defines = defines
   }

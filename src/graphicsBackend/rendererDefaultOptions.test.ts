@@ -13,6 +13,18 @@ import {
 } from './rendererDefaultOptions'
 
 describe('migrateRendererOptions', () => {
+  it('turns the old futuristic switch into the matrix look, a look that is already chosen stays', () => {
+    const on: Record<string, unknown> = { rendererFuturisticReveal: true }
+    migrateRendererOptions(on)
+    expect(on).toEqual({ rendererChunkReveal: 'matrix' })
+    const chosen: Record<string, unknown> = { rendererFuturisticReveal: true, rendererChunkReveal: 'scan' }
+    migrateRendererOptions(chosen)
+    expect(chosen).toEqual({ rendererChunkReveal: 'scan' })
+    const off: Record<string, unknown> = { rendererFuturisticReveal: false }
+    migrateRendererOptions(off)
+    expect(off).toEqual({})
+  })
+
   it('drops the leaked migration flag so it is not a user option', () => {
     const saved: Record<string, unknown> = {
       newVersionsLighting: false,

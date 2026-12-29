@@ -1112,13 +1112,18 @@ export class WorldRendererThree extends WorldRendererCommon {
     return s
   }
 
-  /** New sections fade in (vanilla chunk fade) or, with the futuristic reveal, show their edges first. See shaders/sectionFadeGlsl.ts. */
+  /** New sections fade in (vanilla chunk fade) or come in as lines first (the other reveals are WebGPU only, plain fade here). See shaders/sectionFadeGlsl.ts. */
+  private readonly firstWave = { x: 0, z: 0, radius: 0 }
   private syncSectionFade(nowMs: number): void {
     const cfg = this.worldRendererConfig
-    this.blockEffects.setSectionFade(cfg.chunkReveal === 'matrix' ? 'scifi' : 'fade', chunkRevealSeconds(cfg.chunkReveal, cfg.chunkFadeMs ?? 0))
+    this.blockEffects.setSectionFade(cfg.chunkReveal === 'matrix' ? 'matrix' : 'fade', chunkRevealSeconds(cfg.chunkReveal, cfg.chunkFadeMs ?? 0))
     if (this.blockEffects.getSectionFadeMode() === 'off') return
     this.blockEffects.setSectionFadeWorldMinY(this.worldSizeParams.minY)
-    this.blockEffects.updateSectionFade(nowMs)
+    const camera = this.getCameraPosition()
+    this.firstWave.x = camera.x
+    this.firstWave.z = camera.z
+    this.firstWave.radius = this.viewDistance * 16
+    this.blockEffects.updateSectionFade(nowMs, this.firstWave)
   }
 
   renderHead(position: Vec3, rotation: number, isWall: boolean, blockEntity) {

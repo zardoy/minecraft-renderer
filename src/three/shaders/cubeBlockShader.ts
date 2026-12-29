@@ -202,9 +202,12 @@ ${faceUvGlsl}
     writeSunShadowVaryings(relativePos, SHADOW_FACE_NORMAL[faceId]);
 #endif
 #ifdef SECTION_FADE
-    v_sectionFade = sectionFadeVisibility(ivec3(sX, sY, sZ), relativePos.xz - (facePos + blockLocal).xz + 8.0);
-#ifdef SECTION_FADE_SCIFI
-    v_sectionFadeLocal = facePos + blockLocal;
+    vec2 fadeColumnCenter = relativePos.xz - (facePos + blockLocal).xz + 8.0;
+    v_sectionFade = sectionFadeVisibility(ivec3(sX, sY, sZ), fadeColumnCenter);
+#ifdef SECTION_FADE_MATRIX
+    v_sectionFade = sectionFadeWave(v_sectionFade, (facePos + blockLocal).xz - 8.0, fadeColumnCenter);
+    // flipped quads are split along the other diagonal
+    v_sectionFadeSide = vec2(u, diagonalFlag == 0u ? v : 1.0 - v);
 #endif
 #endif
 
@@ -274,7 +277,12 @@ void applyFog() {
 #else
     float fogFactor = smoothstep(fogNear, fogFar, vFogDepth);
 #endif
+#ifdef SECTION_FADE_LINES
+    // the lines shine through the fog, only weaker
+    FragColor.a *= 1.0 - 0.6 * fogFactor;
+#else
     FragColor.rgb = mix(FragColor.rgb, fogColor, fogFactor);
+#endif
 #endif
 }
 

@@ -244,6 +244,10 @@ export function migrateRendererOptions(saved: Record<string, unknown>): void {
   delete saved.rendererWasmMesher
   delete saved.rendererShaderCubeBlocks
 
+  // was a switch, now one of several looks
+  if (saved.rendererFuturisticReveal === true) saved.rendererChunkReveal ??= 'matrix'
+  delete saved.rendererFuturisticReveal
+
   if (saved.menuBackgroundMode === 'futuristic') {
     saved.menuBackgroundMode = 'v2'
   }
@@ -423,7 +427,7 @@ export const RENDERER_OPTIONS_META: Partial<Record<RendererDefaultOptionKey, Ren
   },
   rendererChunkReveal: {
     text: 'New chunks appear',
-    tooltip: 'How new chunks come in. Plain fade is what vanilla does, its time is the Chunk fade setting.',
+    tooltip: 'How new chunks come in. Plain fade is what vanilla does, its time is the Chunk fade setting. WebGL has only it and the matrix lines.',
     performance: { level: 'free', note: 'Only chunks that are coming in are drawn with it.' },
     possibleValues: [
       ['fade', 'Plain fade'],
