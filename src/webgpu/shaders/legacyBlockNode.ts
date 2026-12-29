@@ -163,7 +163,7 @@ export function createLegacyBlockNodeMaterial(
       // water and glass are always drawn with this shader
       If(there.lessThan(1), () => {
         const corners = [0, 1, 2, 3].map(i => unpackVertexTsl(verticesBuf.element(quad.mul(uint(4)).add(uint(i))).toVar()).position)
-        const block = reveal === 'fade' ? vec3(0) : node(blockOfQuad(corners)).add(8)
+        const block = reveal === 'build' ? node(blockOfQuad(corners)).add(8) : vec3(0)
         sectionPos.addAssign(look.corner({ place: vertex.position.add(8), block, section, columnCenter, side, there }))
       })
     }

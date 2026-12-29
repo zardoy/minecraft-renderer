@@ -87,7 +87,9 @@ export class RevealLook {
     private readonly reveal: ChunkReveal,
     /** Seconds, a float node. */
     private readonly now: any,
-    private readonly part: RevealPart = 'all'
+    private readonly part: RevealPart = 'all',
+    /** Less than 1 where many faces lie behind each other (leaves), their lines would add up to a cloud. */
+    private readonly lineStrength = 1
   ) {}
 
   /** In the vertex shader. Returns by how much to move the corner. */
@@ -148,12 +150,11 @@ export class RevealLook {
     }
   }
 
-  /** Triangle edges as thin glowing lines with light running along them, then block after block fills in. */
+  /** Triangle edges as thin glowing lines with light running along them, then the blocks fade in under them, all at the same pace. */
   private matrix(color: any, fog: any, opacity: any): any {
     const t = this.place.w
     const { now } = this
     const side = this.quad.xy
-    const perBlock = this.quad.z
     // in pixels: the lines are as thin far away as close by
     const perPixel = node(max(fwidth(side), vec2(1e-5))).toVar()
     const edge = node(min(side, vec2(1).sub(side)))
@@ -164,7 +165,7 @@ export class RevealLook {
       .toVar()
 
     // the lines grow from one end to the other
-    const grown = node(smoothstep(0, 1, clamp(t.mul(4).sub(perBlock.mul(0.6)), 0, 1))).toVar()
+    const grown = node(smoothstep(0, 1, clamp(t.mul(3.3), 0, 1))).toVar()
     const drawnX = step(side.x, grown)
     const drawnY = step(side.y, grown)
     // every triangle side is the same hair thin line: outlines that are bolder than the diagonals would show blocks instead of a grid
@@ -183,6 +184,7 @@ export class RevealLook {
     const glow = wire
       .mul(pulse.add(head.mul(1.3)))
       .mul(linesLeft)
+      .mul(this.lineStrength)
       // nothing before its time
       .mul(smoothstep(0, 0.02, t))
       .mul(float(1).sub(node(fog).mul(0.6)))
@@ -198,10 +200,8 @@ export class RevealLook {
       return vec4(lineColor, lineAlpha)
     }
 
-    const start = perBlock.mul(0.3).add(0.4)
-    const solid = node(smoothstep(start, start.add(0.2), t)).toVar()
-    const flash = solid.mul(float(1).sub(solid)).mul(4)
-    const blocks = node(covered(mix(node(color).rgb, vec3(...CYAN), flash.mul(0.55)), solid.mul(opacity)))
+    const solid = node(smoothstep(0.35, 0.85, t)).toVar()
+    const blocks = node(covered(color, solid.mul(opacity)))
     if (this.part === 'blocks') {
       If(solid.lessThan(0.01), () => {
         Discard()

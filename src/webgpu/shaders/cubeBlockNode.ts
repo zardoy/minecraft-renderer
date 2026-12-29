@@ -180,7 +180,7 @@ export function createCubeBlockNodeMaterial(
   const vShadowFacing = shadows ? vec2(0).toVar('vShadowFacing').toVarying() : undefined
 
   const reveal = fx?.switches.chunkReveal ?? 'fade'
-  const look = opts.fade && new RevealLook(reveal, opts.fade.clock.x, opts.fadePart)
+  const look = opts.fade && new RevealLook(reveal, opts.fade.clock.x, opts.fadePart, opts.cutout ? 0.4 : 1)
 
   material.vertexNode = Fn(() => {
     // one instance = one chunk of the visible list, 4 indexed corners per face
