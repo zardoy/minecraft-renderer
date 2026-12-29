@@ -79,6 +79,9 @@ export class AppViewer {
   // Renderer state
   rendererState: RendererReactiveState
   private unsubscribeViewDistanceLimit: (() => void) | undefined
+  private unsubscribeGraphicsLost: (() => void) | undefined
+  /** The renderer of the running world cannot draw any more, the app has to start one again. WebGL gets its context back by itself. */
+  onGraphicsLost?: (reason: string) => void
   nonReactiveState: NonReactiveState
 
   // World ready promise
@@ -243,6 +246,10 @@ export class AppViewer {
     this.unsubscribeViewDistanceLimit?.()
     this.unsubscribeViewDistanceLimit = subscribeKey(rendererState.world, 'viewDistanceLimit', limit => {
       if (this.worldView === worldView) worldView.setViewDistanceLimit(limit)
+    })
+    this.unsubscribeGraphicsLost?.()
+    this.unsubscribeGraphicsLost = subscribeKey(rendererState, 'graphicsLost', reason => {
+      if (reason && this.worldView === worldView) this.onGraphicsLost?.(reason)
     })
     this.resolveWorldReady()
     this.onWorldStart?.()

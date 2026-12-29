@@ -80,6 +80,7 @@ const createRenderer = (config: Partial<WorldRendererConfig> = {}) => {
         intersectMedia: null
       },
       renderer: '',
+      graphicsLost: '',
       preventEscapeMenu: false,
       inVrSession: false
     }),

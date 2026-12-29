@@ -254,7 +254,12 @@ class WebGPUBackend implements GraphicsBackend {
       initialCapacityFaces: estimateFaces(viewDistance)
     })
     if (isWeakMobileGpu(typeof document === 'undefined' ? detectGpuRendererInWorker() : detectGpuRenderer())) this.tuning.startBelowFullResolution()
-    const { gpuTimer } = this.documentRenderer
+    const { gpuTimer, renderer } = this.documentRenderer
+    const { onDeviceLost } = renderer
+    renderer.onDeviceLost = info => {
+      onDeviceLost.call(renderer, info)
+      options.rendererState.graphicsLost = info.message || 'unknown reason'
+    }
     this.tuning.gpuMs = () => gpuTimer.frameMs()
     this.applySize()
     this.host.onResize = () => {

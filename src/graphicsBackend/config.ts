@@ -177,6 +177,7 @@ export const getDefaultRendererState = (): {
         intersectMedia: null
       },
       renderer: '...',
+      graphicsLost: '',
       preventEscapeMenu: false,
       inVrSession: false
     }),

@@ -195,6 +195,7 @@ function createWorldRendererThree(worldSizeParams = { minY: 0, worldHeight: 256 
       intersectMedia: null
     },
     renderer: '',
+    graphicsLost: '',
     preventEscapeMenu: false,
     inVrSession: false
   })

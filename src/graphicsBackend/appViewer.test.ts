@@ -59,6 +59,28 @@ describe('AppViewer.loadBackend', () => {
   })
 })
 
+describe('AppViewer.onGraphicsLost', () => {
+  it('tells the app when the renderer of the running world cannot draw any more, and not about older ones', async () => {
+    const viewer = new AppViewer({}, {} as any)
+    const lost = vi.fn()
+    viewer.onGraphicsLost = lost
+    await viewer.startWorld({} as any, 4)
+    const before = viewer.rendererState
+    before.graphicsLost = 'driver reset'
+    await settle()
+    expect(lost.mock.calls).toEqual([['driver reset']])
+
+    viewer.disconnectBackend(true)
+    await viewer.startWorld({} as any, 4)
+    before.graphicsLost = 'again'
+    await settle()
+    expect(lost).toHaveBeenCalledOnce()
+    viewer.rendererState.graphicsLost = 'again'
+    await settle()
+    expect(lost).toHaveBeenCalledTimes(2)
+  })
+})
+
 describe('AppViewer.config', () => {
   it('sends later changes to a renderer in a worker', async () => {
     const viewer = new AppViewer({ config: { menuBackground: { panorama: true } as any } }, {} as any)

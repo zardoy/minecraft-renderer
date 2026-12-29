@@ -1006,7 +1006,7 @@ test('draws with the objects of the new context after the old one was lost', () 
   const contextOf = (name: string) => ({ getExtension: () => ({ multiDrawElementsWEBGL: () => drawnWith.push(name) }) })
   let context = contextOf('old')
   const renderer = { extensions: {}, getContext: () => context } as unknown as THREE.WebGLRenderer
-  const draw = () => buffer.drawIndexSpans(renderer, [{ start: 0, count: 6 }])
+  const draw = () => buffer.drawIndexSpans(renderer, [{ indexStart: 0, indexCount: 6 }])
   draw()
   context = contextOf('new')
   draw()
