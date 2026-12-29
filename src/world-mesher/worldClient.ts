@@ -29,7 +29,7 @@ export type WorldClientHost = {
   onLand?: (cx: number, cz: number, cells: Uint32Array) => void
   /** Land that was asked for but never seen (cx, cz, cx, ...). It comes when the chunk is loaded, or with `addGeneratedLand`. */
   onUnknownLand?: (chunks: Int32Array) => void
-  /** All land has other colours now and has to be asked for again. */
+  /** All land has to be asked for again: it has other colours now, or a new world started and requests from before it get no answer. */
   onLandOutdated?: () => void
   /** The world worker had to be replaced and knows nothing: all chunks have to come again. */
   reloadChunks: () => void
@@ -120,6 +120,7 @@ export class WorldClient {
     this.queue = []
     this.blocks = []
     this.toWorld({ type: 'world', options: this.options })
+    this.host.onLandOutdated?.()
   }
 
   loadColumn(cx: number, cz: number, words: Uint32Array, customModels?: CustomBlockModels) {

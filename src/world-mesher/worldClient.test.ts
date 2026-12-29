@@ -19,6 +19,7 @@ describe('WorldClient', () => {
   let loaded: Set<string>
   let reloads: number
   let land: Array<[number, number, Uint32Array]>
+  let landOutdated: number
   let clock: number
   /** Time it takes to show one section. */
   let showTime: number
@@ -52,6 +53,7 @@ describe('WorldClient', () => {
     frames = []
     reloads = 0
     land = []
+    landOutdated = 0
     showTime = 0
     loaded = new Set(['0,0', '1,0', '2,0', '3,0'])
     client = new WorldClient({
@@ -68,6 +70,7 @@ describe('WorldClient', () => {
       onHeightmap: () => {},
       onModelInfo: () => {},
       onLand: (...chunk) => land.push(chunk),
+      onLandOutdated: () => landOutdated++,
       reloadChunks: () => reloads++
     })
     client.setWorkerCount(2)
@@ -280,5 +283,15 @@ describe('WorldClient', () => {
     ])
     world().fail('gone')
     expect(world().take('land')).toEqual([{ type: 'land', on: true }])
+  })
+
+  it('has the land asked for again when a world starts: requests from before it got no answer', () => {
+    client.setLand(true)
+    client.requestLand(Int32Array.of(0, 0))
+    landOutdated = 0
+    client.startWorld(options)
+    expect(landOutdated).toBe(1)
+    world().fail('gone')
+    expect(landOutdated).toBe(2)
   })
 })
