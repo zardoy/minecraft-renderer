@@ -71,8 +71,22 @@ export type PageToWorld =
   | { type: 'setup'; setup: number }
   /** On: what every chunk looks like from far away is kept from now on and sent, see `LandResult`. Off: it is forgotten. */
   | { type: 'land'; on: boolean }
-  /** The page needs the land of these chunks (cx, cz, cx, ...). What is not known comes as soon as it is. */
+  /** The page needs the land of these chunks (cx, cz, cx, ...). What is not known (`landUnknown`) comes as soon as it is. */
   | { type: 'landWanted'; chunks: Int32Array }
+  /** What nobody has seen yet, as the world generator says. What is known by now stays as it is. */
+  | { type: 'generatedLand'; world: number; land: LandChunks }
+
+/** The highest block of every block column of some chunks: 256 entries per chunk and array, x + z * 16. */
+export type LandChunks = {
+  /** cx, cz, cx, ... */
+  chunks: Int32Array
+  states: Uint16Array
+  biomes: Uint16Array
+  /** World y above the block, `NO_LAND` where there is none. */
+  tops: Int16Array
+}
+
+export const NO_LAND = -32_768
 
 /** "sx,sy,sz" */
 export type SectionId = string
@@ -102,6 +116,8 @@ export type WorldToPage =
   | { type: 'heightmap'; world: number; cx: number; cz: number; heightmap: Int16Array }
   /** A watched section: at the start and after every change. Light: one entry when it is the same everywhere. */
   | { type: 'section'; world: number; section: SectionId; light?: Uint8Array; blocks?: Uint16Array }
+  /** The page wanted the land of these chunks, but they were never loaded. */
+  | { type: 'landUnknown'; world: number; chunks: Int32Array }
   | { type: 'stats'; world: number; stats: WorldStats }
   /** Something is wrong with one message, the world goes on. */
   | { type: 'problem'; message: string }
@@ -120,16 +136,11 @@ export type MeshJob = {
   customModels?: CustomBlockModels
 }
 
-/** The highest block of every block column of some chunks: 256 entries per chunk and array, x + z * 16. The mesh worker finds the colours. */
-export type LandJob = {
+/** The mesh worker finds the colours. */
+export type LandJob = LandChunks & {
   type: 'land'
   world: number
-  /** cx, cz, cx, ... */
-  chunks: Int32Array
-  states: Uint16Array
-  biomes: Uint16Array
-  /** World y above the block, -32768 where there is none. */
-  tops: Int16Array
+  setup: number
   /** Above the block: block light in the low half, sky light in the high half. */
   light: Uint8Array
 }
@@ -169,7 +180,7 @@ export type MeshResult = {
 }
 
 /** `LAND_WORDS` per chunk, in the format of the far land (`farLandCells.ts`). */
-export type LandResult = { type: 'land'; world: number; chunks: Int32Array; cells: Uint32Array }
+export type LandResult = { type: 'land'; world: number; setup: number; chunks: Int32Array; cells: Uint32Array }
 
 export type MeshToPage =
   | MeshResult

@@ -137,14 +137,15 @@ impl Land {
         self.to_send.insert(key);
     }
 
-    /// The page wants these. What is not known is sent as soon as it is.
-    pub fn request(&mut self, keys: impl IntoIterator<Item = ColumnKey>) {
-        self.to_send.extend(keys.into_iter().filter(|key| self.known.contains_key(key)));
+    /// The page wants these. Returns the ones that are not known; they are sent as soon as they are.
+    pub fn request(&mut self, keys: impl IntoIterator<Item = ColumnKey>) -> Vec<ColumnKey> {
+        let (known, unknown): (Vec<_>, Vec<_>) = keys.into_iter().partition(|&key| self.knows(key));
+        self.to_send.extend(known);
+        unknown
     }
 
-    /// The page has nothing any more, or the colours are different.
-    pub fn send_all_again(&mut self) {
-        self.to_send.extend(self.known.keys());
+    pub fn knows(&self, key: ColumnKey) -> bool {
+        self.known.contains_key(&key)
     }
 
     /// Up to `limit` chunks that the page has not got, nearest first.
@@ -205,7 +206,7 @@ mod tests {
         for cx in 0..81 {
             land.known.insert((cx, 0), ChunkLand { palette: vec![(1, 1)], cells: [0; LAND_CELLS], tops: [64; LAND_CELLS], light: [0xf0; LAND_CELLS] });
         }
-        land.send_all_again();
+        assert_eq!(land.request((0..82).map(|cx| (cx, 0))), [(81, 0)]);
         let distance = |(cx, _): ColumnKey| (cx as i64 - 40).pow(2);
         land.trim_to(81, distance);
         assert_eq!(land.chunk_count(), 81);

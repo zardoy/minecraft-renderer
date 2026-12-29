@@ -269,6 +269,15 @@ export class WasmWorld {
         wasm.__wbg_wasmworld_free(ptr, 0);
     }
     /**
+     * @param {number} cx
+     * @param {number} cz
+     * @returns {boolean}
+     */
+    knowsLand(cx, cz) {
+        const ret = wasm.wasmworld_knowsLand(this.__wbg_ptr, cx, cz);
+        return ret !== 0;
+    }
+    /**
      * The mesh of the section was lost, it gets a new job.
      * @param {number} sx
      * @param {number} sy
@@ -320,13 +329,17 @@ export class WasmWorld {
         return ret >>> 0;
     }
     /**
-     * The page wants the land of these chunks (cx, cz, cx, ...), as far as it is known.
+     * The page wants the land of these chunks (cx, cz, cx, ...). Returns the ones that are not known.
      * @param {Int32Array} chunks
+     * @returns {Int32Array}
      */
     requestLand(chunks) {
         const ptr0 = passArray32ToWasm0(chunks, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
-        wasm.wasmworld_requestLand(this.__wbg_ptr, ptr0, len0);
+        const ret = wasm.wasmworld_requestLand(this.__wbg_ptr, ptr0, len0);
+        var v2 = getArrayI32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v2;
     }
     /**
      * The same order, block light in the low half, sky light in the high half. One entry when all are equal.
@@ -372,12 +385,6 @@ export class WasmWorld {
             wasm.__wbindgen_free(ret[0], ret[1] * 2, 2);
         }
         return v1;
-    }
-    /**
-     * Other colours: all known land has to be sent again.
-     */
-    sendLandAgain() {
-        wasm.wasmworld_sendLandAgain(this.__wbg_ptr);
     }
     /**
      * Section y (blocks / 16) below which nothing is meshed.

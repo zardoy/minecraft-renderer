@@ -391,19 +391,11 @@ impl World {
         });
     }
 
-    /// The page wants the land of these chunks, as far as it is known.
-    pub fn request_land(&mut self, keys: impl IntoIterator<Item = ColumnKey>) {
-        if let Some(land) = &mut self.land {
-            land.request(keys);
-        }
+    /// The page wants the land of these chunks. Returns the ones that are not known.
+    pub fn request_land(&mut self, keys: impl IntoIterator<Item = ColumnKey>) -> Vec<ColumnKey> {
+        self.land.as_mut().map_or_else(Vec::new, |land| land.request(keys))
     }
 
-    /// The colours are different now.
-    pub fn send_land_again(&mut self) {
-        if let Some(land) = &mut self.land {
-            land.send_all_again();
-        }
-    }
 
     /// Land that the page has not got yet, nearest first.
     pub fn take_land(&mut self, limit: usize) -> Option<LandBatch> {

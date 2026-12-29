@@ -37,6 +37,7 @@ export class WasmMesher {
 export class WasmWorld {
   free(): void;
   [Symbol.dispose](): void;
+  knowsLand(cx: number, cz: number): boolean;
   /**
    * The mesh of the section was lost, it gets a new job.
    */
@@ -54,9 +55,9 @@ export class WasmWorld {
    */
   loadColumn(cx: number, cz: number, words: Uint32Array, now: number): void;
   /**
-   * The page wants the land of these chunks (cx, cz, cx, ...), as far as it is known.
+   * The page wants the land of these chunks (cx, cz, cx, ...). Returns the ones that are not known.
    */
-  requestLand(chunks: Int32Array): void;
+  requestLand(chunks: Int32Array): Int32Array;
   /**
    * The same order, block light in the low half, sky light in the high half. One entry when all are equal.
    */
@@ -70,10 +71,6 @@ export class WasmWorld {
    * 4096 blocks, x + z * 16 + y * 256.
    */
   sectionStates(sx: number, sy: number, sz: number): Uint16Array | undefined;
-  /**
-   * Other colours: all known land has to be sent again.
-   */
-  sendLandAgain(): void;
   /**
    * Section y (blocks / 16) below which nothing is meshed.
    */
@@ -176,6 +173,7 @@ export interface InitOutput {
   readonly wasmmesher_faces: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
   readonly wasmmesher_new: (a: number, b: number) => [number, number, number];
   readonly wasmworld_heightmap: (a: number, b: number, c: number) => [number, number];
+  readonly wasmworld_knowsLand: (a: number, b: number, c: number) => number;
   readonly wasmworld_light: (a: number, b: number, c: number, d: number) => number;
   readonly wasmworld_loadColumn: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
   readonly wasmworld_memoryBytes: (a: number) => number;
@@ -183,11 +181,10 @@ export interface InitOutput {
   readonly wasmworld_meshAllAgain: (a: number) => void;
   readonly wasmworld_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => [number, number, number];
   readonly wasmworld_nextJob: (a: number, b: number) => number;
-  readonly wasmworld_requestLand: (a: number, b: number, c: number) => void;
+  readonly wasmworld_requestLand: (a: number, b: number, c: number) => [number, number];
   readonly wasmworld_revision: (a: number, b: number, c: number, d: number) => number;
   readonly wasmworld_sectionLight: (a: number, b: number, c: number, d: number) => [number, number];
   readonly wasmworld_sectionStates: (a: number, b: number, c: number, d: number) => [number, number];
-  readonly wasmworld_sendLandAgain: (a: number) => void;
   readonly wasmworld_setBlock: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
   readonly wasmworld_setCamera: (a: number, b: number, c: number, d: number, e: number) => void;
   readonly wasmworld_setLand: (a: number, b: number) => void;

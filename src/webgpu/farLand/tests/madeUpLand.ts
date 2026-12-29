@@ -1,7 +1,7 @@
-/** Made-up hills, lakes, trees and lit villages, to look at the far land without a world that has any (`FarLandLayer.showMadeUpLand`). */
+/** Made-up hills, lakes, trees and lit villages. */
 
-import { COLUMN_WORDS, packCell } from './farLandCells'
-import type { FarLandLayer, FarLandSource } from './farLandLayer'
+import { COLUMN_WORDS, packCell } from '../farLandCells'
+import type { FarLandLayer, FarLandSource } from '../farLandLayer'
 
 const SEA = 63
 

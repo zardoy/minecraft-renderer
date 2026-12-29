@@ -102,6 +102,9 @@ function feedQuadBuffer(
 /** Physically based lights since three r155: the WebGL renderer scales its legacy intensities by π, same here. */
 const LEGACY_TO_PHYSICAL_LIGHT = Math.PI
 
+/** Chunks for the far land that the world generator works on: about 0.3 s, so that the nearest ones come first when the player moves. */
+const MAX_LAND_IN_GENERATOR = 192
+
 export class WorldRendererWebGPU extends WorldRendererCommon {
   readonly cameraWorldPos = new Vec3(0, 0, 0)
   private readonly _sectionOriginRel = new THREE.Vector3()
@@ -190,7 +193,10 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.sectionBorders = new SectionBorders(this.scene, this.sceneOrigin)
     this.waypoints = new WaypointsRenderer(this)
     this.farLand = new FarLandLayer(this)
-    this.farLand.setSource({ request: chunks => this.mesher.requestLand(chunks) })
+    this.farLand.setSource({
+      request: chunks => this.mesher.requestLand(chunks),
+      isBusy: () => this.landInGenerator >= MAX_LAND_IN_GENERATOR
+    })
     this.fireworks = new FireworksManager(this.scene, this.sceneOrigin, { look: createFireworkLookGPU() })
     this.entityLightController = new EntityLightController({
       getLight: this.lightAt,
@@ -450,6 +456,10 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
 
   override showLand(cx: number, cz: number, cells: Uint32Array): void {
     this.farLand.addColumn(cx, cz, cells)
+  }
+
+  protected override landOutdated(): void {
+    this.farLand.clear()
   }
 
   protected override getTileColors(): Uint8Array | undefined {

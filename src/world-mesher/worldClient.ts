@@ -3,6 +3,7 @@ import {
   MESH_WORKER_SCRIPT,
   WORLD_WORKER_SCRIPT,
   type MeshSetup,
+  type LandChunks,
   type MeshToPage,
   type PageToMesh,
   type PageToWorld,
@@ -25,6 +26,10 @@ export type WorldClientHost = {
   onStats?: (stats: WorldStats) => void
   /** What a chunk looks like from far away, in the format of `farLandCells.ts`. The array is only valid during the call. */
   onLand?: (cx: number, cz: number, cells: Uint32Array) => void
+  /** Land that was asked for but never seen (cx, cz, cx, ...). It comes when the chunk is loaded, or with `addGeneratedLand`. */
+  onUnknownLand?: (chunks: Int32Array) => void
+  /** All land has other colours now and has to be asked for again. */
+  onLandOutdated?: () => void
   /** The world worker had to be replaced and knows nothing: all chunks have to come again. */
   reloadChunks: () => void
 }
@@ -98,6 +103,7 @@ export class WorldClient {
     this.setup = { ...setup, type: 'setup', setup: (this.setup?.setup ?? 0) + 1 }
     for (const mesher of this.meshers) this.toMesher(mesher, this.setup)
     this.toWorld({ type: 'setup', setup: this.setup.setup })
+    this.host.onLandOutdated?.()
   }
 
   /** Everything is meshed again as it is, to check that the screen shows what the world is. */
@@ -153,6 +159,13 @@ export class WorldClient {
   /** cx, cz, cx, ... What is not known comes as soon as it is. */
   requestLand(chunks: Int32Array) {
     this.toWorld({ type: 'landWanted', chunks })
+  }
+
+  /** What the chunks of `onUnknownLand` will look like. What was loaded in the meantime stays as it is. */
+  addGeneratedLand(land: LandChunks) {
+    const { chunks, states, biomes, tops } = land
+    if (this.options)
+      this.toWorld({ type: 'generatedLand', world: this.options.id, land }, [chunks, states, biomes, tops].map(values => values.buffer) as ArrayBuffer[])
   }
 
   destroy() {
@@ -275,6 +288,9 @@ export class WorldClient {
       case 'section':
         this.watched.received(message.section, message.light, message.blocks)
         break
+      case 'landUnknown':
+        this.host.onUnknownLand?.(message.chunks)
+        break
       case 'stats':
         this.stats = message.stats
         this.host.onStats?.(message.stats)
@@ -289,6 +305,7 @@ export class WorldClient {
     }
     if (message.world !== this.worldId) return
     if (message.type === 'land') {
+      if (message.setup !== this.setup?.setup) return
       const { chunks, cells } = message
       const words = (cells.length / chunks.length) * 2
       for (let index = 0; index * 2 < chunks.length; index++) {

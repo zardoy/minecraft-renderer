@@ -233,16 +233,16 @@ impl WasmWorld {
         self.world.set_land(on);
     }
 
-    /// The page wants the land of these chunks (cx, cz, cx, ...), as far as it is known.
+    /// The page wants the land of these chunks (cx, cz, cx, ...). Returns the ones that are not known.
     #[wasm_bindgen(js_name = requestLand)]
-    pub fn request_land(&mut self, chunks: &[i32]) {
-        self.world.request_land(chunks.chunks_exact(2).map(|key| (key[0], key[1])));
+    pub fn request_land(&mut self, chunks: &[i32]) -> Vec<i32> {
+        let unknown = self.world.request_land(chunks.chunks_exact(2).map(|key| (key[0], key[1])));
+        unknown.into_iter().flat_map(|(cx, cz)| [cx, cz]).collect()
     }
 
-    /// Other colours: all known land has to be sent again.
-    #[wasm_bindgen(js_name = sendLandAgain)]
-    pub fn send_land_again(&mut self) {
-        self.world.send_land_again();
+    #[wasm_bindgen(js_name = knowsLand)]
+    pub fn knows_land(&self, cx: i32, cz: i32) -> bool {
+        self.world.land().is_some_and(|land| land.knows((cx, cz)))
     }
 
     /// Land of up to `limit` chunks that is new or was asked for, nearest first.

@@ -2,13 +2,12 @@ import MinecraftData from 'minecraft-data'
 import { type Color, NO_TINT, type Tint, type TintTable, waterTint } from '../mesher-shared/tints'
 import { brightened } from '../mesher-shared/vertexShading'
 import type { BlockModels, LiquidTexture, ModelFace } from './blockModels'
-import type { LandJob, MeshSetup } from './messages'
+import { type LandJob, type MeshSetup, NO_LAND } from './messages'
 import { SIDES } from './sides'
 
 /** Block columns of a chunk, and words per column: see `farLandCells.ts`. */
 const CELLS = 256
 export const LAND_WORDS = CELLS * 2
-const NO_BLOCK = -32_768
 
 type Look = { color: Color; tint: Tint | TintTable; isWater: boolean }
 
@@ -53,11 +52,11 @@ export class LandColors {
     this.atlas = setup.blocksAtlas.latest as LandColors['atlas']
   }
 
-  paint({ chunks, states, biomes, tops, light }: LandJob): Uint32Array {
+  paint({ chunks, states, biomes, tops, light }: Omit<LandJob, 'type' | 'world' | 'setup'>): Uint32Array {
     const cells = new Uint32Array((chunks.length / 2) * LAND_WORDS)
     for (let cell = 0; cell < states.length; cell++) {
       const top = tops[cell]!
-      if (top === NO_BLOCK) continue
+      if (top === NO_LAND) continue
       const { color, tint, isWater } = (this.looks[states[cell]!] ??= this.lookOf(states[cell]!))
       const by = (typeof tint === 'function' ? tint(this.biomes[biomes[cell]!]?.name ?? 'plains') : tint).color
       const [r, g, b] = [0, 1, 2].map(channel => Math.min(255, Math.round(color[channel]! * by[channel]!))) as [number, number, number]

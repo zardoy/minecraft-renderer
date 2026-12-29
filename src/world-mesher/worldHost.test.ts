@@ -365,12 +365,16 @@ describe('land beyond the render distance', () => {
       const jobs = game.ports.flatMap(landOf)
       if (jobs.length === 0) return chunks.sort()
       for (const { chunks: some } of jobs) for (let at = 0; at < some.length; at += 2) chunks.push(`${some[at]},${some[at + 1]}`)
-      for (const port of game.ports) {
-        port.sent = []
-        port.receive({ type: 'landDone' })
-      }
+      answer(game)
     }
   }
+  const answer = (game: Game) => {
+    for (const port of game.ports) {
+      port.sent = []
+      port.receive({ type: 'landDone' })
+    }
+  }
+  const unknown = (game: Game) => game.news.filter(message => message.type === 'landUnknown').map(({ chunks }) => [...chunks])
   const makeGame = () => {
     const game = new Game(2)
     game.host.handle({ type: 'land', on: true })
@@ -402,12 +406,40 @@ describe('land beyond the render distance', () => {
     expect(receive(game)).toEqual([])
     game.host.handle({ type: 'landWanted', chunks: Int32Array.of(1, 0, 7, 7) })
     expect(receive(game)).toEqual(['1,0'])
+    expect(unknown(game)).toEqual([[7, 7]])
   })
 
-  it('comes again with another setup, and not at all when it is off', () => {
+  it('comes from the world generator where nobody was yet, and what was loaded stays as it is', () => {
+    const game = makeGame()
+    const id = 1
+    receive(game)
+    const generated = (...chunks: number[]) => {
+      const count = chunks.length / 2
+      // every chunk has its own height
+      const tops = Int16Array.from({ length: count * 256 }, (_, column) => chunks[(column >> 8) * 2]! * 10)
+      return { chunks: Int32Array.from(chunks), states: new Uint16Array(count * 256).fill(states.stone!), biomes: new Uint16Array(count * 256), tops }
+    }
+    game.load(6, 0, ground())
+    run(game)
+    const [seen] = game.ports.flatMap(landOf)
+    expect([...seen!.chunks]).toEqual([6, 0])
+    game.host.handle({ type: 'generatedLand', world: id, land: generated(7, 0, 6, 0, 8, 0) })
+    game.host.handle({ type: 'generatedLand', world: id, land: generated(1, 0) })
+    game.host.handle({ type: 'generatedLand', world: id - 1, land: generated(9, 0) })
+    answer(game)
+    run(game)
+    const [land] = game.ports.flatMap(landOf)
+    expect([...land!.chunks]).toEqual([7, 0, 8, 0])
+    expect([land!.tops[0], land!.tops[256], land!.light[0], land!.states.length]).toEqual([70, 80, 0xf0, 512])
+    answer(game)
+    expect(receive(game)).toEqual([])
+  })
+
+  it('waits for workers with the newest setup, and there is none when it is off', () => {
     const game = makeGame()
     receive(game)
     game.host.handle({ type: 'setup', setup: 2 })
+    game.host.handle({ type: 'landWanted', chunks: Int32Array.of(0, 0, 1, 0, 2, 0) })
     run(game)
     expect(game.ports.flatMap(landOf)).toEqual([])
     game.ports[1]!.receive({ type: 'ready', setup: 2 })

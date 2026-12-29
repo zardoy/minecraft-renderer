@@ -10,7 +10,6 @@
 import type { WorldRendererWebGPU } from '../worldRendererWebGPU'
 import type { FarLandGPU } from './farLandGPU'
 import { MAX_REACH } from './farLandTiles'
-import { MadeUpLand } from './madeUpLand'
 
 export interface FarLandSource {
   /**
@@ -18,6 +17,8 @@ export interface FarLandSource {
    * that are not known need no answer, they are added once they are. A chunk is asked for again after it was out of range.
    */
   request(chunks: Int32Array): void
+  /** So much is still on its way that asking for more would only make a long queue, in which the nearest land is not the first any more. */
+  isBusy?(): boolean
 }
 
 type FarLandWorld = Pick<
@@ -64,11 +65,6 @@ export class FarLandLayer {
   setSource(source: FarLandSource | undefined): void {
     this.source = source
     this.clear()
-  }
-
-  /** To look at it without real data: `world.farLand.showMadeUpLand()` in the console. */
-  showMadeUpLand(): void {
-    this.setSource(new MadeUpLand(this))
   }
 
   /** The cells of a chunk (format: `farLandCells.ts`), the first time or because it changed. The array is not kept. */
@@ -140,8 +136,10 @@ export class FarLandLayer {
     uniforms.worldMinY.value = this.world.worldMinYRender
     const { version } = tiles
     if (tiles.moveTo(camera.x, camera.z, reach)) this.urgent = true
-    const wanted = tiles.takeWanted(COLUMNS_PER_FRAME)
-    if (wanted.length > 0) this.source?.request(wanted)
+    if (this.source && !this.source.isBusy?.()) {
+      const wanted = tiles.takeWanted(COLUMNS_PER_FRAME)
+      if (wanted.length > 0) this.source.request(wanted)
+    }
     if (tiles.outdated && (this.urgent || now - this.lastPick >= ARRIVAL_PICK_MS)) tiles.select()
     if (tiles.version !== version) {
       this.lastPick = now

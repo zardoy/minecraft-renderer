@@ -30,8 +30,6 @@ const biomeOf = (name: string) => MinecraftData(VERSION).biomesArray.find(biome 
 
 const paint = (state: number, { biome = 'plains', top = 70, light = 0xf0 } = {}) => {
   const [word0, word1] = colors.paint({
-    type: 'land',
-    world: 1,
     chunks: Int32Array.of(0, 0),
     states: new Uint16Array(256).fill(state),
     biomes: new Uint16Array(256).fill(biomeOf(biome)),

@@ -18,7 +18,7 @@ import {
 import { getPlayerStateUtils } from '../graphicsBackend/playerState'
 import type { WorldRendererConfig } from '../graphicsBackend/config'
 import type { PlayerStateReactive } from '../playerState/playerState'
-import type { WorldViewWorker, LoadChunkData } from '../worldView'
+import type { WorldView, WorldViewWorker, LoadChunkData, WorldViewRequest } from '../worldView'
 import { getCameraCollisionSolidityTable, isStateIdSolidForCameraCollision } from '../three/cameraCollisionSolidity'
 import { resolveLightingMode, type LightingDebugInfo } from '../lighting/lightingDebugInfo'
 import { getBlockTraits } from '../mesher-shared/blockTraits'
@@ -98,6 +98,8 @@ export abstract class WorldRendererCommon {
       this.reactiveState.world.mesherWork = waiting > 0 || running > 0
     },
     onLand: (cx, cz, cells) => this.showLand?.(cx, cz, cells),
+    onLandOutdated: () => this.landOutdated?.(),
+    onUnknownLand: chunks => this.generateLand(chunks),
     reloadChunks: () => void this.requestLoadedChunksReload()
   })
 
@@ -336,23 +338,25 @@ export abstract class WorldRendererCommon {
 
   private async requestLoadedChunksReload() {
     try {
-      const worldView = this.displayOptions.worldView as {
-        reloadLoadedChunks?: () => void | Promise<void>
-      }
-
-      if (typeof worldView.reloadLoadedChunks === 'function') {
-        await worldView.reloadLoadedChunks()
-        return
-      }
-
-      const workerScope = globalThis as typeof globalThis & { WorkerGlobalScope?: typeof WorkerGlobalScope }
-      if (typeof workerScope.WorkerGlobalScope !== 'undefined' && globalThis instanceof workerScope.WorkerGlobalScope) {
-        // eslint-disable-next-line no-restricted-globals
-        self.postMessage({ type: 'reloadLoadedChunks' })
-      }
+      await this.askWorldView({ type: 'reloadLoadedChunks' })
     } catch (err) {
       console.error('[renderer] could not load the chunks again:', err)
     }
+  }
+
+  /** The world view is on the page; the renderer may be in a worker, where it only has a `WorldViewWorker`. */
+  private async askWorldView(request: WorldViewRequest) {
+    const worldView = this.displayOptions.worldView as WorldViewWorker | WorldView
+    if ('handleRequest' in worldView) await worldView.handleRequest(request)
+    else self.postMessage(request)
+  }
+
+  /** Chunks the world generator is asked about that it has not answered yet. */
+  protected landInGenerator = 0
+
+  private generateLand(chunks: Int32Array) {
+    this.landInGenerator += chunks.length / 2
+    void this.askWorldView({ type: 'generateLand', chunks })
   }
 
   onReactivePlayerStateUpdated<T extends keyof PlayerStateReactive>(key: T, callback: (value: PlayerStateReactive[T]) => void, initial = true) {
@@ -453,6 +457,9 @@ export abstract class WorldRendererCommon {
 
   /** What a chunk looks like from far away (`farLandCells.ts`), for renderers that draw land beyond the render distance. */
   showLand?(cx: number, cz: number, cells: Uint32Array): void
+
+  /** What was given to `showLand` has the wrong colours now. */
+  protected landOutdated?(): void
 
   /** Average colour of every tile of the blocks atlas, for `showLand`. Undefined while no land is drawn. */
   protected getTileColors?(): Uint8Array | undefined
@@ -725,6 +732,11 @@ export abstract class WorldRendererCommon {
       this.blockEntities = blockEntities
     })
 
+    on('generatedLand', ({ requested, land }) => {
+      this.landInGenerator = Math.max(this.landInGenerator - requested, 0)
+      if (land) this.mesher.addGeneratedLand(land)
+    })
+
     on('chunkPosUpdate', ({ pos }) => this.updateViewerPosition(pos))
     on('renderDistance', d => {
       this.viewDistance = d
@@ -738,6 +750,7 @@ export abstract class WorldRendererCommon {
     // Not the moment to forget the chunks: the first ones of the new world may be here already, the old ones are unloaded one by one.
     on('onWorldSwitch', () => {
       this.protocolCustomBlocks.clear()
+      this.landInGenerator = 0
       for (const fn of this.onWorldSwitched) {
         try {
           fn()

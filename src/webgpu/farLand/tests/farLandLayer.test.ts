@@ -5,7 +5,7 @@ import { SectionFadeGPU } from '../../sectionFadeGPU'
 import type { FarLandGPU } from '../farLandGPU'
 import { FarLandLayer } from '../farLandLayer'
 import { FarLandTiles } from '../farLandTiles'
-import { MadeUpLand } from '../madeUpLand'
+import { MadeUpLand } from './madeUpLand'
 
 afterEach(() => vi.restoreAllMocks())
 

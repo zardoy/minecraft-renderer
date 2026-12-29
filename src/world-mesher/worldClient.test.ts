@@ -270,8 +270,10 @@ describe('WorldClient', () => {
     client.startWorld(options)
     expect(world().take('land')).toEqual([{ type: 'land', on: true }])
     const cells = Uint32Array.from({ length: 1024 }, (_, index) => index)
-    mesher(0).receive({ type: 'land', world: client.options!.id, chunks: Int32Array.of(5, -3, 6, -3), cells })
-    mesher(0).receive({ type: 'land', world: client.options!.id - 1, chunks: Int32Array.of(9, 9), cells: cells.subarray(512) })
+    const setup = mesher(0).take('setup').at(-1)!.setup
+    mesher(0).receive({ type: 'land', world: client.options!.id, setup, chunks: Int32Array.of(5, -3, 6, -3), cells })
+    mesher(0).receive({ type: 'land', world: client.options!.id, setup: setup - 1, chunks: Int32Array.of(8, 8), cells: cells.subarray(512) })
+    mesher(0).receive({ type: 'land', world: client.options!.id - 1, setup, chunks: Int32Array.of(9, 9), cells: cells.subarray(512) })
     expect(land.map(([cx, cz, words]) => [cx, cz, words.length, words[0]])).toEqual([
       [5, -3, 512, 0],
       [6, -3, 512, 512]

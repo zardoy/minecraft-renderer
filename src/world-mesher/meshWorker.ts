@@ -42,7 +42,7 @@ const paintLand = (job: LandJob) => {
   try {
     if (land) {
       const cells = land.paint(job)
-      toPage({ type: 'land', world: job.world, chunks: job.chunks, cells }, [job.chunks.buffer, cells.buffer] as ArrayBuffer[])
+      toPage({ type: 'land', world: job.world, setup: job.setup, chunks: job.chunks, cells }, [job.chunks.buffer, cells.buffer] as ArrayBuffer[])
     }
   } catch (error) {
     console.error('[mesher] the land of some chunks has no colours:', error)
