@@ -11,6 +11,7 @@
  * are `covered` and left out.
  */
 
+import { directionsOf, LAND_DIRECTIONS } from './landDirections'
 import { ColumnLevels, CROWN_LEVELS, FAR_LAND_LEVELS, TOP_BIAS } from './farLandCells'
 
 /** Tiles per side of the square that is kept of every level. */
@@ -69,17 +70,17 @@ export type CellWriter = {
   write(start: number, words: Uint32Array, count: number): void
 }
 
-/** Chunk offsets from the camera's chunk, nearest first. */
+/** Chunk offsets from the camera's chunk, nearest first, and the directions each of them is in (the first one and how many). */
 const spiral = (() => {
-  let offsets: Int8Array | undefined
+  let made: { offsets: Int8Array; directions: Uint8Array } | undefined
   return () => {
-    if (offsets) return offsets
+    if (made) return made
     const radius = RING_CHUNKS / 2
     const all: Array<[number, number]> = []
     for (let z = -radius; z < radius; z++) for (let x = -radius; x < radius; x++) if (x * x + z * z <= radius * radius) all.push([x, z])
     all.sort((a, b) => a[0] ** 2 + a[1] ** 2 - (b[0] ** 2 + b[1] ** 2))
-    offsets = Int8Array.from(all.flat())
-    return offsets
+    made = { offsets: Int8Array.from(all.flat()), directions: Uint8Array.from(all.flatMap(([x, z]) => directionsOf(x, z))) }
+    return made
   }
 })()
 
@@ -96,8 +97,9 @@ export class FarLandTiles {
   count = 0
   /** Changes when the picked tiles do. */
   version = 0
-  /** No land is missing nearer than this (blocks sideways from the camera, at most `reach`). */
-  completeUntil = 0
+  /** No land is missing nearer than this (blocks sideways from the camera, at most `reach`), by direction. */
+  readonly completeIn = new Float32Array(LAND_DIRECTIONS)
+  private readonly isKnown = new Uint8Array(LAND_DIRECTIONS)
 
   private reach = 0
   private cameraX = 0
@@ -230,7 +232,7 @@ export class FarLandTiles {
   /** Up to `limit` chunks (cx, cz pairs) whose cells are missing, nearest first. Each is asked for once until it goes out of range. */
   takeWanted(limit: number): Int32Array {
     const out: number[] = []
-    const offsets = spiral()
+    const { offsets } = spiral()
     const cameraCx = Math.floor(this.cameraX / 16)
     const cameraCz = Math.floor(this.cameraZ / 16)
     const maxChunks = this.reach / 16 + 2
@@ -254,6 +256,11 @@ export class FarLandTiles {
     return Int32Array.from(out)
   }
 
+  /** The same in all directions. */
+  get completeUntil(): number {
+    return Math.min(...this.completeIn)
+  }
+
   /** Whether `select` has anything to do. */
   get outdated(): boolean {
     return this.changed
@@ -266,14 +273,14 @@ export class FarLandTiles {
     this.count = 0
     for (const states of this.states) states.fill(NONE)
     if (!this.placed || this.reach <= 0) {
-      this.completeUntil = 0
+      this.completeIn.fill(0)
       return
     }
     const x0 = this.startX[COARSEST]!
     const z0 = this.startZ[COARSEST]!
     for (let tz = z0; tz < z0 + RING_TILES; tz++) for (let tx = x0; tx < x0 + RING_TILES; tx++) this.pick(COARSEST, tx, tz)
     for (let i = 0; i < this.count; i++) this.finishRecord(i * TILE_RECORD)
-    this.completeUntil = this.findMissing()
+    this.findMissing()
   }
 
   private pick(level: number, tx: number, tz: number): void {
@@ -366,16 +373,26 @@ export class FarLandTiles {
     records[at + 6] = low === -TOP_BIAS ? low : low - VOID_WALL
   }
 
-  private findMissing(): number {
-    const offsets = spiral()
+  private findMissing(): void {
+    const { completeIn, isKnown } = this
+    const { offsets, directions } = spiral()
     const cameraCx = Math.floor(this.cameraX / 16)
     const cameraCz = Math.floor(this.cameraZ / 16)
-    for (let i = 0; i < offsets.length; i += 2) {
+    completeIn.fill(this.reach)
+    isKnown.fill(0)
+    let open = LAND_DIRECTIONS
+    for (let i = 0; i < offsets.length && open > 0; i += 2) {
       const cx = cameraCx + offsets[i]!
       const cz = cameraCz + offsets[i + 1]!
       if (this.keepsChunk(cx, cz) && (this.chunks[chunkEntry(cx, cz)]! & ((PRESENT << COARSEST) | COVERED)) !== 0) continue
-      return Math.min(this.reach, Math.hypot(nearestOn(cx * 16, 16, this.cameraX), nearestOn(cz * 16, 16, this.cameraZ)))
+      const distance = Math.min(this.reach, Math.hypot(nearestOn(cx * 16, 16, this.cameraX), nearestOn(cz * 16, 16, this.cameraZ)))
+      for (let n = 0; n < directions[i + 1]!; n++) {
+        const direction = (directions[i]! + n) % LAND_DIRECTIONS
+        if (isKnown[direction]) continue
+        isKnown[direction] = 1
+        completeIn[direction] = distance
+        open--
+      }
     }
-    return this.reach
   }
 }

@@ -257,7 +257,7 @@ export function createFarLandCull(
   res: FarLandResources & { args: THREE.IndirectStorageBufferAttribute; frustumPlanes: THREE.StorageBufferAttribute },
   u: FarLandUniforms,
   cull: CullUniforms,
-  fog: Pick<CubeBlockUniforms, 'fogEnabled' | 'fogFar'>,
+  fog: Pick<CubeBlockUniforms, 'fogEnabled' | 'fogNear' | 'fogFar' | 'fogDirections'>,
   pyramid?: DepthPyramid
 ) {
   const land = landOf(res)
@@ -331,49 +331,60 @@ export function createFarLandCull(
       const index = node(cellIndex(tile.level, tile.x, tile.z, place.x, place.z)).toVar()
       const cell = readCell(land, index).toVar()
       const drawn = tile.mask.shiftRight(chunkInTile(tile.level, place.x, place.z)).bitAnd(uint(1))
-      If(drawn.equal(uint(1)).and(cell.y.notEqual(uint(0))), () => {
-        const surface = surfaceOf(cell).toVar()
-        const crown = readCrown(land, tile.level, index)
-        const hasCrown = crown.y.notEqual(uint(0)).toVar()
-        const crownTop = surfaceOf(crown).toVar()
-        const crownLow = lowOf(crown).toVar()
-        const isAboveEye = (y: any) => relativeY(y, cull).add(shift.y).greaterThanEqual(cull.cameraOffset.y)
-        // a trunk ends in the crown
-        If(
-          node(isAboveEye(surface))
-            .not()
-            .and(hasCrown.not().or(surface.lessThan(crownLow))),
-          () => {
-            mine.assign(uint(1))
-          }
-        )
-        If(hasCrown, () => {
-          If(node(isAboveEye(crownTop)).not(), () => {
-            mine.assign(mine.bitOr(uint(8)))
-          }).ElseIf(isAboveEye(crownLow), () => {
-            // where the trunk is nothing can be seen of the lower side
-            If(surface.lessThan(crownLow), () => {
-              crownEnd.assign(uint(FACE.down))
+      // what the fog hides would still stand out against the sky
+      const middle = vec3(startX.sub(cameraX), 0, startZ.sub(cameraZ)).add(vec3(float(size).div(2), 0, float(size).div(2)))
+      const inFog = fog.fogEnabled
+        .greaterThan(float(0.5))
+        .and(node(fogDistanceTsl(middle, fog.fogNear, fog.fogDirections)).greaterThan(fog.fogFar.add(float(size))))
+      If(
+        drawn
+          .equal(uint(1))
+          .and(cell.y.notEqual(uint(0)))
+          .and(node(inFog).not()),
+        () => {
+          const surface = surfaceOf(cell).toVar()
+          const crown = readCrown(land, tile.level, index)
+          const hasCrown = crown.y.notEqual(uint(0)).toVar()
+          const crownTop = surfaceOf(crown).toVar()
+          const crownLow = lowOf(crown).toVar()
+          const isAboveEye = (y: any) => relativeY(y, cull).add(shift.y).greaterThanEqual(cull.cameraOffset.y)
+          // a trunk ends in the crown
+          If(
+            node(isAboveEye(surface))
+              .not()
+              .and(hasCrown.not().or(surface.lessThan(crownLow))),
+            () => {
+              mine.assign(uint(1))
+            }
+          )
+          If(hasCrown, () => {
+            If(node(isAboveEye(crownTop)).not(), () => {
               mine.assign(mine.bitOr(uint(8)))
-            })
-          })
-        })
-        // over the cell itself neither side of an axis can be seen
-        const addSide = (camera: any, start: any, side: any, bit: number) => {
-          If(camera.lessThan(start).or(camera.greaterThan(start.add(float(size)))), () => {
-            If(sideBottom(land, tile, place.x, place.z, side, surface, u).lessThan(surface), () => {
-              mine.assign(mine.bitOr(uint(bit)))
-            })
-            If(hasCrown, () => {
-              If(crownSideBottom(land, tile, place.x, place.z, side, crownLow).lessThan(crownTop), () => {
-                mine.assign(mine.bitOr(uint(bit << 3)))
+            }).ElseIf(isAboveEye(crownLow), () => {
+              // where the trunk is nothing can be seen of the lower side
+              If(surface.lessThan(crownLow), () => {
+                crownEnd.assign(uint(FACE.down))
+                mine.assign(mine.bitOr(uint(8)))
               })
             })
           })
+          // over the cell itself neither side of an axis can be seen
+          const addSide = (camera: any, start: any, side: any, bit: number) => {
+            If(camera.lessThan(start).or(camera.greaterThan(start.add(float(size)))), () => {
+              If(sideBottom(land, tile, place.x, place.z, side, surface, u).lessThan(surface), () => {
+                mine.assign(mine.bitOr(uint(bit)))
+              })
+              If(hasCrown, () => {
+                If(crownSideBottom(land, tile, place.x, place.z, side, crownLow).lessThan(crownTop), () => {
+                  mine.assign(mine.bitOr(uint(bit << 3)))
+                })
+              })
+            })
+          }
+          addSide(cameraX, startX, sideX, 2)
+          addSide(cameraZ, startZ, sideZ, 4)
         }
-        addSide(cameraX, startX, sideX, 2)
-        addSide(cameraZ, startZ, sideZ, 4)
-      })
+      )
     })
     faces.element(lane).assign(mine)
     workgroupBarrier()
@@ -571,7 +582,7 @@ export function createFarLandMaterial(res: FarLandResources, u: FarLandUniforms,
     const lit = color.mul(sideShadingTsl(int(face), block.shadingTheme, block.cardinalLight)).mul(light)
     vColor.assign(effects.switches.colorGrading ? colorGrade(lit, effects.uniforms) : lit)
     vDepth.assign(depth)
-    vFogDepth.assign(fogDistanceTsl(relativePos, block.fogNear))
+    vFogDepth.assign(fogDistanceTsl(relativePos, block.fogNear, block.fogDirections))
 
     const clip = node(cameraProjectionMatrix.mul(modelViewMatrix.mul(vec4(relativePos, 1)))).toVar()
     // depth is reversed: smaller is farther

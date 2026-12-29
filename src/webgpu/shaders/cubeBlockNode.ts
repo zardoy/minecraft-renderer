@@ -48,7 +48,7 @@ import { WORD0, WORD1, WORD2, WORD3 } from '../../mesher-shared/shaderCubeFormat
 import { FACE_BASE, FACE_DU, FACE_DV, FACE_NORMAL } from './faceTables'
 import { faceUvTsl } from './faceUvTsl'
 import { storageTyped, ivec2n, node } from './tslCompat'
-import { fogDistanceTsl } from './fogNode'
+import { createFogDirections, fogDistanceTsl } from './fogNode'
 import { colorGrade, cubeSkyLight, emissionAlpha, facingSun, leafSway, shadowCoord } from './blockEffectsNode'
 import type { BlockEffectsGPU } from '../blockEffectsGPU'
 import { DRAW_CHUNK_QUADS, VISIBLE_SENTINEL, listPlace } from '../cullCompute'
@@ -60,7 +60,7 @@ import { DEFAULT_LIGHTMAP_PARAMS, type BlockLightmapParams } from '../../lib/blo
 /** Uniforms mirrored from the GLSL material, exposed for the renderer to drive. */
 export type CubeBlockUniforms = ReturnType<typeof createCubeBlockUniforms>
 
-export function createCubeBlockUniforms() {
+export function createCubeBlockUniforms(fogDirections = createFogDirections()) {
   return {
     // Held as vec3 and converted with int() at use sites: TSL's typed-uniform overloads
     // don't cover ivec3, and section indices are exact in float32 at any renderable range.
@@ -76,7 +76,8 @@ export function createCubeBlockUniforms() {
     fogColor: uniform(new THREE.Color(0xff_ff_ff)),
     fogNear: uniform(1),
     fogFar: uniform(1000),
-    fogEnabled: uniform(0)
+    fogEnabled: uniform(0),
+    fogDirections
   }
 }
 
@@ -272,7 +273,7 @@ export function createCubeBlockNodeMaterial(
       vShadowFacing.assign(vec2(facingSun(normal, fx.uniforms), length(relativePos.xz)))
     }
 
-    vFogDepth.assign(fogDistanceTsl(relativePos, u.fogNear))
+    vFogDepth.assign(fogDistanceTsl(relativePos, u.fogNear, u.fogDirections))
     if (opts.fade && vFade) {
       const columnCenter = sectionBase.add(u.originDelta).sub(u.cameraOriginFrac).xz.add(8)
       vFade.assign(vec4(facePos.add(blockLocal), opts.fade.visibility({ x: sX, y: sY, z: sZ }, columnCenter)))

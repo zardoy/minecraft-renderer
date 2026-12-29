@@ -91,6 +91,8 @@ export const RENDERER_DEFAULT_OPTIONS = {
   rendererFuturisticReveal: false as boolean,
   /** vanilla Chunk Fade: new chunks dissolve in (ms, 0 = off) */
   chunkFadeMs: 750,
+  /** WebGPU: land beyond the render distance, up to this many chunks (0 = off) */
+  farLandDistance: 0,
   rendererSmartCull: true as boolean,
   rendererPerfDebugOverlay: false as boolean,
   disableBlockEntityTextures: false as boolean,
@@ -431,6 +433,14 @@ export const RENDERER_OPTIONS_META: Partial<Record<RendererDefaultOptionKey, Ren
     max: 2000,
     unit: ' ms'
   },
+  farLandDistance: {
+    text: 'Far land',
+    tooltip:
+      'Draws simple land beyond the render distance, up to this many chunks away. 0 is off. In singleplayer all of it is there at once, on servers the places you have been to. WebGPU only, not in the Nether.',
+    min: 0,
+    max: 62,
+    unit: ' chunks'
+  },
   rendererSmartCull: {
     text: 'Smart Cull',
     tooltip: 'Skip drawing blocks and entities in sections the camera cannot see into. Big GPU saving underground and in dense worlds.'
@@ -580,6 +590,7 @@ export const RENDERER_RENDER_GUI_SECTIONS: ReadonlyArray<{
       'cloudsRendering',
       'wavingGrass',
       'chunkFadeMs',
+      'farLandDistance',
       'animatedTextures',
       'mipmapLevels',
       'sunShadows',

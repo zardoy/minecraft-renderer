@@ -5,6 +5,8 @@ import { SectionFadeGPU } from '../../sectionFadeGPU'
 import type { FarLandGPU } from '../farLandGPU'
 import { FarLandLayer } from '../farLandLayer'
 import { FarLandTiles } from '../farLandTiles'
+import { LAND_DIRECTIONS } from '../landDirections'
+import type { FogDirections } from '../../shaders/fogNode'
 import { MadeUpLand } from './madeUpLand'
 
 afterEach(() => vi.restoreAllMocks())
@@ -132,7 +134,7 @@ describe('FarLandLayer', () => {
     expect(test.gpu).toBeUndefined()
   })
 
-  it('moves the fog out only as far as the land is complete', () => {
+  it('moves the fog out only as far as the land is complete, in every direction for itself', () => {
     const test = setup()
     test.layer.setSource({
       request(chunks) {
@@ -142,7 +144,20 @@ describe('FarLandLayer', () => {
       }
     })
     test.run(12_000)
-    expect(test.world.skyboxRenderer.landDistance).toBeGreaterThan(180)
-    expect(test.world.skyboxRenderer.landDistance).toBeLessThanOrEqual(12 * 16 - 8)
+    // all of it to the west
+    expect(test.world.skyboxRenderer.landDistance).toBeGreaterThan(315)
+    const fog = { differ: { value: 0 }, nearer: { array: Array(LAND_DIRECTIONS).fill(1) } }
+    const aim = (far: number, least: number) => {
+      test.layer.aimFog(fog as unknown as FogDirections, far, least)
+      return [0, LAND_DIRECTIONS / 2].map(direction => far / fog.nearer.array[direction]!) as [number, number]
+    }
+    const [east, west] = aim(320, 64)
+    expect(west).toBeGreaterThan(315)
+    expect(east).toBeGreaterThan(150)
+    expect(east).toBeLessThanOrEqual(12 * 16 - 8)
+    expect(fog.differ.value).toBe(1)
+    // the fog of the real chunks is farther away than all land
+    expect(aim(400, 400)).toEqual([400, 400])
+    expect(fog.differ.value).toBe(0)
   })
 })

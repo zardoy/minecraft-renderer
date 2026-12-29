@@ -19,6 +19,7 @@ import { GlobalLegacyBufferGPU } from './globalLegacyBufferGPU'
 import { gpuStorageHost } from './gpuStorage'
 import { createChunkIndex, createCullUniforms, updateFrustumPlanes } from './cullCompute'
 import { createCubeBlockNodeMaterial, createCubeBlockUniforms } from './shaders/cubeBlockNode'
+import { createFogDirections } from './shaders/fogNode'
 import { createLegacyBlockNodeMaterial, createLegacyBlockUniforms } from './shaders/legacyBlockNode'
 import { detectWebGpuSupport, maxFacesForLimits, type WebGpuSupport } from './capabilities'
 import { WorldPass, runCompute } from './worldPass'
@@ -115,9 +116,10 @@ export class DocumentRendererGPU {
   readonly blend: GlobalLegacyBufferGPU
 
   readonly cullUniforms = createCullUniforms()
-  readonly cubeUniforms = createCubeBlockUniforms()
-  readonly legacyUniforms = createLegacyBlockUniforms()
-  readonly blendUniforms = createLegacyBlockUniforms()
+  readonly fogDirections = createFogDirections()
+  readonly cubeUniforms = createCubeBlockUniforms(this.fogDirections)
+  readonly legacyUniforms = createLegacyBlockUniforms(this.fogDirections)
+  readonly blendUniforms = createLegacyBlockUniforms(this.fogDirections)
 
   /** Which sections the camera can see into (Smart Cull); fed by the world renderer, read by the cull passes. */
   readonly occlusion = new OcclusionGrid()

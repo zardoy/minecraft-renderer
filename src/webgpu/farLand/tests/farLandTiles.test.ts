@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { LAND_DIRECTIONS } from '../landDirections'
 
 import { cellTop, COLUMN_WORDS, FAR_LAND_LEVELS, packCell, TOP_BIAS } from '../farLandCells'
 import {
@@ -196,6 +197,10 @@ describe('FarLandTiles', () => {
     load((cx, cz) => !(cx === 10 && cz === 0))
     tiles.select()
     expect(tiles.completeUntil).toBe(10 * 16 - 8)
+    // the other directions do not mind: east is the first and the last one
+    const near = [...tiles.completeIn.keys()].filter(direction => tiles.completeIn[direction]! < MAX_REACH)
+    expect(near.length).toBeLessThanOrEqual(4)
+    expect(near).toEqual(expect.arrayContaining([0, LAND_DIRECTIONS - 1]))
     // real blocks there are as good
     tiles.setCovered(10, 0, true)
     tiles.select()

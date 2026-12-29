@@ -589,8 +589,10 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.farLand.update(start, deltaTime)
     this.skyboxRenderer.update(this.getCameraPosition(), this.viewDistance, deltaTime)
     const fog = this.scene.fog as THREE.Fog | null
-    if (fog) this.scene.fogNode ??= createSceneFogNode(fog)
+    const { fogDirections } = this.documentRenderer
+    if (fog) this.scene.fogNode ??= createSceneFogNode(fog, fogDirections)
     this.documentRenderer.setFog(fog?.color ?? null, fog?.near, fog?.far)
+    this.farLand.aimFog(fogDirections, fog?.far ?? 0, this.skyboxRenderer.fogEndOfChunks)
 
     const from = this.getCameraPosition()
     // from where the third-person camera is, not the player: it can see sections around a corner that the player cannot

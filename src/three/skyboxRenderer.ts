@@ -32,6 +32,8 @@ export class SkyboxRenderer {
   private viewDistance = 4
   /** Land is drawn up to this many blocks, beyond the view distance too (`FarLandLayer`, 0 = no such land): fog and sky reach as far. */
   landDistance = 0
+  /** Where the fog ended in the air without that land. */
+  fogEndOfChunks = 0
   private temperature = DEFAULT_TEMPERATURE
   private inWater = false
   private waterBreathing = false
@@ -189,6 +191,7 @@ export class SkyboxRenderer {
 
       this.skyMesh = new THREE.Mesh(geometry, material)
       this.skyMesh.renderOrder = SKY_PLANE_RENDER_ORDER
+      this.skyMesh.userData.isSky = true
       this.scene.add(this.skyMesh)
     }
 
@@ -376,6 +379,7 @@ export class SkyboxRenderer {
     if (showImage) this.tempColor.copy(this.imageHorizonColor)
     else this.tempColor.setRGB(red, green, blue)
     const fogEnd = viewDistance * this.distanceFactor
+    this.fogEndOfChunks = fogEnd
     const reach = Math.max(1, this.landDistance / fogEnd)
     this.applyFog(this.tempColor, AIR_FOG_NEAR, fogEnd * reach)
     // scaled around the camera like the fog: the sky looks the same
