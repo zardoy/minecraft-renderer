@@ -1,3 +1,4 @@
+import { WATER_DEPTH_SCALE } from '../mesher-shared/shared'
 import { type Color, waterTint } from '../mesher-shared/tints'
 import type { BlockFacts } from './blockFacts'
 import type { LiquidTexture } from './blockModels'
@@ -15,6 +16,8 @@ const sideShade = (name: string) => ({ east: 0.6, west: 0.6, south: 0.8, north: 
 export type LiquidSurroundings = {
   factsAt: (cell: number) => BlockFacts
   isLoaded: (cell: number) => boolean
+  /** Blocks of water from this cell down, with it. */
+  waterDepth: (cell: number) => number
   /** 0 to 15 */
   blockLight: (cell: number) => number
   skyLight: (cell: number) => number
@@ -45,6 +48,12 @@ export const addLiquid = (
     const first = east + south * 3
     return Math.max(heights[first]!, heights[first + 1]!, heights[first + 3]!, heights[first + 4]!)
   }
+  /** Of the water below the surface: the middle of the blocks that have it at this corner. */
+  const cornerDepth = (east: number, south: number) => {
+    const around4 = [0, -1].flatMap(x => [0, -1].map(z => cell + step([east + x, 0, south + z])))
+    const depths = around4.filter(at => around.factsAt(at).liquid === 'water').map(at => around.waterDepth(at))
+    return depths.reduce((sum, depth) => sum + depth, 0) / depths.length - 1 + cornerHeight(east, south)
+  }
   const color: Color = liquid === 'water' ? waterTint(biome).color : [1, 1, 1]
 
   for (const { name, front, corners, cells, direction } of SIDES) {
@@ -64,6 +73,8 @@ export const addLiquid = (
       const lights = around.smoothLighting ? [beside, ...cells[corner]!.map(offset => cell + offset)] : [beside]
       const average = (light: (cell: number) => number) => lights.reduce((sum, at) => sum + light(at), 0) / lights.length / 15
       const [blockLight, skyLight] = [average(around.blockLight), average(around.skyLight)]
+      out.depths[face + corner] = liquid === 'water' && name === 'up' ? Math.max(1, Math.round(cornerDepth(cx, cz) * WATER_DEPTH_SCALE)) : 0
+      out.depths[back + corner] = 0
       for (const [quad, normal] of [
         [face, direction],
         [back, away]

@@ -206,7 +206,7 @@ export class WorldHost {
       if (!next) return
       const snapshot = world.nextJob(this.now())
       if (!snapshot) return
-      const { sx, sy, sz, revision, states, light, biomes, missingColumns, group, groupSize } = snapshot
+      const { sx, sy, sz, revision, states, light, biomes, waterBelow, missingColumns, group, groupSize } = snapshot
       snapshot.free()
       const job: MeshJob = {
         type: 'job',
@@ -214,11 +214,14 @@ export class WorldHost {
         setup: this.setup,
         group,
         groupSize,
-        snapshot: { sx, sy, sz, revision, states, light, biomes, missingColumns },
+        snapshot: { sx, sy, sz, revision, states, light, biomes, waterBelow, missingColumns },
         customModels: this.customModels.get(`${sx},${sz}`)
       }
       next.jobs.push(`${sx},${sy},${sz}`)
-      next.port.postMessage(job, [states.buffer as ArrayBuffer, light.buffer as ArrayBuffer, biomes.buffer as ArrayBuffer])
+      next.port.postMessage(
+        job,
+        [states, light, biomes, waterBelow].map(({ buffer }) => buffer as ArrayBuffer)
+      )
     }
   }
 

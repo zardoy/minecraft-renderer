@@ -37,6 +37,9 @@ export type MesherGeometryBucketData = {
   indices: Uint32Array | Uint16Array
 }
 
+/** Water is counted down to 16 blocks, so that it fits into a byte. */
+export const WATER_DEPTH_SCALE = 15
+
 /** Everything there is to draw of one section. */
 export type MesherGeometryOutput = MesherGeometryBucketData &
   BlockEntityMetadata & {
@@ -47,7 +50,13 @@ export type MesherGeometryOutput = MesherGeometryBucketData &
     /** How many blocks can be seen. */
     blocksCount: number
     /** Drawn after everything else: water, stained glass, ice. */
-    blend?: MesherGeometryBucketData
+    blend?: MesherGeometryBucketData & {
+      /**
+       * Of the corners of the water, which comes first: how deep it is there, in 1/`WATER_DEPTH_SCALE` of a block. Only its surface seen
+       * from above has a depth, the corners of the other faces have 0. Not there without water.
+       */
+      waterDepths?: Uint8Array
+    }
     /** Faces for the cube shaders. */
     shaderCubes?: {
       words: Uint32Array

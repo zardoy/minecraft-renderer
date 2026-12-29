@@ -11,6 +11,7 @@ const atlas = { width: 64, height: 32, tileSize: 16, textures: { oak_leaves: { u
 const config = (overrides: Partial<WorldRendererConfig> = {}): WorldRendererConfig => ({
   ...defaultWorldRendererConfig,
   wavingGrass: false,
+  waterEffects: false,
   colorGrading: 'off',
   sunShadows: 'off',
   bloom: false,

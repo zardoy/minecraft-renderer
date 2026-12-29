@@ -1,7 +1,7 @@
 //! The whole life of a world at random, and the promises of world.rs one by one.
 
 use super::*;
-use crate::block_traits::{COVER, CROWN, LOOK_THROUGH};
+use crate::block_traits::{COVER, CROWN, LOOK_THROUGH, WATER as WATER_TRAIT};
 use crate::column_store::BLOCK_SECTION_VOLUME;
 use crate::column_store::{Blocks, Channel, Light};
 use std::collections::BTreeMap;
@@ -22,16 +22,17 @@ const STONE: u16 = 1;
 const TORCH: u16 = 2;
 const LEAVES: u16 = 3;
 const FLOWER: u16 = 4;
-const STATES: usize = 5;
+const WATER: u16 = 5;
+const STATES: usize = 6;
 /// Has no light table entry and is not among the random blocks.
-const CARPET: u16 = 5;
+const CARPET: u16 = 6;
 /// Hangs above the ground. Not among the random blocks either.
-const MOSS: u16 = 6;
+const MOSS: u16 = 7;
 const SECTIONS: usize = 3;
 const HEIGHT: usize = SECTIONS * 16;
 
 fn tables() -> LightTables {
-    LightTables::new(&[0, 0, 14, 0, 0], &[0, 15, 0, 1, 0], &[0; STATES])
+    LightTables::new(&[0, 0, 14, 0, 0, 0], &[0, 15, 0, 1, 0, 1], &[0; STATES])
 }
 
 /// Of the block states of these tests. `never_drawn`: like air.
@@ -40,6 +41,7 @@ fn traits(never_drawn: &[u16]) -> BlockTraits {
     table[FLOWER as usize] = LOOK_THROUGH;
     table[CARPET as usize] = COVER;
     table[MOSS as usize] = CROWN;
+    table[WATER as usize] = WATER_TRAIT;
     never_drawn.iter().for_each(|&state| table[state as usize] = INVISIBLE | LOOK_THROUGH);
     BlockTraits::new(table).unwrap()
 }
@@ -57,12 +59,14 @@ fn sections_of(blocks: &[u16]) -> Vec<SectionData> {
         .collect()
 }
 
-/// Ground with holes, some plants and lamps, air above.
+/// Ground with holes, some plants and lamps, air above. Every second time a lake on it.
 fn random_blocks(random: &mut Random) -> Vec<u16> {
     let ground = 4 + random.next(24);
+    let lake = (ground + random.next(2) * random.next(24)).min(40);
     (0..HEIGHT * 256)
         .map(|index| match index / 256 {
             y if y < ground => if random.next(6) == 0 { AIR } else { STONE },
+            y if y < lake => if random.next(60) == 0 { STONE } else { WATER },
             y if y < ground + 3 && random.next(30) == 0 => 1 + random.next(STATES - 1) as u16,
             _ => AIR,
         })
@@ -612,4 +616,43 @@ fn land_is_sent_again_only_when_it_is_asked_for_or_different() {
     world.set_land(false);
     world.request_land([(0, 0)]);
     assert_eq!((world.take_land(9), world.land().is_none()), (None, true));
+}
+
+/// Of the block column in the middle of the section.
+fn water_below_job(world: &mut World, key: SectionKey, now: f64) -> Option<u8> {
+    while world.work(now) == Work::Done {}
+    let mut found = None;
+    while let Some(Job { snapshot, .. }) = world.next_job(now) {
+        if snapshot.key == key {
+            found = Some(snapshot.water_below.get(9 + 9 * 18).copied().unwrap_or(0));
+        }
+    }
+    found
+}
+
+#[test]
+fn a_snapshot_knows_how_deep_its_water_is() {
+    // water from 1 to 20: the surface is in the second section
+    let lake = |bottom: usize| -> Vec<u16> {
+        (0..HEIGHT * 256).map(|index| if index / 256 < bottom { STONE } else if index / 256 <= 20 { WATER } else { AIR }).collect()
+    };
+    let mut world = world(|_| {});
+    world.load_column((0, 0), sections_of(&lake(1)), None, 0.0);
+    assert_eq!(water_below_job(&mut world, (0, 1, 0), 1000.0), Some(14), "not counted further than it can be seen");
+
+    // the bottom comes up, none of it touches the section with the surface
+    assert_eq!(world.set_block(8, 9, 8, STONE, true), Some(WATER));
+    assert_eq!(water_below_job(&mut world, (0, 1, 0), 1000.0), Some(5));
+    // under the new bottom it does not matter
+    world.set_block(8, 5, 8, STONE, true);
+    assert_eq!(water_below_job(&mut world, (0, 1, 0), 1000.0), None);
+    world.set_block(8, 9, 8, WATER, true);
+    assert_eq!(water_below_job(&mut world, (0, 1, 0), 1000.0), Some(9));
+
+    // sent again, only the depth is different
+    world.load_column((0, 0), sections_of(&lake(12)), None, 1000.0);
+    assert_eq!(water_below_job(&mut world, (0, 1, 0), 2000.0), Some(3));
+    // no surface in reach: nothing to know
+    world.load_column((0, 0), sections_of(&vec![WATER; HEIGHT * 256]), None, 2000.0);
+    assert_eq!(water_below_job(&mut world, (0, 1, 0), 3000.0), Some(0));
 }

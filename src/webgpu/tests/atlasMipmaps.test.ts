@@ -108,7 +108,7 @@ describe('the setting', () => {
     const effects = new BlockEffectsGPU({ width: 16, height: 16, tileSize: 16, textures: {} } as any, new THREE.Texture())
     const sync = (mipmapLevels: number) =>
       effects.sync(
-        { ...defaultWorldRendererConfig, wavingGrass: false, colorGrading: 'off', sunShadows: 'off', bloom: false, mipmapLevels },
+        { ...defaultWorldRendererConfig, wavingGrass: false, waterEffects: false, colorGrading: 'off', sunShadows: 'off', bloom: false, mipmapLevels },
         0,
         new THREE.Vector3()
       )

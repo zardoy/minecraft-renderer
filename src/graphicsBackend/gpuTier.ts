@@ -70,6 +70,7 @@ export function isWeakMobileGpu(renderer: string | undefined): boolean {
 export function weakGpuDefaults(weak: boolean) {
   return {
     sunShadows: (weak ? 'off' : 'normal') as 'off' | 'normal' | 'soft',
+    waterEffects: !weak,
     colorGrading: (weak ? 'off' : 'warm') as 'off' | 'warm' | 'cinematic' | 'vivid',
     /**
      * One mesher worker instead of two: on a Mali-G57 phone (8 cores) the second worker competed with the main thread, a 20 s walk over

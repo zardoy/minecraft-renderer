@@ -599,6 +599,16 @@ export class WorldSnapshot {
         return ret >>> 0;
     }
     /**
+     * 18² entries or none, see `Snapshot::water_below`.
+     * @returns {Uint8Array}
+     */
+    get waterBelow() {
+        const ret = wasm.worldsnapshot_waterBelow(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
      * @returns {number}
      */
     get missingColumns() {

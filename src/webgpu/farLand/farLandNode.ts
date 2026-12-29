@@ -43,12 +43,15 @@ import type { BlockEffectsGPU } from '../blockEffectsGPU'
 import { ARGS_LENGTH, ARG_COUNTER, DRAW_CHUNK_QUADS, VISIBLE_SENTINEL, behindPyramid, type CullUniforms } from '../cullCompute'
 import type { DepthPyramid } from '../depthPyramid'
 import { colorGrade } from '../shaders/blockEffectsNode'
+import { waterSurface } from '../shaders/waterNode'
 import { applyLightmapTsl, sideShadingTsl, type CubeBlockUniforms } from '../shaders/cubeBlockNode'
 import { fogDistanceTsl } from '../shaders/fogNode'
 import { node, storageTyped, workgroupArrayTyped } from '../shaders/tslCompat'
 import { CROWN_LEVELS, DROP_SHIFT, TOP_BIAS, TOP_MASK, WATER_BIT } from './farLandCells'
 import { Beyond, MAX_TILES, RING_TILES, TILES_PER_LEVEL, TILE_CELLS, TOTAL_CELLS, TOTAL_CROWNS, VOID_WALL } from './farLandTiles'
 
+/** Of all water out here, in blocks: about that of a river, the data does not have it. */
+const WATER_DEPTH = 8
 /** How far the surface of water is below the top of its block. */
 const WATER_DROP = 1 - 8 / 9
 /** Moves the far land back a little: where it lies in a real face (while a chunk fades in), the real one is in front. */
@@ -460,6 +463,8 @@ export function createFarLandMaterial(res: FarLandResources, u: FarLandUniforms,
   /** x: shading of the corners of a top, y: blocks above the foot of a wall, z: how much of the shading of walls and of the grain (less on water). */
   const vDetail = vec3(1).toVar('vDetail').toVarying()
 
+  /** xyz: from the eye, w: sky light of the surface of water, -1 on everything else. */
+  const vWater = effects.switches.water ? vec4(0).toVar('vWater').toVarying() : undefined
   /** Blocks below the top of a wall next to real chunks, 0 on everything else. */
   const vDepth = float(0).toVar('vDepth').toVarying()
 
@@ -582,6 +587,7 @@ export function createFarLandMaterial(res: FarLandResources, u: FarLandUniforms,
     const lit = color.mul(sideShadingTsl(int(face), block.shadingTheme, block.cardinalLight)).mul(light)
     vColor.assign(effects.switches.colorGrading ? colorGrade(lit, effects.uniforms) : lit)
     vDepth.assign(depth)
+    vWater?.assign(vec4(relativePos, select(isTop.and(water.greaterThan(0.5)), skyLight, float(-1))))
     vFogDepth.assign(fogDistanceTsl(relativePos, block.fogNear, block.fogDirections))
 
     const clip = node(cameraProjectionMatrix.mul(modelViewMatrix.mul(vec4(relativePos, 1)))).toVar()
@@ -607,6 +613,13 @@ export function createFarLandMaterial(res: FarLandResources, u: FarLandUniforms,
     )
     const color = mix(vColor, stone, smoothstep(UNDERGROUND.from, UNDERGROUND.to, vDepth))
     const out = vec4(node(color).mul(shade), 1).toVar()
+    if (vWater) {
+      const { xyz: offset, w: sky } = node(vWater)
+      If(sky.greaterThanEqual(0), () => {
+        const place = offset.add(block.cameraOriginFrac).sub(block.originDelta).add(effects.uniforms.swayOriginMod).xz
+        out.rgb.assign(waterSurface({ lit: out.rgb, depth: float(WATER_DEPTH), offset, place, sky, sun: float(1) }, effects.uniforms).rgb)
+      })
+    }
     If(block.fogEnabled.greaterThan(0.5), () => {
       out.rgb.assign(mix(out.rgb, block.fogColor, smoothstep(block.fogNear, block.fogFar, vFogDepth)))
     })

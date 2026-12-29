@@ -18,6 +18,7 @@ export const meshSignature = (geometry: MesherGeometryOutput | undefined): strin
     for (const name of ['positions', 'normals', 'uvs', 'indices'] as const) shape = hashBytes(shape, bucket[name])
     for (const name of ['colors', 'skyLights', 'blockLights'] as const) shading = hashBytes(shading, bucket[name])
   }
+  shading = hashBytes(shading, geometry?.blend?.waterDepths)
   if (geometry?.shaderCubes?.count) shape = hashBytes(shape, geometry.shaderCubes.words)
   return `${shape.toString(36)}:${shading.toString(36)}`
 }

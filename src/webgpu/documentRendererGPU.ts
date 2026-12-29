@@ -15,7 +15,7 @@
 import * as THREE from 'three/webgpu'
 
 import { GlobalBlockBufferGPU } from './globalBlockBufferGPU'
-import { GlobalLegacyBufferGPU } from './globalLegacyBufferGPU'
+import { type AtlasTile, GlobalLegacyBufferGPU } from './globalLegacyBufferGPU'
 import { gpuStorageHost } from './gpuStorage'
 import { createChunkIndex, createCullUniforms, updateFrustumPlanes } from './cullCompute'
 import { createCubeBlockNodeMaterial, createCubeBlockUniforms } from './shaders/cubeBlockNode'
@@ -75,6 +75,11 @@ function useWebGLViewports(renderer: THREE.WebGPURenderer): void {
     if (target) target.viewport.set(x * ratio, top * ratio, width * ratio, height * ratio)
     else setCanvasViewport(x, top, width, height)
   }
+}
+
+function waterTileOf({ textures, suSv = 0 }: DocumentRendererGPUOptions['atlasJson']): AtlasTile | undefined {
+  const tile = textures.water_still
+  return tile && { u: tile.u, v: tile.v, su: tile.su ?? suSv, sv: tile.sv ?? suSv }
 }
 
 /** three's renderer the way this backend uses it, for the world and for the menu background. */
@@ -190,7 +195,7 @@ export class DocumentRendererGPU {
     this.cutoutBlocks = new GlobalBlockBufferGPU(storage, { initialCapacityFaces: 128_000, maxCapacityFaces: maxFacesForLimits(limits) })
     const maxQuads = Math.floor(Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize) / 16 / 4)
     this.legacy = new GlobalLegacyBufferGPU(storage, { maxCapacityQuads: maxQuads, swayAtlas: opts.atlasJson })
-    this.blend = new GlobalLegacyBufferGPU(storage, { initialCapacityQuads: 32_000, maxCapacityQuads: maxQuads })
+    this.blend = new GlobalLegacyBufferGPU(storage, { initialCapacityQuads: 32_000, maxCapacityQuads: maxQuads, waterTile: waterTileOf(opts.atlasJson) })
 
     const shared = {
       renderer,

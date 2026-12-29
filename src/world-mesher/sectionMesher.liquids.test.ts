@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest'
-import type { MesherGeometryOutput } from '../mesher-shared/shared'
+import { type MesherGeometryOutput, WATER_DEPTH_SCALE } from '../mesher-shared/shared'
+import { step } from './snapshot'
 import { meshOf, prepareMesher, type Quad, quadsOf, stateOf, TestSection } from './testSection'
 
 const VERSION = '1.21.4'
@@ -141,5 +142,60 @@ describe('where they are drawn', () => {
     expect(water![2]).toBeGreaterThan(water![0]!)
     const others = Array.from({ length: 60 }, (_, biome) => String(colorsOf(biome)[1]))
     expect(new Set(others).size).toBeGreaterThan(3)
+  })
+})
+
+describe('the depth of the surface', () => {
+  /** In blocks, by corner: north west, north east, south west, south east. */
+  const depthsOf = (section: TestSection, x: number, y: number, z: number) => {
+    const { blend } = meshOf(section)
+    const quads = quadsOf(blend)
+    const index = quads.findIndex(quad => isTop(quad) && inBlock(x, y, z)(quad))
+    const depth = (cornerX: number, cornerZ: number) => {
+      const corner = quads[index]!.corners.findIndex(({ position }) => Math.round(position[0]!) === x + cornerX && Math.round(position[2]!) === z + cornerZ)
+      return blend!.waterDepths![index * 4 + corner]! / WATER_DEPTH_SCALE
+    }
+    return [depth(0, 0), depth(1, 0), depth(0, 1), depth(1, 1)].map(value => Math.round(value * 10) / 10)
+  }
+  /** Still water down to `bottom`. */
+  const fill = (section: TestSection, x: number, z: number, bottom: number, top: number) => {
+    for (let y = bottom; y <= top; y++) section.set(x, y, z, 'water')
+    return section
+  }
+
+  it('is counted to the ground, at a corner the middle of the water around it', () => {
+    expect(depthsOf(fill(new TestSection(VERSION), 4, 4, 8, 10), 4, 10, 4)).toEqual([2.9, 2.9, 2.9, 2.9])
+    const section = fill(fill(new TestSection(VERSION), 4, 4, 8, 10), 5, 4, 4, 10)
+    expect(depthsOf(section, 4, 10, 4)).toEqual([2.9, 4.9, 2.9, 4.9])
+    expect(depthsOf(section, 5, 10, 4)).toEqual([4.9, 6.9, 4.9, 6.9])
+  })
+
+  it('goes through plants and other things in the water', () => {
+    const section = fill(new TestSection(VERSION), 4, 4, 2, 10).set(4, 3, 4, 'kelp_plant').set(4, 5, 4, 'oak_fence', { waterlogged: 'true' })
+    expect(depthsOf(section, 4, 10, 4)[0]).toBe(8.9)
+    expect(depthsOf(section.set(4, 5, 4, 'stone'), 4, 10, 4)[0]).toBe(4.9)
+  })
+
+  it('goes on below the section, as far as it matters', () => {
+    const section = fill(new TestSection(VERSION), 4, 4, -1, 2)
+    expect(depthsOf(section, 4, 2, 4)[0]).toBe(3.9)
+    section.snapshot.waterBelow = new Uint8Array(18 * 18)
+    section.snapshot.waterBelow[step([5, 0, 5])] = 6
+    expect(depthsOf(section, 4, 2, 4)[0]).toBe(9.9)
+    section.snapshot.waterBelow[step([5, 0, 5])] = 14
+    expect(depthsOf(section, 4, 2, 4)[0]).toBe(15.9)
+    // not under dry ground
+    expect(depthsOf(section.set(4, -1, 4, 'stone'), 4, 2, 4)[0]).toBe(2.9)
+  })
+
+  it('is only told for water, and only for its surface seen from above', () => {
+    const { blend } = meshOf(new TestSection(VERSION).set(4, 4, 4, 'water').set(4, 4, 8, 'lava').set(8, 4, 4, 'glass').set(8, 4, 8, 'ice'))
+    const quads = quadsOf(blend)
+    expect(blend!.waterDepths!.length).toBe(12 * 4)
+    expect(quads.length).toBeGreaterThan(12)
+    for (const [index, quad] of quads.slice(0, 12).entries()) {
+      expect(blend!.waterDepths!.subarray(index * 4, index * 4 + 4).every(depth => depth > 0)).toBe(isTop(quad))
+    }
+    expect(meshOf(new TestSection(VERSION).set(8, 4, 8, 'ice')).blend!.waterDepths).toBeUndefined()
   })
 })

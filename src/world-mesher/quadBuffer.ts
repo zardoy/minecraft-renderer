@@ -15,8 +15,8 @@ const TRIANGLES = [
   [0, 2, 1, 1, 2, 3]
 ]
 
-const grown = (array: Float32Array) => {
-  const bigger = new Float32Array(array.length * 2)
+const grown = <T extends Float32Array | Uint8Array>(array: T): T => {
+  const bigger = new (array.constructor as new (length: number) => T)(array.length * 2)
   bigger.set(array)
   return bigger
 }
@@ -30,6 +30,8 @@ export class QuadBuffer {
   skyLights: Float32Array
   blockLights: Float32Array
   uvs: Float32Array
+  /** Of water, see `waterDepths` in the geometry. What `add` returned has the old values. */
+  depths: Uint8Array
   private orders: Uint8Array
 
   constructor(private capacity = 512) {
@@ -37,6 +39,7 @@ export class QuadBuffer {
     ;[this.positions, this.normals, this.colors] = [values(3), values(3), values(3)]
     ;[this.skyLights, this.blockLights, this.uvs] = [values(1), values(1), values(2)]
     this.orders = new Uint8Array(capacity)
+    this.depths = new Uint8Array(capacity * 4)
   }
 
   /** @returns the number of its first corner */
@@ -109,9 +112,8 @@ export class QuadBuffer {
     this.skyLights = grown(this.skyLights)
     this.blockLights = grown(this.blockLights)
     this.uvs = grown(this.uvs)
-    const orders = new Uint8Array(this.capacity * 2)
-    orders.set(this.orders)
-    this.orders = orders
+    this.orders = grown(this.orders)
+    this.depths = grown(this.depths)
     this.capacity *= 2
   }
 }

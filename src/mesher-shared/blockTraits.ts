@@ -14,12 +14,14 @@ export const BlockTrait = {
   joinsItsLike: 8,
   /** An opaque full cube, nothing behind it can be seen. */
   occluding: 16,
-  /** The collision boxes are one whole block. */
-  fullCube: 32,
+  /** Water, and everything that is in it. */
+  water: 32,
   /** From far above only what is below it counts: air, plants, torches. */
   lookThrough: 64,
   /** From far above it gives the block below another colour, but no height: a layer of snow, a carpet. */
   cover: 128,
+  /** The collision boxes are one whole block. Not a part of the table: only the TypeScript side reads it. */
+  fullCube: 256,
   /** Both bits: leaves and the caps of huge mushrooms. From far away they are drawn above the ground, not down to it. */
   crown: 64 | 128
 } as const
@@ -65,15 +67,18 @@ export const isSeeThrough = (name: string, transparent: boolean): boolean =>
   name in noOcclusions || (transparent && /glass|ice|leaves|copper_grate|spawner|^vault$/.test(name))
 
 /** They have no property that says so. */
-export const ALWAYS_IN_WATER = new Set(['seagrass', 'tall_seagrass', 'kelp', 'kelp_plant', 'bubble_column'])
+const ALWAYS_IN_WATER = new Set(['seagrass', 'tall_seagrass', 'kelp', 'kelp_plant', 'bubble_column'])
 
 /** Without collision boxes, but not to be looked through from above. */
 const SEEN_FROM_ABOVE = new Set(['water', 'lava', 'powder_snow', 'nether_portal', 'end_portal', 'end_gateway'])
 
+/** `block` can be of 1.12 and older, then it has no properties and water is a block of its own. */
+export const isInWater = (block: Block, name: string): boolean =>
+  name === 'water' || ALWAYS_IN_WATER.has(name) || String(block.getProperties().waterlogged) === 'true'
+
 const isLookedThrough = (block: Block, name: string): boolean => {
   if (name in invisibleBlocks) return true
-  if (block.boundingBox !== 'empty' || SEEN_FROM_ABOVE.has(name) || ALWAYS_IN_WATER.has(name)) return false
-  return String(block.getProperties().waterlogged) !== 'true'
+  return block.boundingBox === 'empty' && !SEEN_FROM_ABOVE.has(name) && !isInWater(block, name)
 }
 
 const fromAbove = (block: Block, name: string): number => {
@@ -95,6 +100,7 @@ export const traitsOf = (block: Block, name: string): number => {
     (/glass|ice/.test(name) ? BlockTrait.joinsItsLike : 0) |
     (isWall && !transparent ? BlockTrait.occluding : 0) |
     (fullCube ? BlockTrait.fullCube : 0) |
+    (isInWater(block, name) ? BlockTrait.water : 0) |
     fromAbove(block, name)
   )
 }

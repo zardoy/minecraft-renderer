@@ -72,7 +72,7 @@ const asF32 = (value: ArrayLike<number> | Float32Array | undefined): Float32Arra
 
 /** Opaque legacy geometry sits on the geometry itself, blended geometry under `blend`. */
 function quadGeometry(
-  geo: Pick<MesherGeometryOutput, 'positions' | 'colors' | 'skyLights' | 'blockLights' | 'uvs' | 'indices'> | undefined
+  geo: (Pick<MesherGeometryOutput, 'positions' | 'colors' | 'skyLights' | 'blockLights' | 'uvs' | 'indices'> & { waterDepths?: Uint8Array }) | undefined
 ): LegacySectionGeometry | undefined {
   if (!geo?.indices?.length || !geo.positions?.length) return undefined
   return {
@@ -81,7 +81,8 @@ function quadGeometry(
     skyLights: asF32(geo.skyLights),
     blockLights: asF32(geo.blockLights),
     uvs: asF32(geo.uvs),
-    indices: geo.indices instanceof Uint32Array || geo.indices instanceof Uint16Array ? geo.indices : Uint32Array.from(geo.indices)
+    indices: geo.indices instanceof Uint32Array || geo.indices instanceof Uint16Array ? geo.indices : Uint32Array.from(geo.indices),
+    waterDepths: geo.waterDepths
   }
 }
 
@@ -659,6 +660,10 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     // like on WebGL no shadow map in VR, the frame is drawn twice already
     sunShadows.setEnabled(config.sunShadows !== 'off' && !this.cameraGroupVr)
     effects.sync(config, now, this._sectionOriginRel)
+    if (effects.switches.water) {
+      const hasSun = config.defaultSkybox && config.cardinalLight !== 'nether' && !config.isRaining
+      effects.setReflected(this.skyboxRenderer.colors, hasSun ? sunShadows.sunAt(now) : undefined)
+    }
     this.documentRenderer.updateFade(config, this.worldSizeParams.minY, now)
     const post = this.postEffects
     post.antialiasing = config.antialiasing

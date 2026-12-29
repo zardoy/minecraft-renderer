@@ -91,6 +91,11 @@ export class SunShadowsGPU {
     resources.target.dispose()
   }
 
+  /** The way to the sun, also without shadows. */
+  sunAt(now: number): THREE.Vector3 {
+    return sunDirectionFromTime(this.timeOfDay.get(now), this.sunDir)
+  }
+
   /**
    * Once per frame, after the world passes queued their uploads and before the world is drawn.
    * `cameraSection` / `cameraFrac`: the camera's section and its place in it, as the world shaders have them.
@@ -98,7 +103,7 @@ export class SunShadowsGPU {
   update(config: WorldRendererConfig, now: number, focus: { x: number; y: number; z: number }, cameraSection: THREE.Vector3, cameraFrac: THREE.Vector3): void {
     if (!this.resources) return
     const u = this.effects.uniforms
-    sunDirectionFromTime(this.timeOfDay.get(now), this.sunDir)
+    this.sunAt(now)
     const hasSun = config.defaultSkybox && config.cardinalLight !== 'nether'
     const strength = hasSun ? sunShadowStrength(this.sunDir.y) : 0
     u.shadowParams.value.x = strength
