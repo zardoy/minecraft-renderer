@@ -16,6 +16,7 @@ import { ItemsRenderer } from 'mc-assets/dist/itemsRenderer'
 import { getLoadedItemDefinitionsStore } from 'mc-assets/dist/stores'
 import { sanitizeWorkerEventArgs } from '../lib/workerMessageSanitize'
 import { isCurrentResourceGeneration } from '../lib/guiAtlasGeneration'
+import { bitmapInMemory } from '../lib/utils'
 import { BlockAnimationAssets, loadBlockAnimationAssets } from '../three/blockAnimationsAssets'
 
 type ResourceManagerEvents = {
@@ -387,7 +388,7 @@ export class ResourcesManager extends (EventEmitter as new () => TypedEmitter<Re
       console.warn('Animated block textures are disabled:', err)
       return undefined
     })
-    resources.blocksAtlasImage = await createImageBitmap(blocksCanvas)
+    resources.blocksAtlasImage = await bitmapInMemory(blocksCanvas)
     resources.blocksAtlasJson = this.blocksAtlasParser.atlas.latest
 
     resources.worldBlockProvider = worldBlockProvider(resources.blockstatesModels, this.blocksAtlasParser.atlas, STABLE_MODELS_VERSION)
@@ -409,7 +410,7 @@ export class ResourcesManager extends (EventEmitter as new () => TypedEmitter<Re
     )
 
     this.itemsAtlasParser = new AtlasParser({ latest: itemsAtlas }, itemsCanvas.toDataURL())
-    resources.itemsAtlasImage = await createImageBitmap(itemsCanvas)
+    resources.itemsAtlasImage = await bitmapInMemory(itemsCanvas)
     resources.itemsAtlasJson = this.itemsAtlasParser.atlas.latest
   }
 

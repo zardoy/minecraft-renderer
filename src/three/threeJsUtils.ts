@@ -25,6 +25,9 @@ export const disposeObject = (obj: THREE.Object3D, cleanTextures = false) => {
   }
 }
 
+/** A canvas on the graphics card is empty after the graphics process crashed, and textures are sent again from it. */
+const IN_MEMORY = { willReadFrequently: true } as const
+
 let textureCache: Record<string, THREE.Texture> = {}
 let imagesPromises: Record<string, Promise<THREE.Texture>> = {}
 
@@ -32,7 +35,7 @@ export const loadThreeJsTextureFromUrlSync = (imageUrl: string) => {
   const texture = new THREE.Texture()
   const promise = loadImageFromUrl(imageUrl).then(bitmap => {
     const canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
-    const ctx = canvas.getContext('2d')!
+    const ctx = canvas.getContext('2d', IN_MEMORY)!
     ctx.drawImage(bitmap, 0, 0)
     texture.source.data = canvas
     texture.needsUpdate = true
@@ -66,7 +69,7 @@ export const loadThreeJsTextureFromUrl = async (imageUrl: string) => {
 
 export const loadThreeJsTextureFromBitmap = (image: ImageBitmap) => {
   const canvas = createCanvas(image.width, image.height)
-  const ctx = canvas.getContext('2d')!
+  const ctx = canvas.getContext('2d', IN_MEMORY)!
   ctx.drawImage(image, 0, 0)
   const texture = new THREE.Texture(canvas)
   texture.magFilter = THREE.NearestFilter
