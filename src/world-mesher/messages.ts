@@ -6,7 +6,7 @@ import type { MeshSnapshot } from './snapshot'
  *
  *     page  ── chunks, block changes, camera ──▶  world worker  ── one snapshot per job ──▶  mesh workers
  *       ▲────────── empty sections, heightmaps ───────┘                                          │
- *       └─────────────────────────────── geometry ───────────────────────────────────────────────┘
+ *       └──────────────────────── geometry, land beyond the render distance ─────────────────────┘
  *
  * - The world worker has the only copy of the blocks and the light and decides what is meshed when.
  * - A mesh worker keeps nothing between jobs but the block models. Any worker can do any job.
@@ -48,8 +48,8 @@ export type WorldOptions = {
   /** Sections below this one are not meshed. */
   lowestSection: number
   light: WorldLightOptions
-  /** Block states that are never drawn. */
-  invisibleStates: Uint16Array
+  /** Of every block state, see `getBlockTraits`. */
+  blockTraits: Uint8Array
 }
 
 export type PageToWorld =
@@ -69,6 +69,38 @@ export type PageToWorld =
   | { type: 'meshWorkerGone'; index: number }
   /** Mesh workers get new models or settings. Jobs wait until they have them, then everything is meshed again. */
   | { type: 'setup'; setup: number }
+  /** On: what every chunk looks like from far away is kept from now on and sent, see `LandResult`. Off: it is forgotten. */
+  | { type: 'land'; on: boolean }
+  /** The page needs the land of these chunks (cx, cz, cx, ...). What is not known (`landUnknown`) comes as soon as it is. */
+  | { type: 'landWanted'; chunks: Int32Array }
+  /** What nobody has seen yet, as the world generator says. What is known by now stays as it is. */
+  | { type: 'generatedLand'; world: number; land: LandChunks }
+
+/**
+ * What some chunks look like from far away: 256 block columns per chunk, x + z * 16. The crown of a tree is apart from what is below it, the
+ * trunk or the ground.
+ */
+export type LandChunks = {
+  /** cx, cz, cx, ... */
+  chunks: Int32Array
+  states: Uint16Array
+  biomes: Uint16Array
+  /** World y above the block, `NO_LAND` where there is none. */
+  tops: Int16Array
+  crownStates: Uint16Array
+  /** World y above the crown, `NO_LAND` where there is none. */
+  crownTops: Int16Array
+  /** World y of its lower side. */
+  crownLows: Int16Array
+}
+
+export const NO_LAND = -32_768
+
+/** To hand over instead of copying. */
+export const landBuffers = (land: LandChunks): ArrayBuffer[] =>
+  Object.values(land)
+    .filter(value => ArrayBuffer.isView(value))
+    .map(({ buffer }) => buffer as ArrayBuffer)
 
 /** "sx,sy,sz" */
 export type SectionId = string
@@ -86,6 +118,8 @@ export type WorldStats = {
   waiting: number
   /** Jobs that are at the mesh workers now. */
   running: number
+  /** Chunks whose look from far away is known. */
+  landChunks: number
   memoryBytes: number
 }
 
@@ -96,6 +130,8 @@ export type WorldToPage =
   | { type: 'heightmap'; world: number; cx: number; cz: number; heightmap: Int16Array }
   /** A watched section: at the start and after every change. Light: one entry when it is the same everywhere. */
   | { type: 'section'; world: number; section: SectionId; light?: Uint8Array; blocks?: Uint16Array }
+  /** The page wanted the land of these chunks, but they were never loaded. */
+  | { type: 'landUnknown'; world: number; chunks: Int32Array }
   | { type: 'stats'; world: number; stats: WorldStats }
   /** Something is wrong with one message, the world goes on. */
   | { type: 'problem'; message: string }
@@ -114,9 +150,19 @@ export type MeshJob = {
   customModels?: CustomBlockModels
 }
 
+/** The mesh worker finds the colours. */
+export type LandJob = LandChunks & {
+  type: 'land'
+  world: number
+  setup: number
+  /** Above the block: block light in the low half, sky light in the high half. */
+  light: Uint8Array
+  crownLight: Uint8Array
+}
+
 export type MeshToWorld =
   /** Ready for jobs with this setup. */
-  { type: 'ready'; setup: number } | { type: 'done'; sx: number; sy: number; sz: number }
+  { type: 'ready'; setup: number } | { type: 'done'; sx: number; sy: number; sz: number } | { type: 'landDone' }
 
 export type MeshSetup = {
   type: 'setup'
@@ -126,6 +172,8 @@ export type MeshSetup = {
   blockstatesModels: unknown
   blocksAtlas: { latest: unknown }
   config: MesherConfig
+  /** Average colour of every tile of the blocks atlas, see `averageTiles`. Only there when land is drawn. */
+  tileColors?: Uint8Array
 }
 
 export type PageToMesh = MeshSetup | { type: 'world'; port: MessagePort }
@@ -146,7 +194,11 @@ export type MeshResult = {
   ms: number
 }
 
+/** `LAND_WORDS` per chunk, in the format of the far land (`farLandCells.ts`). */
+export type LandResult = { type: 'land'; world: number; setup: number; chunks: Int32Array; cells: Uint32Array }
+
 export type MeshToPage =
   | MeshResult
+  | LandResult
   /** The worker cannot go on, it has to be replaced. What it was working on is reported before. */
   | { type: 'broken'; message: string }

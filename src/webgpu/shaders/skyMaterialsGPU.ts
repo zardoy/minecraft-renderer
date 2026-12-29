@@ -50,7 +50,8 @@ export const skyMaterialsWebGPU: SkyMaterials = {
         .mul(sin(time.add(100)).add(3))
       const clip = node(cameraProjectionMatrix.mul(viewPosition)).toVar()
       const offset = node(positionGeometry.xy).mul(pixels).mul(2).div(screenSize).mul(clip.w)
-      return vec4(clip.xy.add(offset), clip.zw)
+      // infinitely far away (depth is reversed): any terrain hides them
+      return vec4(clip.xy.add(offset), 0, clip.w)
     })()
     material.colorNode = node(varying(attribute('starColor', 'vec3') as any))
 

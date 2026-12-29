@@ -132,7 +132,7 @@ mod tests {
     fn a_broken_copy_is_an_error_and_not_a_strange_world() {
         let good = [0, 5, 0, 0, 1, 7, UNKNOWN, 15];
         let (sections, light) = parse_column(&good, 1).unwrap();
-        assert_eq!((sections[0].blocks.get(9), sections[0].biomes.at(1, 2, 3)), (5, 1));
+        assert_eq!((sections[0].blocks.get(9), sections[0].biomes.get(1 + 3 * 16 + 2 * 256)), (5, 1));
         assert_eq!(light.unwrap().sky_above.unwrap().get(0), 15);
         let without_light = [0, 5, 0, 0, 1, UNKNOWN, UNKNOWN, UNKNOWN];
         assert!(parse_column(&without_light, 1).unwrap().1.is_none());

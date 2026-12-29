@@ -3,7 +3,7 @@ import MinecraftData from 'minecraft-data'
 import blocksAtlasesJson from 'mc-assets/dist/blocksAtlases.json'
 import blockStatesModels from 'mc-assets/dist/blockStatesModels.json'
 import { defaultMesherConfig, type MesherGeometryOutput } from '../mesher-shared/shared'
-import type { MeshJob, WorldToPage } from './messages'
+import type { LandJob, MeshJob, WorldToPage } from './messages'
 import { packColumn } from './packColumn'
 import { SectionMesher } from './sectionMesher'
 import { SectionResults } from './sectionResults'
@@ -163,7 +163,7 @@ describe('WorldHost', () => {
     expect(stats.at(-1)).toEqual(game.host.stats())
     // and nothing to do means nothing to say
     game.news.length = 0
-    game.wait(5000)
+    game.now += 5000
     game.finish()
     expect(game.news).toEqual([])
   })
@@ -333,7 +333,7 @@ describe('WorldHost', () => {
     game.loaded.clear()
     game.load(0, 0, flat())
     game.load(30, 0, flat()) // out of reach of the camera
-    game.wait(5000)
+    game.now += 5000
     game.host.run(1000)
     const jobs = game.ports.flatMap(port => port.sent) as MeshJob[]
     expect(jobs.map(job => job.world)).toEqual(jobs.map(() => 2))
@@ -346,5 +346,121 @@ describe('WorldHost', () => {
     game.host.handle({ type: 'blocks', blocks: Int32Array.from([3, 3, 3, 0]) })
     game.finish()
     expect(game.frames.flat()).toContain('0,0,0')
+  })
+})
+
+describe('land beyond the render distance', () => {
+  const ground = () => Uint16Array.from({ length: HEIGHT * 256 }, (_, index) => (index < 256 ? states.stone! : states.air!))
+  const landOf = (port: FakePort) => port.sent.filter(message => message.type === 'land') as LandJob[]
+  /** Runs the host without doing any job. */
+  const run = (game: Game) => {
+    game.now += 5000
+    while (game.host.run(1000) === 0);
+  }
+  /** The workers answer until nothing comes any more. Returns the chunks that came. */
+  const receive = (game: Game) => {
+    const chunks: string[] = []
+    for (;;) {
+      run(game)
+      const jobs = game.ports.flatMap(landOf)
+      if (jobs.length === 0) return chunks.sort()
+      for (const { chunks: some } of jobs) for (let at = 0; at < some.length; at += 2) chunks.push(`${some[at]},${some[at + 1]}`)
+      answer(game)
+    }
+  }
+  const answer = (game: Game) => {
+    for (const port of game.ports) {
+      port.sent = []
+      port.receive({ type: 'landDone' })
+    }
+  }
+  const unknown = (game: Game) => game.news.filter(message => message.type === 'landUnknown').map(({ chunks }) => [...chunks])
+  const makeGame = () => {
+    const game = new Game(2)
+    game.host.handle({ type: 'land', on: true })
+    for (let cx = 0; cx < 3; cx++) game.load(cx, 0, ground())
+    run(game)
+    return game
+  }
+
+  it('is given to one worker at a time, and sent again when that worker is lost', () => {
+    const game = makeGame()
+    const [first, second] = game.ports as [FakePort, FakePort]
+    expect([...landOf(first), ...landOf(second)]).toHaveLength(1)
+    const [busy, idle, index] = landOf(first).length > 0 ? [first, second, 0] : [second, first, 1]
+    const [job] = landOf(busy) as [LandJob]
+    expect([job.states[0], job.tops[0], job.light[0]]).toEqual([states.stone, 1, 0xf0])
+
+    game.load(5, 0, ground())
+    run(game)
+    expect(landOf(idle)).toEqual([])
+    game.host.handle({ type: 'meshWorkerGone', index })
+    run(game)
+    expect([...landOf(idle)[0]!.chunks].filter((_, at) => at % 2 === 0).sort()).toEqual([0, 1, 2, 5])
+  })
+
+  it('is kept when the chunk is unloaded, and comes when the page asks', () => {
+    const game = makeGame()
+    expect(receive(game)).toEqual(['0,0', '1,0', '2,0'])
+    game.unload(1, 0)
+    expect(receive(game)).toEqual([])
+    game.host.handle({ type: 'landWanted', chunks: Int32Array.of(1, 0, 7, 7) })
+    expect(receive(game)).toEqual(['1,0'])
+    expect(unknown(game)).toEqual([[7, 7]])
+  })
+
+  it('comes from the world generator where nobody was yet, and what was loaded stays as it is', () => {
+    const game = makeGame()
+    const id = 1
+    receive(game)
+    const generated = (...chunks: number[]) => {
+      const count = chunks.length / 2
+      // every chunk has its own height
+      const tops = Int16Array.from({ length: count * 256 }, (_, column) => chunks[(column >> 8) * 2]! * 10)
+      // leaves over the second column
+      const crownTops = Int16Array.from(tops, (top, column) => (column % 256 === 1 ? top + 6 : -32_768))
+      return {
+        chunks: Int32Array.from(chunks),
+        states: new Uint16Array(count * 256).fill(states.stone!),
+        biomes: new Uint16Array(count * 256),
+        tops,
+        crownStates: new Uint16Array(count * 256).fill(states.leaves ?? 7),
+        crownTops,
+        crownLows: crownTops.map(top => top - 3)
+      }
+    }
+    game.load(6, 0, ground())
+    run(game)
+    const [seen] = game.ports.flatMap(landOf)
+    expect([...seen!.chunks]).toEqual([6, 0])
+    game.host.handle({ type: 'generatedLand', world: id, land: generated(7, 0, 6, 0, 8, 0) })
+    game.host.handle({ type: 'generatedLand', world: id, land: generated(1, 0) })
+    game.host.handle({ type: 'generatedLand', world: id - 1, land: generated(9, 0) })
+    answer(game)
+    run(game)
+    const [land] = game.ports.flatMap(landOf)
+    expect([...land!.chunks]).toEqual([7, 0, 8, 0])
+    expect([land!.tops[0], land!.tops[256], land!.states.length]).toEqual([70, 80, 512])
+    expect([land!.crownTops[0], land!.crownTops[1], land!.crownTops[257], land!.crownLows[257]]).toEqual([-32_768, 76, 86, 83])
+    // darker below the leaves
+    expect([land!.light[0], land!.light[1], land!.crownLight[1]]).toEqual([0xf0, 0xc0, 0xf0])
+    answer(game)
+    expect(receive(game)).toEqual([])
+  })
+
+  it('waits for workers with the newest setup, and there is none when it is off', () => {
+    const game = makeGame()
+    receive(game)
+    game.host.handle({ type: 'setup', setup: 2 })
+    game.host.handle({ type: 'landWanted', chunks: Int32Array.of(0, 0, 1, 0, 2, 0) })
+    run(game)
+    expect(game.ports.flatMap(landOf)).toEqual([])
+    game.ports[1]!.receive({ type: 'ready', setup: 2 })
+    expect(receive(game)).toEqual(['0,0', '1,0', '2,0'])
+    game.host.handle({ type: 'land', on: false })
+    game.host.handle({ type: 'landWanted', chunks: Int32Array.of(1, 0) })
+    game.load(4, 0, ground())
+    expect(receive(game)).toEqual([])
+    expect(game.host.stats().landChunks).toBe(0)
   })
 })

@@ -1,6 +1,7 @@
 //! The whole life of a world at random, and the promises of world.rs one by one.
 
 use super::*;
+use crate::block_traits::{COVER, CROWN, LOOK_THROUGH};
 use crate::column_store::BLOCK_SECTION_VOLUME;
 use crate::column_store::{Blocks, Channel, Light};
 use std::collections::BTreeMap;
@@ -22,6 +23,10 @@ const TORCH: u16 = 2;
 const LEAVES: u16 = 3;
 const FLOWER: u16 = 4;
 const STATES: usize = 5;
+/// Has no light table entry and is not among the random blocks.
+const CARPET: u16 = 5;
+/// Hangs above the ground. Not among the random blocks either.
+const MOSS: u16 = 6;
 const SECTIONS: usize = 3;
 const HEIGHT: usize = SECTIONS * 16;
 
@@ -29,10 +34,20 @@ fn tables() -> LightTables {
     LightTables::new(&[0, 0, 14, 0, 0], &[0, 15, 0, 1, 0], &[0; STATES])
 }
 
+/// Of the block states of these tests. `never_drawn`: like air.
+fn traits(never_drawn: &[u16]) -> BlockTraits {
+    let mut table = vec![0; 1 << 16];
+    table[FLOWER as usize] = LOOK_THROUGH;
+    table[CARPET as usize] = COVER;
+    table[MOSS as usize] = CROWN;
+    never_drawn.iter().for_each(|&state| table[state as usize] = INVISIBLE | LOOK_THROUGH);
+    BlockTraits::new(table).unwrap()
+}
+
 fn world(options: impl FnOnce(&mut WorldOptions)) -> World {
     let mut all = WorldOptions::new(0, HEIGHT as i32, true);
     options(&mut all);
-    World::new(all, Some(tables()), &[AIR])
+    World::new(all, Some(tables()), traits(&[AIR]))
 }
 
 fn sections_of(blocks: &[u16]) -> Vec<SectionData> {
@@ -324,7 +339,7 @@ fn sections_that_changed_together_are_one_group() {
 
 #[test]
 fn different_kinds_of_air_need_no_job() {
-    let mut world = World::new(WorldOptions::new(0, HEIGHT as i32, true), Some(tables()), &[AIR, FLOWER]);
+    let mut world = World::new(WorldOptions::new(0, HEIGHT as i32, true), Some(tables()), traits(&[AIR, FLOWER]));
     let blocks: Vec<u16> = (0..HEIGHT * 256).map(|index| if index % 7 == 0 { FLOWER } else { AIR }).collect();
     world.load_column((0, 0), sections_of(&blocks), None, 0.0);
     assert_eq!(finish(&mut world, &mut Screen::default(), &mut 0.0), 0);
@@ -423,7 +438,7 @@ fn server_light_and_calculated_light_meet() {
 
 #[test]
 fn without_light_tables_the_world_is_bright_and_not_black() {
-    let mut world = World::new(WorldOptions::new(0, HEIGHT as i32, true), None, &[AIR]);
+    let mut world = World::new(WorldOptions::new(0, HEIGHT as i32, true), None, traits(&[AIR]));
     load_square(&mut world, 2, 0.0);
     assert!(finish(&mut world, &mut Screen::default(), &mut 0.0) > 0);
     assert_eq!((world.store().light(1, 1, 1, Channel::Sky), world.store().light(1, 1, 1, Channel::Block)), (Some(15), Some(0)));
@@ -438,4 +453,146 @@ fn leaves_only_dim_the_light() {
     while world.work(0.0) == Work::Done {}
     let sky: Vec<_> = (18..22).map(|y| world.store().light(8, y, 8, Channel::Sky).unwrap()).collect();
     assert_eq!(sky, [12, 13, 14, 15]);
+}
+
+// ── the land beyond the render distance ──
+
+/// The page: the newest land of every chunk it was sent, as (state, top, light) per block column.
+type SeenLand = BTreeMap<ColumnKey, Vec<(u16, i16, u8)>>;
+
+fn receive_land(world: &mut World, seen: &mut SeenLand) {
+    while let Some(batch) = world.take_land(3) {
+        assert!(!batch.chunks.is_empty() && batch.chunks.len() <= 6);
+        for (index, key) in batch.chunks.chunks(2).enumerate() {
+            let cells = (index * 256..(index + 1) * 256).map(|cell| (batch.states[cell], batch.tops[cell], batch.light[cell])).collect();
+            seen.insert((key[0], key[1]), cells);
+        }
+    }
+}
+
+/// The same found the slow way. `light`: of a place above a block.
+fn land_of(blocks: &[u16], light: impl Fn(usize, usize, usize) -> u8) -> Vec<(u16, i16, u8)> {
+    (0..256)
+        .map(|cell| {
+            let highest = (0..HEIGHT).rev().find(|y| ![AIR, FLOWER].contains(&blocks[cell + y * 256]));
+            let Some(y) = highest else { return (AIR, i16::MIN, 0) };
+            let state = blocks[cell + y * 256];
+            let top = if state == CARPET { y } else { y + 1 };
+            (state, top as i16, light(cell & 15, top, cell >> 4))
+        })
+        .collect()
+}
+
+#[test]
+fn land_is_what_was_seen_last_of_every_chunk() {
+    for seed in 1..=8u64 {
+        let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut world = world(|_| {});
+        let (mut seen, mut gone, mut now) = (SeenLand::new(), SeenLand::new(), 0.0);
+        let mut blocks: BTreeMap<ColumnKey, Vec<u16>> = BTreeMap::new();
+        for step in 0..400 {
+            now += random.next(200) as f64;
+            if step == 30 {
+                world.set_land(true); // the chunks that are there already count too
+            }
+            let key = (random.next(4) as i32, random.next(4) as i32);
+            match random.next(8) {
+                0..=1 => {
+                    let column = random_blocks(&mut random);
+                    world.load_column(key, sections_of(&column), None, now);
+                    blocks.insert(key, column);
+                    gone.remove(&key);
+                }
+                2 => {
+                    world.unload_column(key);
+                    if let Some(column) = blocks.remove(&key).filter(|_| step >= 30) {
+                        gone.insert(key, land_of(&column, |_, _, _| 0));
+                    }
+                }
+                3..=5 => {
+                    let (x, y, z) = (random.next(16), random.next(HEIGHT), random.next(16));
+                    let state = random.next(STATES) as u16;
+                    if world.set_block(key.0 * 16 + x as i32, y as i32, key.1 * 16 + z as i32, state, false).is_some() {
+                        blocks.get_mut(&key).unwrap()[x + z * 16 + y * 256] = state;
+                    }
+                }
+                6 => {
+                    world.work(now);
+                }
+                _ => receive_land(&mut world, &mut seen),
+            }
+        }
+        finish(&mut world, &mut Screen::default(), &mut now);
+        receive_land(&mut world, &mut seen);
+        for (key, column) in &blocks {
+            let light = |x: usize, y: usize, z: usize| {
+                let at = |channel| world.store().light(key.0 * 16 + x as i32, y as i32, key.1 * 16 + z as i32, channel);
+                at(Channel::Block).unwrap_or(0) | (at(Channel::Sky).unwrap_or(15) << 4)
+            };
+            assert!(seen[key] == land_of(column, light), "seed {seed}: {key:?} looks different");
+        }
+        let without_light = |land: &[(u16, i16, u8)]| land.iter().map(|&(state, top, _)| (state, top)).collect::<Vec<_>>();
+        for (key, land) in &gone {
+            assert!(without_light(&seen[key]) == without_light(land), "seed {seed}: {key:?} is not what it was when it was unloaded");
+        }
+        assert_eq!(seen.len(), blocks.len() + gone.len());
+    }
+}
+
+#[test]
+fn land_has_covers_without_height_and_nothing_where_there_is_no_block() {
+    let mut world = world(|_| {});
+    world.set_land(true);
+    let mut blocks = vec![AIR; HEIGHT * 256];
+    blocks[..3].fill(STONE);
+    (blocks[256 + 1], blocks[256 + 2]) = (CARPET, FLOWER);
+    world.load_column((-1, 2), sections_of(&blocks), None, 0.0);
+    finish(&mut world, &mut Screen::default(), &mut 0.0);
+    let mut seen = SeenLand::new();
+    receive_land(&mut world, &mut seen);
+    assert_eq!(seen[&(-1, 2)][..4], [(STONE, 1, 0xf0), (CARPET, 1, 0xf0), (STONE, 1, 0xf0), (AIR, i16::MIN, 0)]);
+}
+
+#[test]
+fn land_has_the_crowns_of_trees_apart_from_what_is_below_them() {
+    let mut world = world(|_| {});
+    world.set_land(true);
+    let mut blocks = vec![AIR; HEIGHT * 256];
+    blocks[..256 * 2].fill(STONE);
+    // leaves with a carpet on them, and the trunk next to it
+    (blocks[256 * 5], blocks[256 * 6], blocks[256 * 7]) = (MOSS, MOSS, CARPET);
+    (2..6).for_each(|y| blocks[256 * y + 1] = STONE);
+    blocks[256 * 6 + 1] = MOSS;
+    world.load_column((0, 0), sections_of(&blocks), None, 0.0);
+    finish(&mut world, &mut Screen::default(), &mut 0.0);
+    let batch = world.take_land(1).unwrap();
+    assert_eq!((&batch.states[..3], &batch.tops[..3]), (&[STONE; 3][..], &[2, 6, 2][..]));
+    assert_eq!(batch.crown_states[..3], [CARPET, MOSS, AIR]);
+    assert_eq!((&batch.crown_tops[..3], &batch.crown_lows[..3]), (&[7, 7, i16::MIN][..], &[5, 6, i16::MIN][..]));
+    assert_eq!(batch.crown_light[..3], [0xf0, 0xf0, 0]);
+}
+
+#[test]
+fn land_is_sent_again_only_when_it_is_asked_for_or_different() {
+    let mut world = world(|_| {});
+    world.set_land(true);
+    load_square(&mut world, 4, 0.0);
+    let (mut screen, mut now) = (Screen::default(), 0.0);
+    finish(&mut world, &mut screen, &mut now);
+    receive_land(&mut world, &mut SeenLand::new());
+    world.unload_column((0, 0));
+
+    // below the ground: from above nothing is different
+    world.set_block(20, 0, 20, AIR, false);
+    finish(&mut world, &mut screen, &mut now);
+    assert_eq!(world.take_land(9), None);
+
+    world.set_camera(60.0, 0.0, 60.0, 2);
+    world.request_land([(0, 0), (9, 9), (3, 3), (2, 3)]);
+    assert_eq!(world.take_land(2).unwrap().chunks, [3, 3, 2, 3]);
+    assert_eq!(world.take_land(2).unwrap().chunks, [0, 0]);
+
+    world.set_land(false);
+    world.request_land([(0, 0)]);
+    assert_eq!((world.take_land(9), world.land().is_none()), (None, true));
 }

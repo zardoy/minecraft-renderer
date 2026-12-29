@@ -1,7 +1,8 @@
 import type { CustomBlockModels } from '../mesher-shared/shared'
 import type { WasmWorld } from '../wasm-mesher/runtime-build/wasm_mesher'
 import type { WasmModule } from './loadWasm'
-import type { MeshJob, MeshToWorld, PageToWorld, SectionId, WorldOptions, WorldStats, WorldToPage } from './messages'
+import { landBuffers, NO_LAND } from './messages'
+import type { LandChunks, LandJob, MeshJob, MeshToWorld, PageToWorld, SectionId, WorldOptions, WorldStats, WorldToPage } from './messages'
 
 /** What the scheduler needs from a `MessagePort`. */
 export type MeshPort = Pick<MessagePort, 'postMessage' | 'onmessage' | 'close'>
@@ -12,11 +13,20 @@ type MeshWorker = {
   setup: number
   /** Sections it is working on, the first one first. */
   jobs: SectionId[]
+  /** Chunks (cx, cz, cx, ...) whose land it is giving colours to. */
+  land?: Int32Array
 }
 
 /** One job is worked on, one is there already when it is done. More would only be in the way of a block that the player changes. */
 const JOBS_PER_WORKER = 2
 const STATS_INTERVAL = 500
+/** Sky light (high half) on the ground below a tree that stands alone: most of it comes from the sides. */
+const LIGHT_BELOW_TREES = 0xc0
+/** Of land in one message. The page uploads that many in about 0.3 ms. */
+const LAND_CHUNKS = 64
+const CHUNK_COLUMNS = 256
+
+type LitLand = LandChunks & Pick<LandJob, 'light' | 'crownLight'>
 
 /**
  * The world worker without the worker: owns the `WasmWorld`, does its light work in small pieces and gives its mesh jobs to the mesh
@@ -27,6 +37,8 @@ export class WorldHost {
   private options?: WorldOptions
   private readonly workers = new Map<number, MeshWorker>()
   private setup = -1
+  private isLandOn = false
+  private readonly generatedLand: LandChunks[] = []
   private camera?: Extract<PageToWorld, { type: 'camera' }>
   /** By chunk in blocks, "x,z". */
   private readonly customModels = new Map<string, CustomBlockModels>()
@@ -88,6 +100,17 @@ export class WorldHost {
         this.setup = message.setup
         this.world?.meshAllAgain()
         break
+      case 'land':
+        this.isLandOn = message.on
+        this.generatedLand.length = 0
+        this.world?.setLand(message.on)
+        break
+      case 'landWanted':
+        this.requestLand(message.chunks)
+        break
+      case 'generatedLand':
+        if (this.isLandOn && message.world === this.options?.id) this.generatedLand.push(message.land)
+        break
       case 'meshWorker':
         this.addMeshWorker(message.index, message.port)
         break
@@ -132,21 +155,13 @@ export class WorldHost {
     this.heightmapsDue.clear()
     this.watched.light.clear()
     this.watched.blocks.clear()
-    const { minY, height, lowestSection, light, invisibleStates } = options
+    this.generatedLand.length = 0
+    const { minY, height, lowestSection, light, blockTraits } = options
     const none = new Uint8Array()
     const { emission = none, opacity = none, faces = new Uint32Array() } = light.tables ?? {}
-    this.world = new this.wasm.WasmWorld(
-      minY,
-      height,
-      light.hasSkyLight,
-      light.useServerLight,
-      light.lightHasOwnPackets,
-      emission,
-      opacity,
-      faces,
-      invisibleStates
-    )
+    this.world = new this.wasm.WasmWorld(minY, height, light.hasSkyLight, light.useServerLight, light.lightHasOwnPackets, emission, opacity, faces, blockTraits)
     this.world.setLowestSection(lowestSection)
+    this.world.setLand(this.isLandOn)
     if (this.camera) this.world.setCamera(this.camera.x, this.camera.y, this.camera.z, this.camera.distance)
   }
 
@@ -158,6 +173,7 @@ export class WorldHost {
     this.workers.set(index, worker)
     port.onmessage = ({ data }: MessageEvent<MeshToWorld>) => {
       if (data.type === 'ready') worker.setup = data.setup
+      else if (data.type === 'landDone') worker.land = undefined
       else worker.jobs.splice(worker.jobs.indexOf(`${data.sx},${data.sy},${data.sz}`), 1)
       this.onWorkerFree()
     }
@@ -175,10 +191,12 @@ export class WorldHost {
       const [sx, sy, sz] = section.split(',').map(Number) as [number, number, number]
       this.world?.meshAgain(sx, sy, sz)
     }
+    if (worker.land) this.requestLand(worker.land)
   }
 
   private giveJobs() {
     const world = this.world!
+    this.giveLand()
     for (;;) {
       let next: MeshWorker | undefined
       for (const worker of this.workers.values()) {
@@ -201,6 +219,76 @@ export class WorldHost {
       }
       next.jobs.push(`${sx},${sy},${sz}`)
       next.port.postMessage(job, [states.buffer as ArrayBuffer, light.buffer as ArrayBuffer, biomes.buffer as ArrayBuffer])
+    }
+  }
+
+  private requestLand(chunks: Int32Array) {
+    const unknown = this.world?.requestLand(chunks)
+    if (unknown?.length) this.toPage({ type: 'landUnknown', world: this.options!.id, chunks: unknown }, [unknown.buffer as ArrayBuffer])
+  }
+
+  /** Only one worker at a time has land: what it sends cannot overtake something newer. */
+  private giveLand() {
+    const workers = [...this.workers.values()]
+    if (!this.isLandOn || workers.some(({ land }) => land)) return
+    const worker = workers
+      .filter(({ setup }) => setup === this.setup)
+      .reduce<MeshWorker | undefined>((a, b) => (a && a.jobs.length <= b.jobs.length ? a : b), undefined)
+    const land = worker && (this.takeSeenLand() ?? this.takeGeneratedLand())
+    if (!land) return
+    worker.land = land.chunks
+    const job: LandJob = { type: 'land', world: this.options!.id, setup: this.setup, ...land }
+    // `chunks` is still needed here
+    worker.port.postMessage(
+      job,
+      landBuffers(land).filter(buffer => buffer !== land.chunks.buffer)
+    )
+  }
+
+  private takeSeenLand(): LitLand | undefined {
+    const batch = this.world!.takeLand(LAND_CHUNKS)
+    if (!batch) return undefined
+    const land = {
+      chunks: batch.takeChunks(),
+      states: batch.takeStates(),
+      biomes: batch.takeBiomes(),
+      tops: batch.takeTops(),
+      light: batch.takeLight(),
+      crownStates: batch.takeCrownStates(),
+      crownTops: batch.takeCrownTops(),
+      crownLows: batch.takeCrownLows(),
+      crownLight: batch.takeCrownLight()
+    }
+    batch.free()
+    return land
+  }
+
+  /** Without the chunks that were loaded since they were asked for. Nothing is known about their light: it is that of the open sky, a bit less below trees. */
+  private takeGeneratedLand(): LitLand | undefined {
+    for (;;) {
+      const land = this.generatedLand.shift()
+      if (!land) return undefined
+      const { chunks } = land
+      const unknown = [...chunks.keys()].filter(at => at % 2 === 0 && !this.world!.knowsLand(chunks[at]!, chunks[at + 1]!)).map(at => at / 2)
+      if (unknown.length === 0) continue
+      const pick = <T extends Int32Array | Uint16Array | Int16Array>(values: T, size: number): T => {
+        const picked = values.slice(0, unknown.length * size) as T
+        for (const [to, from] of unknown.entries()) picked.set(values.subarray(from * size, (from + 1) * size), to * size)
+        return picked
+      }
+      const crownTops = pick(land.crownTops, CHUNK_COLUMNS)
+      const { hasSkyLight } = this.options!.light
+      return {
+        chunks: pick(chunks, 2),
+        states: pick(land.states, CHUNK_COLUMNS),
+        biomes: pick(land.biomes, CHUNK_COLUMNS),
+        tops: pick(land.tops, CHUNK_COLUMNS),
+        light: Uint8Array.from(crownTops, top => (hasSkyLight ? (top === NO_LAND ? 0xf0 : LIGHT_BELOW_TREES) : 0)),
+        crownStates: pick(land.crownStates, CHUNK_COLUMNS),
+        crownTops,
+        crownLows: pick(land.crownLows, CHUNK_COLUMNS),
+        crownLight: new Uint8Array(crownTops.length).fill(hasSkyLight ? 0xf0 : 0)
+      }
     }
   }
 
@@ -250,7 +338,7 @@ export class WorldHost {
 
   stats(): WorldStats {
     const world = this.world!
-    const [columns, litByServer, calculated, lightGaveUp, editsRelit, jobs, emptySections, waiting] = world.stats()
+    const [columns, litByServer, calculated, lightGaveUp, editsRelit, jobs, emptySections, waiting, landChunks] = world.stats()
     let running = 0
     for (const worker of this.workers.values()) running += worker.jobs.length
     return {
@@ -263,6 +351,7 @@ export class WorldHost {
       emptySections: emptySections!,
       waiting: waiting!,
       running,
+      landChunks: landChunks!,
       memoryBytes: world.memoryBytes
     }
   }

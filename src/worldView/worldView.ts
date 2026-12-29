@@ -8,9 +8,10 @@
 import { EventEmitter } from 'events'
 import { Vec3 } from 'vec3'
 import TypedEmitter from 'typed-emitter'
-import type { WorldViewEvents, ChunkPosKey, WorldSizeParams } from './types'
+import type { WorldViewEvents, WorldViewRequest, ChunkPosKey, WorldSizeParams } from './types'
 import { ColumnLoadQueue, type ColumnPos } from './columnLoadQueue'
 import { sanitizeWorkerEventArgs } from '../lib/workerMessageSanitize'
+import { landBuffers, type LandChunks } from '../world-mesher/messages'
 import { packColumn } from '../world-mesher/packColumn'
 
 /**
@@ -185,6 +186,7 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
     super()
     this.lastPos = new Vec3(0, 0, 0).update(position)
     this.on('end', () => this.cancelPendingLightRemesh())
+    this.on('onWorldSwitch', () => this.worldSwitches++)
   }
 
   /**
@@ -196,6 +198,11 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
       this.emit = ((eventName: keyof WorldViewEvents, ...args: any[]) => {
         oldEmit(eventName, ...args)
         const message = { class: WorldViewWorker.restorerName, type: 'event', eventName }
+        if (eventName === 'generatedLand') {
+          const [{ requested, land }] = args as Parameters<WorldViewEvents['generatedLand']>
+          worker.postMessage({ ...message, args: [{ requested, land }] }, land ? landBuffers(land) : [])
+          return
+        }
         if (eventName === 'loadChunk') {
           // plain data already, and too much of it to copy: the packed chunk moves over
           const [data] = args as Parameters<WorldViewEvents['loadChunk']>
@@ -209,6 +216,31 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
       __restorer: WorldViewWorker.restorerName,
       viewDistance: this.viewDistance
     }
+  }
+
+  /**
+   * What chunks (cx, cz, cx, ...) look like from far away that nobody has loaded yet, from the generator of the current world (singleplayer).
+   * Asked for a few dozen chunks at a time, a few times at once.
+   */
+  landGenerator?: (chunks: Int32Array) => Promise<LandChunks | undefined>
+  private worldSwitches = 0
+
+  /** A renderer needs something, see `WorldViewRequest`. */
+  async handleRequest(request: WorldViewRequest): Promise<void> {
+    if (request.type === 'reloadLoadedChunks') await this.reloadLoadedChunks()
+    else await this.generateLand(request.chunks)
+  }
+
+  private async generateLand(chunks: Int32Array): Promise<void> {
+    const requested = chunks.length / 2
+    const { worldSwitches } = this
+    let land: LandChunks | undefined
+    try {
+      land = await this.landGenerator?.(chunks)
+    } catch (err) {
+      console.error('[WorldView] the world generator could not make land for far away:', err)
+    }
+    if (worldSwitches === this.worldSwitches) this.emit('generatedLand', { requested, land })
   }
 
   /**

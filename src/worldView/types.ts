@@ -3,6 +3,7 @@
  */
 
 import { Vec3 } from 'vec3'
+import type { LandChunks } from '../world-mesher/messages'
 
 /** Chunk position key format: "x,z" e.g. "16,16" */
 export type ChunkPosKey = string
@@ -42,6 +43,20 @@ export interface BiomeUpdateData {
   biome: any
 }
 
+/** Answer to the request `generateLand`. */
+export interface GeneratedLandData {
+  /** Number of chunks that were asked for. */
+  requested: number
+  /** Missing: this world has no generator that could tell. The arrays move over to the renderer. */
+  land?: LandChunks
+}
+
+/** What a renderer asks its world view for. One in a worker posts it to the page. */
+export type WorldViewRequest =
+  | { type: 'reloadLoadedChunks' }
+  /** What chunks (cx, cz, cx, ...) look like from far away that were never loaded. Every request gets a `generatedLand` event. */
+  | { type: 'generateLand'; chunks: Int32Array }
+
 /**
  * WorldView events emitted to the renderer.
  */
@@ -58,6 +73,7 @@ export type WorldViewEvents = {
   blockEntities: (data: Record<string, any> | { blockEntities: Record<string, any> }) => void
   markAsLoaded: (data: ChunkPos) => void
   unloadChunk: (data: UnloadChunkData) => void
+  generatedLand: (data: GeneratedLandData) => void
   loadChunk: (data: LoadChunkData) => void
   onWorldSwitch: () => void
   end: () => void

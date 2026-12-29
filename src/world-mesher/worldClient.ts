@@ -3,6 +3,8 @@ import {
   MESH_WORKER_SCRIPT,
   WORLD_WORKER_SCRIPT,
   type MeshSetup,
+  landBuffers,
+  type LandChunks,
   type MeshToPage,
   type PageToMesh,
   type PageToWorld,
@@ -23,6 +25,12 @@ export type WorldClientHost = {
   onHeightmap: (cx: number, cz: number, heightmap: Int16Array) => void
   onModelInfo: (info: Record<string, BlockStateModelInfo>) => void
   onStats?: (stats: WorldStats) => void
+  /** What a chunk looks like from far away, in the format of `farLandCells.ts`. The array is only valid during the call. */
+  onLand?: (cx: number, cz: number, cells: Uint32Array) => void
+  /** Land that was asked for but never seen (cx, cz, cx, ...). It comes when the chunk is loaded, or with `addGeneratedLand`. */
+  onUnknownLand?: (chunks: Int32Array) => void
+  /** All land has other colours now and has to be asked for again. */
+  onLandOutdated?: () => void
   /** The world worker had to be replaced and knows nothing: all chunks have to come again. */
   reloadChunks: () => void
 }
@@ -57,6 +65,7 @@ export class WorldClient {
   private worldId = 0
   private setup?: MeshSetup
   private camera?: Extract<PageToWorld, { type: 'camera' }>
+  private isLandOn = false
   private readonly results: SectionResults
   private queue: SectionResult[] = []
   private spentInFrame = 0
@@ -95,6 +104,7 @@ export class WorldClient {
     this.setup = { ...setup, type: 'setup', setup: (this.setup?.setup ?? 0) + 1 }
     for (const mesher of this.meshers) this.toMesher(mesher, this.setup)
     this.toWorld({ type: 'setup', setup: this.setup.setup })
+    this.host.onLandOutdated?.()
   }
 
   /** Everything is meshed again as it is, to check that the screen shows what the world is. */
@@ -140,6 +150,23 @@ export class WorldClient {
     this.toWorld(this.camera)
   }
 
+  /** On: `onLand` gets what every chunk looks like from far away, those that were unloaded since included when they are asked for. */
+  setLand(on: boolean) {
+    if (on === this.isLandOn) return
+    this.isLandOn = on
+    this.toWorld({ type: 'land', on })
+  }
+
+  /** cx, cz, cx, ... What is not known comes as soon as it is. */
+  requestLand(chunks: Int32Array) {
+    this.toWorld({ type: 'landWanted', chunks })
+  }
+
+  /** What the chunks of `onUnknownLand` will look like. What was loaded in the meantime stays as it is. */
+  addGeneratedLand(land: LandChunks) {
+    if (this.options) this.toWorld({ type: 'generatedLand', world: this.options.id, land }, landBuffers(land))
+  }
+
   destroy() {
     this.world?.terminate()
     this.world = undefined
@@ -177,6 +204,7 @@ export class WorldClient {
     world.onerror = event => {
       if (this.world === world) this.replaceWorldWorker(event.message || 'the script could not be loaded')
     }
+    if (this.isLandOn) this.toWorld({ type: 'land', on: true })
   }
 
   private startMesher(index: number) {
@@ -259,6 +287,9 @@ export class WorldClient {
       case 'section':
         this.watched.received(message.section, message.light, message.blocks)
         break
+      case 'landUnknown':
+        this.host.onUnknownLand?.(message.chunks)
+        break
       case 'stats':
         this.stats = message.stats
         this.host.onStats?.(message.stats)
@@ -272,6 +303,15 @@ export class WorldClient {
       return
     }
     if (message.world !== this.worldId) return
+    if (message.type === 'land') {
+      if (message.setup !== this.setup?.setup) return
+      const { chunks, cells } = message
+      const words = (cells.length / chunks.length) * 2
+      for (let index = 0; index * 2 < chunks.length; index++) {
+        this.host.onLand?.(chunks[index * 2]!, chunks[index * 2 + 1]!, cells.subarray(index * words, (index + 1) * words))
+      }
+      return
+    }
     const { sx, sy, sz, revision, group, groupSize, geometry, modelInfo, ms } = message
     this.jobTime.average += (ms - this.jobTime.average) / Math.min(++this.jobTime.count, 500)
     this.jobTime.max = Math.max(this.jobTime.max, ms)

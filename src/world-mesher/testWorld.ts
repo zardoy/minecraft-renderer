@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import Chunks from 'prismarine-chunk'
 import { Vec3 } from 'vec3'
 import { buildLightTables, loadLightTables } from '../lighting/tables/lightTablesRuntime'
-import { BlockTrait, getBlockTraits, statesWith } from '../mesher-shared/blockTraits'
+import { getBlockTraits } from '../mesher-shared/blockTraits'
 import type { MeshPort } from './worldHost'
 import type { PageToMesh, PageToWorld, WorldOptions } from './messages'
 import type { WorldClientWorker } from './worldClient'
@@ -34,7 +34,7 @@ export const testWorldOptions = (id: number, height = 48): WorldOptions => {
     height,
     lowestSection: 0,
     light: { hasSkyLight: true, useServerLight: true, lightHasOwnPackets: false, tables },
-    invisibleStates: statesWith(getBlockTraits(TEST_VERSION), BlockTrait.invisible)
+    blockTraits: getBlockTraits(TEST_VERSION)
   }
 }
 

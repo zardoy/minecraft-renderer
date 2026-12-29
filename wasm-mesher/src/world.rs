@@ -12,7 +12,9 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use crate::block_traits::{BlockTraits, INVISIBLE};
 use crate::column_store::{ColumnStore, SectionData, SectionKey, ServerLight, Snapshot};
+use crate::land::{Land, LandBatch};
 use crate::light_solver::{leave_orphans, LightSolver, LightTables};
 
 type ColumnKey = (i32, i32);
@@ -115,8 +117,11 @@ pub struct World {
     grouped: VecDeque<Job>,
     last_group: u32,
     empty: Vec<Empty>,
-    /// Block states that are never drawn, like air.
-    invisible: Vec<bool>,
+    traits: BlockTraits,
+    /// Only while the page draws land beyond the render distance.
+    land: Option<Land>,
+    /// The last time the caller told.
+    clock: f64,
     /// Section of the camera, and how many columns around it are meshed.
     camera: SectionKey,
     distance: i32,
@@ -126,9 +131,7 @@ pub struct World {
 }
 
 impl World {
-    pub fn new(options: WorldOptions, light_tables: Option<LightTables>, invisible_states: &[u16]) -> Self {
-        let mut invisible = vec![false; invisible_states.iter().max().map_or(1, |&state| state as usize + 1)];
-        invisible_states.iter().for_each(|&state| invisible[state as usize] = true);
+    pub fn new(options: WorldOptions, light_tables: Option<LightTables>, traits: BlockTraits) -> Self {
         Self {
             store: ColumnStore::new(options.min_y, options.height, options.has_sky_light),
             solver: light_tables.map(LightSolver::new),
@@ -140,7 +143,9 @@ impl World {
             grouped: VecDeque::new(),
             last_group: 0,
             empty: Vec::new(),
-            invisible,
+            traits,
+            land: None,
+            clock: 0.0,
             camera: (0, 0, 0),
             distance: i32::MAX,
             lowest_section: i32::MIN,
@@ -177,11 +182,16 @@ impl World {
         self.set_lit(key, lit || had_server_light);
         self.join(key, lit);
         self.note_activity(key, now);
+        self.clock = now;
+        self.note_new_light(key);
     }
 
     pub fn unload_column(&mut self, key: ColumnKey) {
         if !self.progress.contains_key(&key) {
             return;
+        }
+        if let Some(land) = &mut self.land {
+            land.leaving(&self.store, key, &self.traits);
         }
         if self.is_lit(key) {
             leave_orphans(&mut self.store, key.0, key.1);
@@ -204,6 +214,9 @@ impl World {
         self.take_touched();
         let old = old?;
         let key = (x.div_euclid(16), z.div_euclid(16));
+        if let Some(land) = self.land.as_mut().filter(|_| old != state) {
+            land.changed(key, self.clock);
+        }
         let changes_light = self.solver.as_ref().is_some_and(|solver| solver.tables().differ(old, state));
         if changes_light && self.is_lit(key) {
             let cell = (x.rem_euclid(16) as usize, (y - self.options.min_y) as usize, z.rem_euclid(16) as usize);
@@ -221,8 +234,9 @@ impl World {
 
     // ── what has to be done ──
 
-    /// One piece of light work. Call it until it is not `Done`, and take jobs in between.
+    /// One piece of work: light first, then the land for far away. Call it until it is not `Done`, and take jobs in between.
     pub fn work(&mut self, now: f64) -> Work {
+        self.clock = now;
         if self.relight_edits() {
             return Work::Done;
         }
@@ -254,6 +268,12 @@ impl World {
         if let Some((_, key)) = next {
             self.calculate(key);
             return Work::Done;
+        }
+        if let Some(land) = &mut self.land {
+            if land.work(&self.store, now, &self.traits) {
+                return Work::Done;
+            }
+            wait = wait.min(land.next_at().unwrap_or(f64::INFINITY));
         }
         if wait.is_finite() {
             Work::WaitUntil(wait)
@@ -341,7 +361,7 @@ impl World {
     }
 
     fn is_invisible(&self, state: u16) -> bool {
-        self.invisible.get(state as usize) == Some(&true)
+        self.traits.has(state, INVISIBLE)
     }
 
     /// The mesh of this section was lost, or all of them are out of date (`None`).
@@ -355,6 +375,39 @@ impl World {
     /// See `ColumnStore::heightmap`.
     pub fn heightmap(&self, key: ColumnKey) -> Option<Vec<i16>> {
         self.store.heightmap(key.0, key.1, |state| !self.is_invisible(state))
+    }
+
+    // ── the land beyond the render distance ──
+
+    /// On: keeps what every chunk looks like from far away, those that are loaded now included. Off: forgets all of it.
+    pub fn set_land(&mut self, on: bool) {
+        if on == self.land.is_some() {
+            return;
+        }
+        self.land = on.then(|| {
+            let mut land = Land::default();
+            self.progress.keys().for_each(|&key| land.arrived(key, self.clock));
+            land
+        });
+    }
+
+    /// The page wants the land of these chunks. Returns the ones that are not known.
+    pub fn request_land(&mut self, keys: impl IntoIterator<Item = ColumnKey>) -> Vec<ColumnKey> {
+        self.land.as_mut().map_or_else(Vec::new, |land| land.request(keys))
+    }
+
+
+    /// Land that the page has not got yet, nearest first.
+    pub fn take_land(&mut self, limit: usize) -> Option<LandBatch> {
+        let mut land = self.land.take()?;
+        land.trim(|key| self.distance_to(key));
+        let batch = land.take_batch(limit, |key| self.distance_to(key));
+        self.land = Some(land);
+        batch
+    }
+
+    pub fn land(&self) -> Option<&Land> {
+        self.land.as_ref()
     }
 
     // ── light ──
@@ -373,6 +426,9 @@ impl World {
             self.stats.edits_relit += cells.len() as u32;
             if let Some(solver) = &mut self.solver {
                 solver.relight_cells(&mut self.store, key.0, key.1, &cells);
+                if let Some(land) = &mut self.land {
+                    around(key).filter(|other| self.progress.contains_key(other)).for_each(|other| land.changed(other, self.clock));
+                }
             }
         }
         self.take_touched();
@@ -394,6 +450,14 @@ impl World {
             }
         }
         self.set_lit(key, true);
+        self.note_new_light(key);
+    }
+
+    /// It also reaches into the columns around.
+    fn note_new_light(&mut self, key: ColumnKey) {
+        let Some(land) = &mut self.land else { return };
+        land.arrived(key, self.clock);
+        around(key).filter(|other| self.progress.contains_key(other)).for_each(|other| land.changed(other, self.clock));
     }
 
     /// `new_light`: the column has light from the server that its neighbours have not seen.

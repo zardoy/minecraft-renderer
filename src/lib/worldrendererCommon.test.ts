@@ -8,6 +8,7 @@ import type { DisplayWorldOptions, GraphicsInitOptions } from '../graphicsBacken
 import type { MesherGeometryOutput } from '../mesher-shared/shared'
 import { defaultPerformanceInstabilityFactors } from '../performanceMonitor'
 import { getInitialPlayerState } from '../playerState/playerState'
+import type { WorldViewRequest } from '../worldView/types'
 import { MESH_WORKER_SCRIPT, WORLD_WORKER_SCRIPT, type PageToMesh, type PageToWorld } from '../world-mesher/messages'
 import { FakeWorker } from '../world-mesher/testWorld'
 import { WorldRendererCommon } from './worldrendererCommon'
@@ -58,6 +59,7 @@ const HEIGHT = 32
 
 class TestWorldView extends EventEmitter {
   reloadLoadedChunks = vi.fn(async () => {})
+  handleRequest = async ({ type }: WorldViewRequest) => type === 'reloadLoadedChunks' && this.reloadLoadedChunks()
 }
 
 const createRenderer = (config: Partial<WorldRendererConfig> = {}) => {

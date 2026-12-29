@@ -66,9 +66,11 @@ describe('light calculated from the blocks', () => {
     const mcData = MinecraftData(VERSION)
     const { emission, opacity, faces } = buildLightTables(VERSION, mcData.blocksArray as unknown as LightBlockData[])
     const none = new Uint8Array()
-    const calculated = new wasm.WasmWorld(0, HEIGHT, true, false, false, emission, opacity, faces, new Uint16Array())
+    // only for meshing
+    const traits = new Uint8Array(1 << 16)
+    const calculated = new wasm.WasmWorld(0, HEIGHT, true, false, false, emission, opacity, faces, traits)
     // without tables nothing is calculated, only the packets count
-    const server = new wasm.WasmWorld(0, HEIGHT, true, true, true, none, none, new Uint32Array(), new Uint16Array())
+    const server = new wasm.WasmWorld(0, HEIGHT, true, true, true, none, none, new Uint32Array(), traits)
     const columns = readFixture()
     expect(columns).toHaveLength(SIZE * SIZE)
     const Chunk = Chunks(VERSION) as any

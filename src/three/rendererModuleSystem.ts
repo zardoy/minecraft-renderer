@@ -23,6 +23,8 @@ export type ModuleHost = Pick<
 > & {
   /** Stars and clouds have their own shaders; without this they use the WebGL ones. */
   skyMaterials?: SkyMaterials
+  /** How much farther away and larger than in vanilla sun and moon are: looks the same, but terrain behind 100 blocks hides them too. */
+  skyBodyScale?: number
 }
 
 /**

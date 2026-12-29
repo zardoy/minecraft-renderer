@@ -23,22 +23,7 @@ impl Random {
     }
 }
 
-impl Biomes {
-    /// Local coordinates, 0-15.
-    pub(crate) fn at(&self, x: usize, y: usize, z: usize) -> u16 {
-        match self {
-            Self::Uniform(biome) => *biome,
-            Self::Cells(cells) => cells[x / 4 + z / 4 * 4 + y / 4 * 16],
-            Self::Columns(columns) => columns[x + z * 16],
-        }
-    }
-}
-
 impl ColumnStore {
-    fn block(&self, x: i32, y: i32, z: i32) -> Option<u16> {
-        self.blocks(section_of(x, y, z)).map(|blocks| blocks.get(cell_index(x, y, z)))
-    }
-
     pub(crate) fn dirty_sections(&self) -> Vec<SectionKey> {
         let in_column = |&(cx, cz): &(i32, i32)| self.dirty_in_column(cx, cz).into_iter().map(move |sy| (cx, sy, cz));
         self.columns.keys().flat_map(in_column).collect()
@@ -190,8 +175,8 @@ fn biomes_keep_the_resolution_of_every_version() {
     let (per_cell, per_column) = (Biomes::from_cells(&cells), Biomes::from_columns(columns));
     for index in 0..BLOCK_SECTION_VOLUME {
         let (x, y, z) = (index & 15, index >> 8, index >> 4 & 15);
-        assert_eq!(per_cell.at(x, y, z), cells[x / 4 + z / 4 * 4 + y / 4 * 16]);
-        assert_eq!(per_column.at(x, y, z), columns[x + z * 16]);
+        assert_eq!(per_cell.get(x + z * 16 + y * 256), cells[x / 4 + z / 4 * 4 + y / 4 * 16]);
+        assert_eq!(per_column.get(x + z * 16 + y * 256), columns[x + z * 16]);
     }
     for (biomes, entries) in [(per_cell, 64), (per_column, 256), (Biomes::from_cells(&[9; 64]), 1), (Biomes::from_columns([9; 256]), 1)] {
         assert_eq!(biomes.to_vec().len(), entries);
