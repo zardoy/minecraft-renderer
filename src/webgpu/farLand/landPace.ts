@@ -1,6 +1,6 @@
 /**
  * How much far land may be asked for at once. The generator that makes it also makes the real chunks, and both share the processor with
- * everything else: on a busy machine land made the chunks of a new world take 14 s instead of 8.5, with this it is 11.
+ * everything else: on a busy machine land made the chunks of a new world take 14 s instead of 8.
  */
 
 /** Chunks of land on their way: about 0.3 s, so that the nearest ones come first when the player moves. */
