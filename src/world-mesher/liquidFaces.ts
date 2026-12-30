@@ -68,6 +68,8 @@ export const addLiquid = (
     out.setOrder(face, QuadOrder.normal)
     out.setOrder(back, QuadOrder.back)
     const away = direction.map(value => -value)
+    // only straight back: moved to the side as well, there would be gaps between the surfaces of a lake
+    const inset = direction.map(value => -value * GAP)
     for (const [corner, [cx, cy, cz, u, v]] of corners.entries()) {
       const height = cornerHeight(cx, cz)
       const lights = around.smoothLighting ? [beside, ...cells[corner]!.map(offset => cell + offset)] : [beside]
@@ -81,9 +83,9 @@ export const addLiquid = (
       ] as const) {
         out.setCorner(
           quad + corner,
-          (cx ? 1 - GAP : GAP) + x - 8,
-          (cy ? height - GAP : GAP) + y - 8,
-          (cz ? 1 - GAP : GAP) + z - 8,
+          (cx ? 1 : 0) + inset[0]! + x - 8,
+          (cy ? height : 0) + inset[1]! + y - 8,
+          (cz ? 1 : 0) + inset[2]! + z - 8,
           u * texture.su + texture.u,
           v * texture.sv * (cy ? 1 : height) + texture.v,
           blockLight,

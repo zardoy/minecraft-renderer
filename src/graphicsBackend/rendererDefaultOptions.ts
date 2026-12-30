@@ -347,8 +347,9 @@ export const RENDERER_OPTIONS_META: Partial<Record<RendererDefaultOptionKey, Ren
     performance: { level: 'free', note: 'Plants move in the vertex shader.' }
   },
   waterEffects: {
-    text: 'Better water',
-    tooltip: 'Small waves, the sky and the sun are reflected, and the deeper the water the less of the ground can be seen. WebGPU only.',
+    text: 'Realistic water',
+    tooltip:
+      'Smooth waves that reflect the sky and the sun instead of the texture of the game. The deeper the water, the less of the ground can be seen. WebGPU only.',
     performance: { level: 'light', note: 'About +0.15 ms GPU at 1080p with the screen full of water, nothing without.' }
   },
   heldLight: {

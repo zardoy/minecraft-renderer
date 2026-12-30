@@ -1,10 +1,11 @@
 /**
- * The surface of water seen from above: small waves, the sky and the sun in it, and less of the ground the deeper it is. Everything comes
+ * The surface of water seen from above: smooth waves instead of the texture of the game, the sky and the sun in them, and less of the
+ * ground the deeper it is. Everything comes
  * from the position, the time and the depth the mesher counted, nothing is read back from the frame. So it costs the same with
  * antialiasing and in VR, and the tile based GPUs of phones do not have to stop in the middle of the picture.
  */
 
-import { clamp, cos, dot, exp, float, floor, length, max, mix, normalize, pow, reflect, sin, smoothstep, vec2, vec3, vec4 } from 'three/tsl'
+import { clamp, cos, dot, exp, float, fwidth, length, max, mix, normalize, pow, reflect, sin, smoothstep, vec2, vec3, vec4 } from 'three/tsl'
 
 import { SWAY_PERIOD, SWAY_TIME_PERIOD } from '../../three/shaders/foliageSwayGlsl'
 import type { BlockEffectUniforms } from '../blockEffectsGPU'
@@ -14,22 +15,27 @@ const SPACE = (Math.PI * 2) / SWAY_PERIOD
 const TIME = (Math.PI * 2) / SWAY_TIME_PERIOD
 
 /**
- * Whole cycles per `SWAY_PERIOD` blocks along x and z, whole cycles per `SWAY_TIME_PERIOD`, slope. Six blocks long to a bit more than one, the
- * short ones faster for their length like real ones.
+ * Whole cycles per `SWAY_PERIOD` blocks along x and z, whole cycles per `SWAY_TIME_PERIOD`, slope. Six blocks long to less than half a block,
+ * the short ones faster for their length like real ones.
  */
 const WAVES = [
   [9, 4, 170, 0.045],
   [-7, 12, 205, 0.045],
   [17, -11, 246, 0.045],
   [-21, -19, 291, 0.045],
-  [37, 13, 342, 0.04],
-  [-31, 47, 412, 0.035]
+  [37, 13, 342, 0.045],
+  [-31, 47, 412, 0.045],
+  [71, -38, 492, 0.045],
+  [-59, -88, 566, 0.04],
+  [127, 49, 640, 0.035]
 ] as const
+/** The colour of the game's texture without its pixels. */
+export const WATER_BRIGHTNESS = 0.69
 /** Of the first two waves, in blocks. They also move the corners. */
 const HEIGHT = 0.022
 
-/** From this many blocks on the waves are half as steep: they get smaller than a pixel and would only flicker. */
-const CALM_AT = 28
+/** From this many blocks on the waves are half as steep, or else far water is restless. */
+const CALM_AT = 45
 /** Reflected at most, else flat water far away is a mirror without a colour of its own. */
 const MOST_REFLECTED = 0.72
 /** How clear it is: what hides the ground and how fast that gets more, per block. */
@@ -53,11 +59,22 @@ export const waveHeight = (place: any, u: BlockEffectUniforms): any =>
 const waveNormal = (place: any, distance: any, u: BlockEffectUniforms): any => {
   let slope: any = vec2(0)
   // the long waves bend the short ones, else they make a regular pattern
-  const bend = node(sin(phaseOf(WAVES[0], place, u.swayTime))).toVar()
-  for (const wave of WAVES) {
+  const bend = node(sin(phaseOf(WAVES[0], place, u.swayTime)))
+    .add(sin(phaseOf(WAVES[1], place, u.swayTime)))
+    .toVar()
+  const pixel = node(fwidth(place)).toVar()
+  const pixelSize = max(pixel.x, pixel.y).toVar()
+  for (const [index, wave] of WAVES.entries()) {
     const [x, z, , steepness] = wave
-    const size = steepness / Math.hypot(x, z)
-    slope = slope.add(vec2(x * size, z * size).mul(cos(phaseOf(wave, place, u.swayTime).add(bend))))
+    const cycles = Math.hypot(x, z)
+    const size = steepness / cycles
+    // a wave with less than three pixels would only flicker
+    const visible = float(1).sub(smoothstep(0.15, 0.35, pixelSize.mul(cycles / SWAY_PERIOD)))
+    slope = slope.add(
+      vec2(x * size, z * size)
+        .mul(cos(phaseOf(wave, place, u.swayTime).add(bend.mul(index < 2 ? 0.5 : 1.3))))
+        .mul(visible)
+    )
   }
   const calm = float(1).div(float(1).add(node(distance).div(CALM_AT)))
   slope = slope.mul(calm)
@@ -83,8 +100,7 @@ export type WaterPixel = {
 export const waterSurface = ({ lit, depth, offset, place, sky, sun }: WaterPixel, u: BlockEffectUniforms): any => {
   const distance = length(offset).toVar()
   const view = node(offset).div(distance).toVar()
-  // in the size of the texture's pixels, like everything else in this world
-  const normal = waveNormal(floor(node(place).mul(16)).add(0.5).div(16), distance, u).toVar()
+  const normal = waveNormal(place, distance, u).toVar()
 
   // looking at it flat, the way through the water is longer
   const way = node(depth).div(max(view.y.negate(), 0.35))

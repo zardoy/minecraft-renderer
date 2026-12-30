@@ -43,7 +43,7 @@ import { colorGrade, emissionAlpha, plantSway, quadSkyLight, shadowCoord, withHe
 import type { BlockEffectsGPU } from '../blockEffectsGPU'
 import { SECTION_INDEX_MASK, SECTION_INDEX_SHIFT, SWAY_LEVEL_SHIFT, WATER_CORNER, type GlobalLegacyBufferGPU } from '../globalLegacyBufferGPU'
 import { unpackVertexTsl, unpackWaterCornerTsl } from '../quadVertexFormat'
-import { waterSurface, waveHeight } from './waterNode'
+import { WATER_BRIGHTNESS, waterSurface, waveHeight } from './waterNode'
 import { SECTION_META_STRIDE } from '../globalBlockBufferGPU'
 import { DRAW_CHUNK_QUADS, VISIBLE_SENTINEL, listPlace } from '../cullCompute'
 import type { SectionFadeGPU } from '../sectionFadeGPU'
@@ -231,7 +231,9 @@ export function createLegacyBlockNodeMaterial(
         const place = node(vRelativePos).add(u.cameraOriginFrac).sub(u.originDelta).add(fx.uniforms.swayOriginMod).xz
         // in the shadow of something there is less light than the sky gives
         const sun = smoothstep(0.85, 1, sky.div(max(openSky, 0.001)))
-        out.assign(waterSurface({ lit: out.rgb, depth: node(vWater).x, offset: vRelativePos, place, sky: vSky, sun }, fx.uniforms))
+        const water = vec3(vColor).mul(WATER_BRIGHTNESS).mul(brightness)
+        const lit = fx.switches.colorGrading ? colorGrade(water, fx.uniforms) : water
+        out.assign(waterSurface({ lit, depth: node(vWater).x, offset: vRelativePos, place, sky: vSky, sun }, fx.uniforms))
       })
     }
 

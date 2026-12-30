@@ -118,10 +118,21 @@ describe('where they are drawn', () => {
   it('water before all other blended blocks, wherever they are', () => {
     const section = new TestSection('1.17.1')
     for (let x = 0; x < 16; x++) for (let z = 0; z < 16; z++) section.set(x, 1, z, 'ice').set(x, 2, z, 'water').set(x, 3, z, 'ice')
-    const isWater = quadsOf(meshOf(section).blend).map(({ min, max }) => min[1]! > 2 && max[1]! < 3)
+    const isWater = quadsOf(meshOf(section).blend).map(({ min, max }) => min[1]! + max[1]! > 4 && min[1]! + max[1]! < 6)
     expect(isWater.filter(Boolean).length).toBeGreaterThan(500)
     expect(isWater.lastIndexOf(true)).toBe(isWater.filter(Boolean).length - 1)
     expect(isWater.includes(false)).toBe(true)
+  })
+
+  it('without gaps between them', () => {
+    const lake = new TestSection(VERSION).set(4, 4, 4, 'water').set(5, 4, 4, 'water')
+    const [west, east] = [4, 5].map(
+      x =>
+        waterOf(meshOf(lake))
+          .filter(isTop)
+          .find(inBlock(x, 4, 4))!
+    )
+    expect(west!.max[0]).toBe(east!.min[0])
   })
 
   it('together with the block the water is in', () => {
