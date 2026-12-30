@@ -16,7 +16,7 @@ import { WorldRendererConfig } from '../graphicsBackend'
 import { releaseWebGLRenderer } from '../lib/webglLifecycle'
 import { FrameTuning } from '../three/frameTuning'
 import { TopRightStats, WorkerFrameReporter, type FrameTimingEvent } from '../three/frameStats'
-import { addCanvasToPage } from '../three/pageCanvas'
+import { addCanvasToPage, getPageSize } from '../three/pageCanvas'
 import { isWebWorker } from '../lib/simpleUtils'
 import { isWeakMobileGpu, readGpuRenderer } from '../graphicsBackend/gpuTier'
 
@@ -222,15 +222,9 @@ export class DocumentRenderer {
     if (typeof document === 'undefined') return
 
     // Only read body dimensions when we know a resize occurred
-    const innerWidth = document.body.offsetWidth
-    const innerHeight = document.body.offsetHeight
-
-    if (this.currentWidth !== innerWidth) {
-      this.currentWidth = innerWidth
-    }
-    if (this.currentHeight !== innerHeight) {
-      this.currentHeight = innerHeight
-    }
+    const { width, height } = getPageSize()
+    this.currentWidth = width
+    this.currentHeight = height
   }
 
   private setupFpsTracking(): void {
