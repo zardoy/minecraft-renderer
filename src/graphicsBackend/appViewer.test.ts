@@ -33,6 +33,18 @@ describe('AppViewer.loadBackend', () => {
     expect(wanted.backend.disconnect).not.toHaveBeenCalled()
   })
 
+  it('leaves out blocks behind others where that pays off, but not on phones', () => {
+    const depthCulling = (options = {}) => new AppViewer(options, {} as any).inWorldRenderingConfig.depthCulling
+    expect(depthCulling()).toBe('auto')
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: true }), location: { search: '' } })
+    try {
+      expect(depthCulling()).toBe('off')
+      expect(depthCulling({ rendererConfig: { depthCulling: 'on' } })).toBe('on')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('does not start the old backend again when the renderer is switched (resetBackend, then another loader)', async () => {
     const viewer = new AppViewer({}, {} as any)
     const [old, wanted] = [slowLoader('old'), slowLoader('wanted')]
