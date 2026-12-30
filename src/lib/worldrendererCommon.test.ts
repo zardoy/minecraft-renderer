@@ -39,6 +39,7 @@ class TestWorldRenderer extends WorldRendererCommon {
   updateCamera() {}
   render() {}
   updateShowChunksBorder() {}
+  readonly lookAround = (x: number, y: number, z: number) => this.keepBlocksAroundCamera({ x, y, z })
   updatePlayerEntity() {}
   worldStop() {}
 }
@@ -393,10 +394,10 @@ describe('models a server chose for single blocks', () => {
 describe('what the page itself reads of the world', () => {
   const blocksWith = (state: number) => new Uint16Array(4096).fill(state)
 
-  it('blocks stop the camera, also as long as they are not known', async () => {
+  it('blocks stop the camera, but not as long as they are not known', async () => {
     const { renderer } = await createGame()
     const { id } = renderer.mesher.options!
-    expect(renderer.isSolidForCamera(3, 3, 3)).toBe(true)
+    expect(renderer.isSolidForCamera(3, 3, 3)).toBe(false)
     await settle()
     expect(world().take('watch').at(-1)!.blocks).toEqual(['0,0,0'])
     world().receive({ type: 'section', world: id, section: '0,0,0', blocks: blocksWith(0) })
@@ -406,6 +407,17 @@ describe('what the page itself reads of the world', () => {
     // no chunk, and above the world
     expect(renderer.isSolidForCamera(100, 3, 3)).toBe(false)
     expect(renderer.isSolidForCamera(3, HEIGHT, 3)).toBe(false)
+  })
+
+  it('blocks around the camera are asked for before the third-person view needs them', async () => {
+    const { renderer } = await createGame()
+    renderer.lookAround(8, 24, 8)
+    await settle()
+    expect(world().take('watch').at(-1)!.blocks).toEqual(['0,1,0'])
+    // 4 blocks before the next section, near the bottom of the world
+    renderer.lookAround(12.5, 2, 8)
+    await settle()
+    expect(world().take('watch').at(-1)!.blocks).toEqual(['0,1,0', '0,0,0', '1,0,0'])
   })
 
   it('light around entities and for the debug screen', async () => {

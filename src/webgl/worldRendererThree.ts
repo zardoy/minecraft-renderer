@@ -975,6 +975,7 @@ export class WorldRendererThree extends WorldRendererCommon {
     this.lastRendered = performance.now()
     const deltaTime = this.lastRenderTime > 0 ? Math.min(Math.max((start - this.lastRenderTime) / 1000, 0), 0.1) : 1 / 60
     this.lastRenderTime = start
+    this.keepBlocksAroundCamera(this.cameraWorldPos)
     this.cursorBlock.render()
     this.updateSectionOffsets()
 

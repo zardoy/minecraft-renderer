@@ -607,6 +607,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     const deltaTime = this.lastRenderTime > 0 ? Math.min(Math.max((start - this.lastRenderTime) / 1000, 0), 0.1) : 1 / 60
     this.lastRenderTime = start
     this.advanceCamera(start)
+    this.keepBlocksAroundCamera(this.cameraWorldPos)
     this.updateHeldLights()
     this.entities.render()
     for (const onRender of this.onRender) onRender(deltaTime)
