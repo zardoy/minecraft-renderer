@@ -269,11 +269,10 @@ export function createFarLandCull(
   const planes = storageTyped(res.frustumPlanes, 'vec4', 6).toReadOnly()
   /** 1 = the tile is in sight; then where its faces go in the visible list. */
   const shared = workgroupArrayTyped('uint', 2)
-  /**
-   * Faces of each cell: bit 0 top, 1 side along x, 2 side along z, 3 top or lower side of the crown, 4 and 5 its sides; from bit 6 on how many
-   * faces the cells before it have.
-   */
-  const faces = workgroupArrayTyped('uint', TILE_CELLS)
+  /** How many faces each cell has. */
+  const counts = workgroupArrayTyped('uint', TILE_CELLS)
+  /** The same for 16 cells each; then how many the groups before it have. */
+  const groups = workgroupArrayTyped('uint', TILE_CELLS / 16)
 
   return Fn(() => {
     const tileIndex = workgroupId.x.toVar()
@@ -328,6 +327,7 @@ export function createFarLandCull(
     const startZ = float(cornerZ.add(int(place.z).mul(size))).toVar()
     const sideX = select(cameraX.greaterThan(startX), uint(FACE.east), uint(FACE.west)).toVar()
     const sideZ = select(cameraZ.greaterThan(startZ), uint(FACE.south), uint(FACE.north)).toVar()
+    /** Faces of the cell: bit 0 top, 1 side along x, 2 side along z, 3 top or lower side of the crown, 4 and 5 its sides. */
     const mine = uint(0).toVar()
     const crownEnd = uint(FACE.up).toVar()
     If(shared.element(uint(0)).equal(uint(1)), () => {
@@ -389,21 +389,40 @@ export function createFarLandCull(
         }
       )
     })
-    faces.element(lane).assign(mine)
+    counts.element(lane).assign(countBits(mine, 6))
     workgroupBarrier()
 
-    If(lane.equal(uint(0)), () => {
+    // The faces keep the order of the cells: where two are in the same plane another one would win in every frame. All threads add up a few
+    // each: one that adds up all 256 while the others wait took most of this step on a phone.
+    const inSight = shared.element(uint(0)).equal(uint(1)).toVar()
+    const group = lane.shiftRight(uint(4)).toVar()
+    /** Faces of the cells before this one in its group. */
+    const before = uint(0).toVar()
+    If(inSight, () => {
+      Loop({ start: group.shiftLeft(uint(4)), end: lane, type: 'uint', condition: '<' }, ({ i }: { i: any }) => {
+        before.addAssign(counts.element(i))
+      })
+      If(lane.bitAnd(uint(15)).equal(uint(15)), () => {
+        groups.element(group).assign(before.add(counts.element(lane)))
+      })
+    })
+    workgroupBarrier()
+    If(lane.equal(uint(0)).and(inSight), () => {
       const total = uint(0).toVar()
-      Loop({ start: uint(0), end: uint(TILE_CELLS), type: 'uint', condition: '<' }, ({ i }: { i: any }) => {
-        const bits = node(faces.element(i)).toVar()
-        faces.element(i).assign(bits.bitOr(total.shiftLeft(uint(6))))
-        total.addAssign(countBits(bits, 6))
+      Loop({ start: uint(0), end: uint(TILE_CELLS / 16), type: 'uint', condition: '<' }, ({ i }: { i: any }) => {
+        const inGroup = node(groups.element(i)).toVar()
+        groups.element(i).assign(total)
+        total.addAssign(inGroup)
       })
       If(total.greaterThan(uint(0)), () => {
         shared.element(uint(1)).assign(atomicAdd(args.element(uint(ARG_COUNTER)), total))
       })
     })
     workgroupBarrier()
+    const first = node(shared.element(uint(1)))
+      .add(groups.element(group))
+      .add(before)
+      .toVar()
 
     const entry = tileIndex
       .shiftLeft(uint(TILE_SHIFT))
@@ -412,9 +431,8 @@ export function createFarLandCull(
     // no counter that goes up per face: three left its additions out of the shader
     const put = (bit: number, face: any) => {
       If(mine.bitAnd(uint(1 << bit)).notEqual(uint(0)), () => {
-        const first = node(shared.element(uint(1))).add(node(faces.element(lane)).shiftRight(uint(6)))
-        const before = bit === 0 ? uint(0) : countBits(mine, bit)
-        visible.element(first.add(before)).assign(entry.bitOr(face))
+        const inCell = bit === 0 ? uint(0) : countBits(mine, bit)
+        visible.element(first.add(inCell)).assign(entry.bitOr(face))
       })
     }
     const crownFace = (face: any) => face.bitOr(uint(1 << CROWN_BIT))
