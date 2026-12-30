@@ -64,15 +64,14 @@ export class WaypointsRenderer {
     }
   }
 
-  /** `camera`: the eye to draw for in VR, else the world renderer's. */
-  render(camera: THREE.Camera = this.worldRenderer.camera) {
+  /** `camera`: the eye to draw for in VR, else the world renderer's. `renderer`: another one than that of the world renderer. */
+  render(camera: THREE.Camera = this.worldRenderer.camera, renderer: Pick<WaypointsHost['renderer'], 'autoClear' | 'render'> = this.worldRenderer.renderer) {
     if (this.waypoints.size === 0) return
 
     // Update waypoint scaling
     this.updateWaypoints()
 
     // over the finished frame: without a hand pass before it, autoClear can still be on
-    const { renderer } = this.worldRenderer
     const { autoClear } = renderer
     renderer.autoClear = false
     renderer.render(this.waypointScene, camera)

@@ -45,7 +45,7 @@ import { SHARED_MODULES } from '../three/modules/index'
 import { skyMaterialsWebGPU } from './shaders/skyMaterialsGPU'
 import { ThreeJsSound } from '../three/threeJsSound'
 import { createHoldingBlock } from '../three/holdingBlockFactory'
-import type { IHoldingBlock } from '../three/holdingBlockTypes'
+import type { HandRenderer, IHoldingBlock } from '../three/holdingBlockTypes'
 import { getItemUv } from '../three/appShared'
 import { loadThreeJsTextureFromBitmap } from '../three/threeJsUtils'
 import { animateBlocksAtlas, type AnimatedBlockTextures } from '../three/blockAnimations'
@@ -53,6 +53,7 @@ import { createPostFrameInfo, POST_EFFECTS_OFF, updatePostFrameInfo, type PostEf
 import { createAtlasFrameWriter } from './atlasFrameWriter'
 import { readPixels } from './atlasMipmaps'
 import { PostProcessingGPU } from './postProcessingGPU'
+import { ScreenOverlay } from './screenOverlay'
 import type { ItemSpecificContextProperties } from '../playerState/types'
 import { DocumentRendererGPU, type FrameStats } from './documentRendererGPU'
 import { averageTiles } from '../world-mesher/landColors'
@@ -163,6 +164,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   private blockAnimations: AnimatedBlockTextures | undefined
   private readonly atlasFrames: ReturnType<typeof createAtlasFrameWriter>
   private readonly postProcessing: PostProcessingGPU
+  private readonly screenOverlay: ScreenOverlay
   private readonly postEffects: PostEffectSettings = { ...POST_EFFECTS_OFF }
   private readonly postFrameInfo: PostFrameInfo
   private readonly _cameraPos = new THREE.Vector3()
@@ -183,6 +185,8 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.scene = this.documentRenderer.scene
     this.atlasFrames = createAtlasFrameWriter(this.documentRenderer.renderer, this.documentRenderer.effects)
     this.postProcessing = new PostProcessingGPU(this.documentRenderer.renderer)
+    this.screenOverlay = new ScreenOverlay(this.documentRenderer.renderer)
+    this.scene.add(this.screenOverlay.mesh)
     this.postFrameInfo = createPostFrameInfo(this.documentRenderer.camera)
     this.scene.background = new THREE.Color(this.initOptions.config.sceneBackground)
     this.sceneOrigin = new SceneOrigin(this.scene)
@@ -435,10 +439,9 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     )
   }
 
-  private renderHands(): void {
+  private renderHands(renderer: HandRenderer): void {
     const config = this.displayOptions.inWorldRenderingConfig
     if (!config.showHand || this.playerStateReactive.gameMode === 'spectator' || this.playerStateReactive.perspective !== 'first_person') return
-    const { renderer } = this.documentRenderer
     this.holdingBlock.render(this.camera, renderer, this.ambientLight, this.directionalLight)
     this.holdingBlockLeft.render(this.camera, renderer, this.ambientLight, this.directionalLight)
   }
@@ -638,6 +641,8 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.documentRenderer.depthCulling = this.cameraGroupVr ? 'off' : this.worldRendererConfig.depthCulling
     this.blockAnimations?.update(this.atlasFrames, start, this.worldRendererConfig.animatedTextures)
     this.syncEffects(start)
+    // only `drawToScreen` puts something there
+    this.screenOverlay.hide()
     draw()
     this.fireworks.update()
     this.documentRenderer.endFrame()
@@ -649,15 +654,22 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   }
 
   private readonly drawToScreen = (): void => {
-    const { documentRenderer, postProcessing } = this
+    const { documentRenderer, postProcessing, screenOverlay } = this
     const post = postProcessing.begin(this.postEffects)
     documentRenderer.renderFrame(() => {
       documentRenderer.sunShadows.update(this.worldRendererConfig, this.lastRenderTime, this.cameraWorldPos, this._sectionOriginRel, this._cameraOriginFrac)
+      if (!post) screenOverlay.update(this.drawOverlay)
     })
-    if (post) postProcessing.afterWorld(updatePostFrameInfo(this.postFrameInfo, this, documentRenderer.camera))
-    this.renderHands()
-    this.waypoints.render()
-    if (post) postProcessing.end()
+    if (!post) return
+    // the effects are for the world alone. Their last pass is the only one to the screen
+    postProcessing.afterWorld(updatePostFrameInfo(this.postFrameInfo, this, documentRenderer.camera))
+    this.drawOverlay(documentRenderer.renderer)
+    postProcessing.end()
+  }
+
+  private readonly drawOverlay = (renderer: HandRenderer): void => {
+    this.renderHands(renderer)
+    this.waypoints.render(this.camera, renderer)
   }
 
   private *entitiesHoldingSomething(): Generator<Holder> {
@@ -743,6 +755,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.holdingBlockLeft.dispose()
     this.blockAnimations?.dispose()
     this.postProcessing.dispose()
+    this.screenOverlay.dispose()
     this.farLand.dispose()
     super.destroy()
     this.documentRenderer.clearWorld()
