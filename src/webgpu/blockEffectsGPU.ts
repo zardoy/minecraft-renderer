@@ -10,6 +10,7 @@ import { uniform } from 'three/tsl'
 import type { WorldRendererConfig } from '../graphicsBackend'
 import { buildTileFlags, swayOriginMod, wrapSwayTime, type SunShadowsMode } from '../three/blockEffects'
 import { COLOR_GRADING_PRESETS } from '../three/colorGrading'
+import { type HeldLight, MAX_HELD_LIGHTS } from '../lighting/heldLights'
 import { AtlasMipmaps, MAX_MIPMAP_LEVELS } from './atlasMipmaps'
 
 export type BlockEffectSwitches = {
@@ -20,6 +21,7 @@ export type BlockEffectSwitches = {
   readonly futuristicReveal: boolean
   readonly mipmaps: boolean
   readonly water: boolean
+  readonly heldLight: boolean
 }
 
 const createUniforms = () => ({
@@ -47,7 +49,9 @@ const createUniforms = () => ({
   skyZenith: uniform(new THREE.Color()),
   skyHorizon: uniform(new THREE.Color()),
   glintDirection: uniform(new THREE.Vector3(0, 1, 0)),
-  glintColor: uniform(new THREE.Color(0, 0, 0))
+  glintColor: uniform(new THREE.Color(0, 0, 0)),
+  /** Place relative to the eye, and how bright it is drawn (0 to 17, 15 is full). The ones that are not used have 0 and come last. */
+  heldLights: Array.from({ length: MAX_HELD_LIGHTS }, () => uniform(new THREE.Vector4()))
 })
 
 export type BlockEffectUniforms = ReturnType<typeof createUniforms>
@@ -61,7 +65,8 @@ export class BlockEffectsGPU {
     sunShadows: 'off',
     futuristicReveal: false,
     mipmaps: false,
-    water: false
+    water: false,
+    heldLight: false
   }
   /** Changes when the block materials have to be built again. */
   version = 0
@@ -93,7 +98,8 @@ export class BlockEffectsGPU {
       sunShadows: this.shadowMap ? config.sunShadows : 'off',
       futuristicReveal: config.futuristicReveal,
       mipmaps: mipmapLevels > 0 && !!this.mipmaps,
-      water: config.waterEffects
+      water: config.waterEffects,
+      heldLight: config.heldLight
     })
     const u = this.uniforms
     u.mipmapLevels.value = Math.min(mipmapLevels, MAX_MIPMAP_LEVELS)
@@ -122,6 +128,15 @@ export class BlockEffectsGPU {
     const strength = THREE.MathUtils.smoothstep(Math.abs(height), 0.01, 0.12)
     if (isDay) u.glintColor.value.setRGB(1.1, 0.95, 0.75).multiplyScalar(strength)
     else u.glintColor.value.setRGB(0.25, 0.3, 0.38).multiplyScalar(strength)
+  }
+
+  /** Once per frame. */
+  setHeldLights(lights: readonly HeldLight[], eye: { x: number; y: number; z: number }): void {
+    for (const [index, { value }] of this.uniforms.heldLights.entries()) {
+      const light = lights[index]
+      if (light) value.set(light.x - eye.x, light.y - eye.y, light.z - eye.z, light.level + 2)
+      else value.w = 0
+    }
   }
 
   private setSwitches(next: BlockEffectSwitches): void {

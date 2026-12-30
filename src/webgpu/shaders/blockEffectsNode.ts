@@ -1,6 +1,7 @@
 /** TSL twins of the optional parts of the WebGL block shaders (`foliageSwayGlsl`, `colorGrading`, `blockEmissionGlsl`, `sunShadowGlsl`). */
 
 import {
+  If,
   abs,
   clamp,
   cos,
@@ -89,6 +90,17 @@ export function emissionAlpha(cell: any, texel: any, fx: BlockEffectsGPU): any {
   // only the bright texels: the flame of a torch, not its stick
   const bright = smoothstep(0.35, 0.85, max(texel.r, max(texel.g, texel.b)))
   return float(1).sub(emissive.mul(bright).mul(EMISSION_SCALE))
+}
+
+/** Block light of a vertex (0 to 1) with that of what somebody holds, see `heldLights.ts`. `offset`: from the eye. */
+export const withHeldLight = (blockLight: any, offset: any, fx: BlockEffectsGPU | undefined): any => {
+  if (!fx?.switches.heldLight) return blockLight
+  const lights = fx.uniforms.heldLights as any[]
+  const level = float(blockLight).toVar()
+  If(lights[0].w.greaterThan(0), () => {
+    for (const light of lights) level.assign(max(level, min(light.w.sub(length(node(offset).sub(light.xyz))).div(15), 1)))
+  })
+  return level
 }
 
 /** Shadow map place of a vertex; `normal` moves it off the surface (0 where only the pixel shader knows the normal). */

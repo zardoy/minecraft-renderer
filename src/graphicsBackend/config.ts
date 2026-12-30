@@ -81,6 +81,8 @@ export const defaultWorldRendererConfig = {
   /** Sun shadows on chunk geometry: `soft` uses a wider filter. Off at night and outside the overworld. */
   /** WebGPU: waves, the sky in it, and darker with depth */
   waterEffects: true,
+  /** WebGPU: torches and other items shine while somebody holds them */
+  heldLight: true,
   sunShadows: 'normal' as 'off' | 'normal' | 'soft',
   /** Blocks around the camera that receive sun shadows (16-128). */
   sunShadowsDistance: 64,

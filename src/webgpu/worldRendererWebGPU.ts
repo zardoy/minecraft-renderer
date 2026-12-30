@@ -25,6 +25,7 @@ import { DEFAULT_LIGHTMAP_PARAMS } from '../lib/blockEntityLighting'
 import { VISIBILITY_SET_ALL_TRUE } from '../mesher-shared/visibilitySet'
 import type { LoadChunkData } from '../worldView'
 import { EntityLightController } from '../lighting/entity/entityLightController'
+import { collectHeldLights, type HeldLight, heldLightAt, type Holder, ItemLight } from '../lighting/heldLights'
 import { SceneOrigin } from '../three/sceneOrigin'
 import { CameraShake } from '../three/cameraShake'
 import { SmoothFov } from '../three/smoothFov'
@@ -154,6 +155,9 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   readonly ambientLight = new THREE.AmbientLight(0xcc_cc_cc, LEGACY_TO_PHYSICAL_LIGHT)
   readonly directionalLight = new THREE.DirectionalLight(0xff_ff_ff, 0.5 * LEGACY_TO_PHYSICAL_LIGHT)
   private skyLevel = 1
+  private itemLight: ItemLight | undefined
+  /** Of this frame, the player's own first. */
+  private heldLights: HeldLight[] = []
   private lastRenderTime = 0
   private readonly smoothFov = new SmoothFov()
   private blockAnimations: AnimatedBlockTextures | undefined
@@ -210,6 +214,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.fireworks = new FireworksManager(this.scene, this.sceneOrigin, { look: createFireworkLookGPU() })
     this.entityLightController = new EntityLightController({
       getLight: this.lightAt,
+      getHeldLight: (x, y, z) => heldLightAt(this.heldLights, x, y, z),
       getSkyLevel: () => this.skyLevel,
       getLightmapParams: () => DEFAULT_LIGHTMAP_PARAMS,
       getLightRevision: (x, y, z) => this.mesher.watched.getLightRevision(x, y, z),
@@ -602,6 +607,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     const deltaTime = this.lastRenderTime > 0 ? Math.min(Math.max((start - this.lastRenderTime) / 1000, 0), 0.1) : 1 / 60
     this.lastRenderTime = start
     this.advanceCamera(start)
+    this.updateHeldLights()
     this.entities.render()
     for (const onRender of this.onRender) onRender(deltaTime)
     this.cursorBlock.render()
@@ -651,6 +657,25 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.renderHands()
     this.waypoints.render()
     if (post) postProcessing.end()
+  }
+
+  private *entitiesHoldingSomething(): Generator<Holder> {
+    for (const entity of Object.values(this.entities.entities)) {
+      const [main, off] = entity.originalEntity.equipment ?? []
+      if (main || off) yield { position: this.sceneOrigin.getWorldPosition(entity), items: [main, off] }
+    }
+  }
+
+  private updateHeldLights(): void {
+    if (this.worldRendererConfig.heldLight) {
+      const { heldItemMain, heldItemOff } = this.playerStateReactive
+      this.itemLight ??= new ItemLight(this.version)
+      const ownLevel = this.itemLight.brightestOf(heldItemMain, heldItemOff)
+      this.heldLights = collectHeldLights(this.cameraWorldPos, ownLevel, this.entitiesHoldingSomething(), this.itemLight)
+    } else if (this.heldLights.length > 0) {
+      this.heldLights = []
+    }
+    this.documentRenderer.effects.setHeldLights(this.heldLights, this.cameraWorldPos)
   }
 
   /** Effect settings of this frame, for the block shaders and the post effects. */

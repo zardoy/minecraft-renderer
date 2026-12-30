@@ -71,6 +71,8 @@ export const RENDERER_DEFAULT_OPTIONS = {
   wavingGrass: true as boolean,
   /** WebGPU: waves, the sky in it, and darker with depth */
   waterEffects: GPU_DEFAULTS.waterEffects as boolean,
+  /** WebGPU: torches and other items shine while somebody holds them */
+  heldLight: true as boolean,
   /** Animated block textures (water, lava, fire, portals...): off keeps the first frame, basic switches frames, smooth also blends them like vanilla */
   animatedTextures: 'smooth' as 'off' | 'basic' | 'smooth',
   mipmapLevels: 4,
@@ -138,6 +140,7 @@ export type RendererStorageOptions = typeof RENDERER_DEFAULT_OPTIONS
 export const RENDERER_EFFECT_OPTION_KEYS = [
   'wavingGrass',
   'waterEffects',
+  'heldLight',
   'colorGrading',
   'vanillaLook',
   'sunShadows',
@@ -164,6 +167,7 @@ export const RENDERER_VISUAL_PROFILES: Record<RendererVisualProfileId, { label: 
     options: {
       wavingGrass: false,
       waterEffects: false,
+      heldLight: false,
       colorGrading: 'off',
       vanillaLook: true,
       sunShadows: 'off',
@@ -184,6 +188,7 @@ export const RENDERER_VISUAL_PROFILES: Record<RendererVisualProfileId, { label: 
     options: {
       wavingGrass: RENDERER_DEFAULT_OPTIONS.wavingGrass,
       waterEffects: RENDERER_DEFAULT_OPTIONS.waterEffects,
+      heldLight: RENDERER_DEFAULT_OPTIONS.heldLight,
       colorGrading: RENDERER_DEFAULT_OPTIONS.colorGrading,
       vanillaLook: RENDERER_DEFAULT_OPTIONS.vanillaLook,
       sunShadows: RENDERER_DEFAULT_OPTIONS.sunShadows,
@@ -201,6 +206,7 @@ export const RENDERER_VISUAL_PROFILES: Record<RendererVisualProfileId, { label: 
     options: {
       wavingGrass: true,
       waterEffects: true,
+      heldLight: true,
       colorGrading: 'warm',
       vanillaLook: false,
       sunShadows: 'soft',
@@ -344,6 +350,11 @@ export const RENDERER_OPTIONS_META: Partial<Record<RendererDefaultOptionKey, Ren
     text: 'Better water',
     tooltip: 'Small waves, the sky and the sun are reflected, and the deeper the water the less of the ground can be seen. WebGPU only.',
     performance: { level: 'light', note: 'About +0.15 ms GPU at 1080p with the screen full of water, nothing without.' }
+  },
+  heldLight: {
+    text: 'Light in the hand',
+    tooltip: 'Torches, lanterns and other things that shine also do it while you or somebody near you holds them. WebGPU only.',
+    performance: { level: 'free', note: 'Worked out at the corners of the blocks.' }
   },
   sunShadows: {
     text: 'Sun shadows',
@@ -601,6 +612,7 @@ export const RENDERER_RENDER_GUI_SECTIONS: ReadonlyArray<{
       'cloudsRendering',
       'wavingGrass',
       'waterEffects',
+      'heldLight',
       'chunkFadeMs',
       'farLandDistance',
       'animatedTextures',

@@ -39,7 +39,7 @@ import {
 
 import { ivec2n, node, storageTyped } from './tslCompat'
 import { createFogDirections, fogDistanceTsl } from './fogNode'
-import { colorGrade, emissionAlpha, plantSway, quadSkyLight, shadowCoord } from './blockEffectsNode'
+import { colorGrade, emissionAlpha, plantSway, quadSkyLight, shadowCoord, withHeldLight } from './blockEffectsNode'
 import type { BlockEffectsGPU } from '../blockEffectsGPU'
 import { SECTION_INDEX_MASK, SECTION_INDEX_SHIFT, SWAY_LEVEL_SHIFT, WATER_CORNER, type GlobalLegacyBufferGPU } from '../globalLegacyBufferGPU'
 import { unpackVertexTsl, unpackWaterCornerTsl } from '../quadVertexFormat'
@@ -143,7 +143,6 @@ export function createLegacyBlockNodeMaterial(
     }
     vColor.assign(vertex.color)
     vSky.assign(vertex.sky)
-    vBlock.assign(vertex.block)
 
     // positions are relative to the section centre; the section record holds section indices
     const sectionBase = vec3(
@@ -171,6 +170,7 @@ export function createLegacyBlockNodeMaterial(
       sectionPos.y.addAssign(select(moves, waveHeight(place, fx.uniforms), float(0)))
     }
     const relativePos = sectionPos.add(u.originDelta).sub(u.cameraOriginFrac).toVar()
+    vBlock.assign(withHeldLight(vertex.block, relativePos, fx))
     vRelativePos?.assign(relativePos)
     if (fx && vShadowCoord) vShadowCoord.assign(shadowCoord(sectionPos, vec3(0), fx.uniforms))
 

@@ -49,7 +49,7 @@ import { FACE_BASE, FACE_DU, FACE_DV, FACE_NORMAL } from './faceTables'
 import { faceUvTsl } from './faceUvTsl'
 import { storageTyped, ivec2n, node } from './tslCompat'
 import { createFogDirections, fogDistanceTsl } from './fogNode'
-import { colorGrade, cubeSkyLight, emissionAlpha, facingSun, leafSway, shadowCoord } from './blockEffectsNode'
+import { colorGrade, cubeSkyLight, emissionAlpha, facingSun, leafSway, shadowCoord, withHeldLight } from './blockEffectsNode'
 import type { BlockEffectsGPU } from '../blockEffectsGPU'
 import { DRAW_CHUNK_QUADS, VISIBLE_SENTINEL, listPlace } from '../cullCompute'
 import type { SectionFadeGPU } from '../sectionFadeGPU'
@@ -222,7 +222,7 @@ export function createCubeBlockNodeMaterial(
     // --- word1: per-corner sky (high nibble) + block (low nibble) light ---
     const lightRaw = w1.shiftRight(viU.mul(uint(WORD1.LIGHT_BITS_PER_CORNER))).bitAnd(uint(0xff))
     vSkyLight.assign(float(lightRaw.shiftRight(uint(4)).bitAnd(uint(0xf))).div(15))
-    vBlockLight.assign(float(lightRaw.bitAnd(uint(0xf))).div(15))
+    const blockLight = float(lightRaw.bitAnd(uint(0xf))).div(15)
 
     // --- word2: texture index ---
     const texIndex = int(w2.bitAnd(uint((1 << WORD2.TEX_INDEX_BITS) - 1))).toVar()
@@ -267,6 +267,7 @@ export function createCubeBlockNodeMaterial(
     // leaves have holes in their texture, so they are all in this pass
     if (opts.cutout && fx?.switches.wavingFoliage) sectionPos.addAssign(leafSway(texIndex, sectionPos, fx))
     const relativePos = sectionPos.add(u.originDelta).sub(u.cameraOriginFrac).toVar()
+    vBlockLight.assign(withHeldLight(blockLight, relativePos, fx))
     if (fx && vShadowCoord && vShadowFacing) {
       const normal = selectVec3(FACE_NORMAL, faceIdI).toVar()
       vShadowCoord.assign(shadowCoord(sectionPos, normal, fx.uniforms))
