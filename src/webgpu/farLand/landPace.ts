@@ -5,6 +5,8 @@
 
 /** Chunks of land on their way: about 0.3 s, so that the nearest ones come first when the player moves. */
 const AT_ONCE = 192
+/** While chunks are made: only what is needed next to the player, about 2 ms each. */
+export const COARSE_AT_ONCE = 16
 /** No chunk for so long: the rest is not coming, for example because the server sees less far than the player wants to. */
 const STILL_COMING_MS = 3000
 

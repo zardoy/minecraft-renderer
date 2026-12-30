@@ -256,6 +256,31 @@ export class FarLandTiles {
     return Int32Array.from(out)
   }
 
+  /**
+   * Like `takeWanted`, but only chunks near the camera of which nothing but coarse cells is there: while the player moves they come near
+   * faster than real chunks are made, and blocks of four next to the player look like walls.
+   */
+  takeCoarse(limit: number): Int32Array {
+    const out: number[] = []
+    const { offsets } = spiral()
+    const cameraCx = Math.floor(this.cameraX / 16)
+    const cameraCz = Math.floor(this.cameraZ / 16)
+    for (let i = 0; i < offsets.length && out.length < limit * 2; i += 2) {
+      const dx = offsets[i]!
+      const dz = offsets[i + 1]!
+      if (dx * dx + dz * dz > (RING_TILES / 2) ** 2) break
+      const [cx, cz] = [cameraCx + dx, cameraCz + dz]
+      if (!this.keeps(0, cx, cz)) continue
+      const entry = chunkEntry(cx, cz)
+      const state = this.chunks[entry]!
+      if ((state & (PRESENT | ASKED | COVERED)) !== 0 || (state & (PRESENT << COARSEST)) === 0) continue
+      for (let level = 0; level < COARSEST; level++)
+        if ((state & (PRESENT << level)) === 0 && this.keeps(level, cx >> level, cz >> level)) this.chunks[entry]! |= ASKED << level
+      out.push(cx, cz)
+    }
+    return Int32Array.from(out)
+  }
+
   /** The same in all directions. */
   get completeUntil(): number {
     return Math.min(...this.completeIn)

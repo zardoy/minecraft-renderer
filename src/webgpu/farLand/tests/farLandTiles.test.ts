@@ -191,6 +191,36 @@ describe('FarLandTiles', () => {
     expect([...tiles.takeWanted(3)]).toEqual(first)
   })
 
+  it('asks for finer land next to the camera also while nothing else is asked for', () => {
+    const { tiles } = setup()
+    const add = (chunks: Int32Array) => {
+      for (let i = 0; i < chunks.length; i += 2) tiles.addColumn(chunks[i]!, chunks[i + 1]!, column(chunks[i]!, chunks[i + 1]!))
+    }
+    tiles.moveTo(8, 8, MAX_REACH)
+    // a new world: nothing is coarse, the real chunks come first
+    expect(tiles.takeCoarse(8)).toHaveLength(0)
+    add(tiles.takeWanted(100_000))
+    expect(tiles.takeCoarse(8)).toHaveLength(0)
+
+    // 30 chunks on there is only coarse land
+    tiles.moveTo(8 + 30 * 16, 8, MAX_REACH)
+    tiles.setCovered(30, 0, true)
+    const first = tiles.takeCoarse(8)
+    expect(first).toHaveLength(16)
+    for (let i = 0; i < 16; i += 2) expect(Math.hypot(first[i]! - 30, first[i + 1]!)).toBeLessThan(2)
+    expect([...first].join(' ')).not.toContain('30 0 ')
+    // the next ones, not the same again
+    const second = tiles.takeCoarse(8)
+    expect(Math.hypot(second[0]! - 30, second[1]!)).toBeGreaterThan(1)
+    add(first)
+    tiles.select()
+    const levelAt = (cx: number) =>
+      tiles.records
+        .subarray(0, tiles.count * TILE_RECORD)
+        .findIndex((value, at) => at % TILE_RECORD === 0 && value === cx && tiles.records[at + 1] === 0 && tiles.records[at + 2] === 0)
+    expect(levelAt(31)).toBeGreaterThanOrEqual(0)
+  })
+
   it('knows up to where the land is complete', () => {
     const { tiles, load } = setup()
     tiles.moveTo(8, 8, MAX_REACH)

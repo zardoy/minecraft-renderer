@@ -59,7 +59,7 @@ import { DocumentRendererGPU, type FrameStats } from './documentRendererGPU'
 import { averageTiles } from '../world-mesher/landColors'
 import { BlockEntityObjects } from '../three/blockEntityObjects'
 import { FarLandLayer } from './farLand/farLandLayer'
-import { landAtOnce } from './farLand/landPace'
+import { COARSE_AT_ONCE, landAtOnce } from './farLand/landPace'
 import type { GlobalLegacyBufferGPU, LegacySectionGeometry } from './globalLegacyBufferGPU'
 
 /** Section indices (world block coords / 16) from the "x,y,z" section key. */
@@ -210,7 +210,8 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
         const shown = this.allChunksFinished ? this.chunksLength : Object.keys(this.finishedChunks).length
         const quietMs = performance.now() - this.lastChunkShown
         return this.landInGenerator >= landAtOnce({ chunks: this.chunksLength, shown, quietMs })
-      }
+      },
+      isFull: () => this.landInGenerator >= COARSE_AT_ONCE
     })
     this.renderUpdateEmitter.on('chunkFinished', () => {
       this.lastChunkShown = performance.now()
@@ -502,6 +503,14 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     if (this.tileColors?.image !== image) {
       const pixels = readPixels(image)
       this.tileColors = pixels && { image, colors: averageTiles(pixels.data, pixels.width, pixels.height, blocksAtlasJson.tileSize) }
+      const { textures, tileSize, width, height } = blocksAtlasJson
+      const colorOf = (name: string): number[] | undefined => {
+        const at = textures[name]
+        const tile = at && Math.round((at.v * height) / tileSize) * Math.floor(width / tileSize) + Math.round((at.u * width) / tileSize)
+        return tile === undefined ? undefined : this.tileColors && [...this.tileColors.colors.subarray(tile * 4, tile * 4 + 3)]
+      }
+      const [dirt, stone] = [colorOf('dirt'), colorOf('stone')]
+      if (dirt && stone) this.farLand.setWallColors({ dirt, stone })
     }
     return this.tileColors?.colors
   }

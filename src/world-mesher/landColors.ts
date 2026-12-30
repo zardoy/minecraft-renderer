@@ -10,7 +10,10 @@ const CELLS = 256
 const LAYER_WORDS = CELLS * 2
 export const LAND_WORDS = LAYER_WORDS * 2
 
-type Look = { color: Color; tint: Tint | TintTable; isWater: boolean }
+type Look = { color: Color; tint: Tint | TintTable; isWater: boolean; hasSoil?: boolean }
+
+/** What has dirt below it where the land goes down; everything else (sand, stone, terracotta) is taken to go on as it is. */
+const ON_SOIL = /^(grass_block|podzol|mycelium|dirt|coarse_dirt|rooted_dirt|dirt_path|farmland|moss_block|pale_moss_block|snow|snow_block)$/
 
 const [UP, DOWN] = ['up', 'down'].map(side => SIDES.findIndex(({ name }) => name === side))
 const UNKNOWN: Color = [120, 120, 120]
@@ -74,7 +77,7 @@ export class LandColors {
         const isTrunk = hasCrown && top === crownLows[cell]
         const look = isTrunk ? (this.trunks[state] ??= this.lookOf(state, true)) : (this.looks[state] ??= this.lookOf(state))
         cells[at] = paintedWord(look, biome, light[cell]!)
-        cells[at + 1] = (top + 4096) | (look.isWater ? 1 << 13 : 0)
+        cells[at + 1] = (top + 4096) | (look.isWater ? 1 << 13 : 0) | (look.hasSoil ? 1 << 14 : 0)
       }
       if (hasCrown) {
         cells[at + LAYER_WORDS] = paintedWord((this.looks[crownState] ??= this.lookOf(crownState)), biome, crownLight[cell]!)
@@ -93,7 +96,9 @@ export class LandColors {
     const air = this.models.facts.of(0)
     const { faces } = this.models.of(block, () => air)
     const face = (asTrunk && faces.find(({ side }) => side !== UP && side !== DOWN)) || topFace(faces)
-    return face ? { color: this.colorOf(face), tint: face.tint, isWater: false } : { color: UNKNOWN, tint: NO_TINT, isWater: false }
+    return face
+      ? { color: this.colorOf(face), tint: face.tint, isWater: false, hasSoil: !asTrunk && ON_SOIL.test(block.name) }
+      : { color: UNKNOWN, tint: NO_TINT, isWater: false }
   }
 
   private colorOf({ uvs }: ModelFace): Color {
