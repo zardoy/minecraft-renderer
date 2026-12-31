@@ -71,9 +71,12 @@ export function weakGpuDefaults(weak: boolean) {
   return {
     sunShadows: (weak ? 'off' : 'normal') as 'off' | 'normal' | 'soft',
     waterEffects: !weak,
-    /** Off: on a Mali-G52 phone (927x424) the GPU needs 13.5 ms per frame without and 17.6 ms with 32 chunks, 60 -> 50 FPS. */
+    /**
+     * Off: on a Mali-G52 phone 12 chunks of it take 1.8 ms more GPU time per frame (13 ms without), and a server sends longer rows of chunks
+     * for it at every border: walking on play.mcraft.fun had 4 to 8 frames over 50 ms in 6 s with it, 0 or 1 without.
+     */
     farLand: !weak,
-    /** Same phone with 12 chunks: 15.3 ms, 57 FPS. */
+    /** For players who turn it on: servers rarely send more than that. */
     farLandDistance: weak ? 12 : 32,
     colorGrading: (weak ? 'off' : 'warm') as 'off' | 'warm' | 'cinematic' | 'vivid',
     /**
