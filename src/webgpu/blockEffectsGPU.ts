@@ -24,6 +24,8 @@ export type BlockEffectSwitches = {
   readonly heldLight: boolean
 }
 
+const HIGH_SUN = new THREE.Color(1, 0.8, 0.5)
+
 const createUniforms = () => ({
   /** Smallest version of a texture the shaders may use, 1..4. */
   mipmapLevels: uniform(MAX_MIPMAP_LEVELS),
@@ -50,6 +52,8 @@ const createUniforms = () => ({
   skyHorizon: uniform(new THREE.Color()),
   glintDirection: uniform(new THREE.Vector3(0, 1, 0)),
   glintColor: uniform(new THREE.Color(0, 0, 0)),
+  /** 0: there is none. */
+  glintStrength: uniform(0),
   /** Place relative to the eye, and how bright it is drawn (0 to 17, 15 is full). The ones that are not used have 0 and come last. */
   heldLights: Array.from({ length: MAX_HELD_LIGHTS }, () => uniform(new THREE.Vector4()))
 })
@@ -126,8 +130,10 @@ export class BlockEffectsGPU {
     if (sun) u.glintDirection.value.copy(sun).multiplyScalar(isDay ? 1 : -1)
     // neither of them shines right at the horizon, so it does not jump from one to the other
     const strength = THREE.MathUtils.smoothstep(Math.abs(height), 0.01, 0.12)
-    if (isDay) u.glintColor.value.setRGB(1.1, 0.95, 0.75).multiplyScalar(strength)
-    else u.glintColor.value.setRGB(0.25, 0.3, 0.38).multiplyScalar(strength)
+    // golden, the lower the sun the more
+    if (isDay) u.glintColor.value.setRGB(1, 0.6, 0.26).lerp(HIGH_SUN, THREE.MathUtils.smoothstep(height, 0.1, 0.9))
+    else u.glintColor.value.setRGB(0.62, 0.72, 0.9)
+    u.glintStrength.value = strength * (isDay ? 1 : 0.22)
   }
 
   /** Once per frame. */

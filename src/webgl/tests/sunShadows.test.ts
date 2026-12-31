@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { describe, expect, it } from 'vitest'
 import {
+  angleBetweenDeg,
   computeShadowFrame,
   lightBasis,
   parseSectionKey,
@@ -9,7 +10,8 @@ import {
   SHADOW_GEOMETRY_THROTTLE_MS,
   SHADOW_SUN_MIN_INTERVAL_MS,
   sunDirectionFromTime,
-  sunShadowStrength
+  sunShadowStrength,
+  type ShadowFrame
 } from '../../three/sunShadowMath'
 import { SunShadowsModule } from '../modules/sunShadows'
 import { resolveShadowDistance } from '../../three/sunShadowMath'
@@ -17,8 +19,8 @@ import { BlockEffects } from '../../three/blockEffects'
 import { defaultWorldRendererConfig } from '../../graphicsBackend/config'
 import { RENDERER_DEFAULT_OPTIONS } from '../../graphicsBackend/rendererDefaultOptions'
 
-const frameAt = (focus: { x: number; y: number; z: number }, sunDir = sunDirectionFromTime(3000)) =>
-  computeShadowFrame({ sunDir, focus, renderOrigin: { x: 0, y: 0, z: 0 }, distance: 64, mapSize: 2048 })
+const frameAt = (focus: { x: number; y: number; z: number }, previous?: ShadowFrame, sunDir = sunDirectionFromTime(3000)) =>
+  computeShadowFrame({ sunDir, focus, renderOrigin: { x: 0, y: 0, z: 0 }, distance: 64, mapSize: 2048, previous })
 
 describe('sun direction and strength', () => {
   it('rises in the east, is overhead at noon and below the horizon at midnight', () => {
@@ -46,18 +48,50 @@ describe('sun direction and strength', () => {
 describe('computeShadowFrame', () => {
   it('keeps the same map while the focus moves less than a snap step', () => {
     const a = frameAt({ x: 1000.1, y: 70, z: -500.2 })
-    const b = frameAt({ x: 1000.6, y: 70.3, z: -500.5 })
+    const b = frameAt({ x: 1005, y: 70.3, z: -503 }, a)
     expect(b.key).toBe(a.key)
-    expect(frameAt({ x: 1030, y: 70, z: -500 }).key).not.toBe(a.key)
+    expect(frameAt({ x: 1030, y: 70, z: -500 }, a).key).not.toBe(a.key)
   })
 
-  it('snaps the center to whole texels in light space (no shimmering)', () => {
-    const frame = frameAt({ x: 12_345.67, y: 80.5, z: -9876.54 })
+  it('moves the center by whole texels in light space (no shimmering)', () => {
+    const start = frameAt({ x: 12_300, y: 71, z: -9800 })
+    const frame = frameAt({ x: 12_345.67, y: 80.5, z: -9876.54 }, start)
+    expect(frame.centerWorld.distanceTo(start.centerWorld)).toBeGreaterThan(50)
     const { x, y } = lightBasis(sunDirectionFromTime(3000))
     for (const axis of [x, y]) {
-      const texels = frame.centerWorld.dot(axis) / frame.texelWorld
+      const texels = frame.centerWorld.clone().sub(start.centerWorld).dot(axis) / frame.texelWorld
       expect(Math.abs(texels - Math.round(texels))).toBeLessThan(1e-6)
     }
+  })
+
+  it('does not move the texels around the player when the sun moves, however far from 0 0 0', () => {
+    const focus = { x: 5000, y: 70, z: 3000 }
+    const place = new THREE.Vector3(5004, 68, 3002)
+    let frame = frameAt(focus)
+    let before = place.clone().applyMatrix4(frame.shadowMatrix).x * 2048
+    let sun = sunDirectionFromTime(3000)
+    for (let time = 3005; time < 5000; time += 5) {
+      const next = sunDirectionFromTime(time)
+      expect(angleBetweenDeg(sun, next)).toBeLessThan(0.1)
+      sun = next
+      frame = frameAt(focus, frame, next)
+      const at = place.clone().applyMatrix4(frame.shadowMatrix).x * 2048
+      expect(Math.abs(at - before)).toBeLessThan(0.15)
+      before = at
+    }
+  })
+
+  it('starts again with other settings', () => {
+    const a = frameAt({ x: 100, y: 70, z: 100 })
+    const b = computeShadowFrame({
+      sunDir: sunDirectionFromTime(3000),
+      focus: { x: 103, y: 70, z: 100 },
+      renderOrigin: { x: 0, y: 0, z: 0 },
+      distance: 32,
+      mapSize: 2048,
+      previous: a
+    })
+    expect(b.centerWorld.x).toBe(103)
   })
 
   it('maps the focus near the middle of the map and inside the depth range', () => {

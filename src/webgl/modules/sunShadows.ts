@@ -44,6 +44,7 @@ export class SunShadowsModule implements RendererModuleController {
   private cubeCaster?: Caster<GlobalBlockBuffer, CubeDrawSpan>
   private legacyCaster?: Caster<GlobalLegacyBuffer, LegacyDrawSpan>
   private lastRender?: ShadowRerenderState
+  private lastFrame?: ShadowFrame
   private readonly bufferIds = new WeakMap<object, number>()
   private nextBufferId = 1
   /** Number of shadow map renders, for debugging and tests. */
@@ -111,11 +112,13 @@ export class SunShadowsModule implements RendererModuleController {
       focus,
       renderOrigin: this.worldRenderer.chunkMeshManager.getRenderOrigin(),
       distance,
-      mapSize: SHADOW_MAP_SIZE
+      mapSize: SHADOW_MAP_SIZE,
+      previous: this.lastFrame
     })
     const geometryVersion = this.geometryVersion()
     if (shadowNeedsRerender(this.lastRender, frame.key, this.sunDir, geometryVersion, now)) {
       this.renderMap(frame, focus, distance)
+      this.lastFrame = frame
       this.lastRender = { key: frame.key, sunDir: this.sunDir.clone(), geometryVersion, renderedAt: now }
       this.applyFrameUniforms(frame, distance)
     }

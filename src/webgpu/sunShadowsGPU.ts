@@ -10,7 +10,14 @@ import * as THREE from 'three/webgpu'
 import type { WorldRendererConfig } from '../graphicsBackend'
 import { resolveShadowDistance, SHADOW_MAP_SIZE } from '../three/sunShadowMath'
 import { SmoothTimeOfDay } from '../three/smoothTimeOfDay'
-import { computeShadowFrame, shadowNeedsRerender, sunDirectionFromTime, sunShadowStrength, type ShadowRerenderState } from '../three/sunShadowMath'
+import {
+  computeShadowFrame,
+  shadowNeedsRerender,
+  sunDirectionFromTime,
+  sunShadowStrength,
+  type ShadowFrame,
+  type ShadowRerenderState
+} from '../three/sunShadowMath'
 import type { BlockEffectsGPU } from './blockEffectsGPU'
 import { createCullUniforms, setFrustumPlanes } from './cullCompute'
 import { runCompute, type WorldPass, type WorldPassShared } from './worldPass'
@@ -45,6 +52,7 @@ export class SunShadowsGPU {
   private readonly computeList: THREE.ComputeNode[] = []
   private resources: MapResources | undefined
   private last: ShadowRerenderState | undefined
+  private lastFrame: ShadowFrame | undefined
 
   constructor(
     private readonly shared: WorldPassShared,
@@ -112,10 +120,11 @@ export class SunShadowsGPU {
     const distance = resolveShadowDistance(config.sunShadowsDistance)
     const snap = (section: number) => Math.round(section / ORIGIN_GRID_SECTIONS) * ORIGIN_GRID_SECTIONS * 16
     const origin = { x: snap(cameraSection.x), y: snap(cameraSection.y), z: snap(cameraSection.z) }
-    const frame = computeShadowFrame({ sunDir: this.sunDir, focus, renderOrigin: origin, distance, mapSize: SHADOW_MAP_SIZE })
+    const frame = computeShadowFrame({ sunDir: this.sunDir, focus, renderOrigin: origin, distance, mapSize: SHADOW_MAP_SIZE, previous: this.lastFrame })
     const geometryVersion = this.resources.passes.map(pass => pass.stream.changes).join('|')
     const stale = shadowNeedsRerender(this.last, frame.key, this.sunDir, geometryVersion, now)
     if (stale) {
+      this.lastFrame = frame
       this.last = { key: frame.key, sunDir: this.sunDir.clone(), geometryVersion, renderedAt: now }
       this.mapMatrix.copy(frame.lightViewProj)
       this.mapOrigin.set(origin.x, origin.y, origin.z)

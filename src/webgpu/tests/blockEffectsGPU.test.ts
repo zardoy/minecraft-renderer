@@ -66,8 +66,8 @@ describe('BlockEffectsGPU', () => {
     const sky = { zenith: new THREE.Color(0, 0, 1), horizon: new THREE.Color(1, 1, 1) }
     const glint = (sun?: THREE.Vector3) => {
       effects.setReflected(sky, sun)
-      const { glintColor, glintDirection } = effects.uniforms
-      return { brightness: glintColor.value.r, up: glintDirection.value.y }
+      const { glintStrength, glintDirection } = effects.uniforms
+      return { brightness: glintStrength.value, up: glintDirection.value.y }
     }
     const [day, night] = [glint(new THREE.Vector3(0, 1, 0)), glint(new THREE.Vector3(0, -1, 0))]
     expect([day.up, night.up]).toEqual([1, 1])
@@ -75,6 +75,18 @@ describe('BlockEffectsGPU', () => {
     expect(night.brightness).toBeGreaterThan(0)
     for (const height of [0.005, -0.005]) expect(glint(new THREE.Vector3(1, height, 0)).brightness).toBe(0)
     expect(glint(undefined).brightness).toBe(0)
+  })
+
+  it('has a golden sun, more so when it is low', () => {
+    const effects = new BlockEffectsGPU(atlas)
+    const sky = { zenith: new THREE.Color(0, 0, 1), horizon: new THREE.Color(1, 1, 1) }
+    const blueAt = (height: number) => {
+      effects.setReflected(sky, new THREE.Vector3(1, height, 0))
+      const { r, g, b } = effects.uniforms.glintColor.value
+      expect(r > g && g > b).toBe(true)
+      return b
+    }
+    expect(blueAt(0.1)).toBeLessThan(blueAt(1))
   })
 
   it('never compiles shadows in without a map to read', () => {

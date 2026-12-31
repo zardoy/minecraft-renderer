@@ -35,6 +35,8 @@ export type ShadowFrameParams = {
   /** Blocks around the focus that receive shadows. */
   distance: number
   mapSize: number
+  /** The frame of the map drawn last: the new one keeps its center, see `computeShadowFrame`. */
+  previous?: ShadowFrame
 }
 
 export type ShadowFrame = {
@@ -50,7 +52,7 @@ export type ShadowFrame = {
   texelWorld: number
   /** Near→far length of the shadow camera in blocks (depth 0..1 maps onto it). */
   depthRange: number
-  /** Light space position the map is centered on, in world space. */
+  /** World position the map is centered on. */
   centerWorld: THREE.Vector3
 }
 
@@ -60,25 +62,29 @@ export const SHADOW_SNAP_BLOCKS = 8
 export const SHADOW_DEPTH_BLOCKS = 256
 
 /**
- * Shadow camera for the given sun and focus. The center is snapped to a whole number of texels in light space, so
- * moving the focus never shifts texels (no shimmering edges), and to SHADOW_SNAP_BLOCKS so the map only has to be
- * re-rendered after the focus moved that far.
+ * Shadow camera for the given sun and focus. The center is a place in the world that stays until the focus is
+ * SHADOW_SNAP_BLOCKS away from it, so the map only has to be re-rendered after the focus moved that far. It then moves by a
+ * whole number of texels in light space, so moving the focus never shifts texels (no shimmering edges).
+ *
+ * The grid of texels turns with the sun, around the center. It must not turn around a far place like 0 0 0: 100 blocks away
+ * from it even the smallest step of the sun moves the grid by more than a texel, and all edges jump back and forth.
  */
-export function computeShadowFrame({ sunDir, focus, renderOrigin, distance, mapSize }: ShadowFrameParams): ShadowFrame {
+export function computeShadowFrame({ sunDir, focus, renderOrigin, distance, mapSize, previous }: ShadowFrameParams): ShadowFrame {
   const basis = lightBasis(sunDir)
   const halfExtent = distance + SHADOW_SNAP_BLOCKS
   const texelWorld = (2 * halfExtent) / mapSize
   const step = Math.max(1, Math.round(SHADOW_SNAP_BLOCKS / texelWorld)) * texelWorld
 
-  // Light space coordinates of the focus (float64, world coordinates may be large).
-  const snap = (axis: THREE.Vector3) => Math.round((focus.x * axis.x + focus.y * axis.y + focus.z * axis.z) / step)
-  const ia = snap(basis.x)
-  const ib = snap(basis.y)
-  const ic = snap(basis.z)
-  const centerWorld = new THREE.Vector3()
-    .addScaledVector(basis.x, ia * step)
-    .addScaledVector(basis.y, ib * step)
-    .addScaledVector(basis.z, ic * step)
+  // Other settings are another grid: nothing to keep.
+  const kept = previous?.texelWorld === texelWorld ? previous.centerWorld : undefined
+  const centerWorld = new THREE.Vector3().copy(kept ?? focus)
+  if (kept) {
+    const away = new THREE.Vector3(focus.x - kept.x, focus.y - kept.y, focus.z - kept.z)
+    for (const axis of [basis.x, basis.y, basis.z]) {
+      const steps = Math.trunc(away.dot(axis) / step)
+      if (steps !== 0) centerWorld.addScaledVector(axis, steps * step)
+    }
+  }
 
   // Camera sits SHADOW_DEPTH_BLOCKS towards the sun from the center and looks back along -z.
   const eyeRelative = new THREE.Vector3(centerWorld.x - renderOrigin.x, centerWorld.y - renderOrigin.y, centerWorld.z - renderOrigin.z).addScaledVector(
@@ -94,7 +100,7 @@ export function computeShadowFrame({ sunDir, focus, renderOrigin, distance, mapS
   const shadowMatrix = toTexture.multiply(lightViewProj)
 
   // The sun direction is not part of the key: it changes every tick, shadowNeedsRerender compares it with a tolerance.
-  const key = [ia, ib, ic, renderOrigin.x, renderOrigin.y, renderOrigin.z, distance, mapSize].join('|')
+  const key = [centerWorld.x, centerWorld.y, centerWorld.z, renderOrigin.x, renderOrigin.y, renderOrigin.z, distance, mapSize].join('|')
   return { key, lightViewProj, shadowMatrix, halfExtent, texelWorld, depthRange, centerWorld }
 }
 
