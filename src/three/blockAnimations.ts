@@ -181,17 +181,35 @@ export class AnimatedBlockTextures {
   }
 }
 
-/** Scales every frame of the animation to the slot size the texture has in the atlas (e.g. 32x32 frames of water_flow into 16x16) */
-const makeFramesTexture = (image: ImageBitmap, { animation, dst }: PlannedAnimation) => {
-  const canvas = createCanvas(dst.width, dst.height * animation.frameCount)
-  const ctx = canvas.getContext('2d', { willReadFrequently: true })!
-  ctx.imageSmoothingEnabled = false
-  for (let i = 0; i < animation.frameCount; i++) {
-    const rect = getAnimationFrameRect(animation, i)
-    ctx.drawImage(image, animation.x + rect.x, animation.y + rect.y, rect.width, rect.height, 0, i * dst.height, dst.width, dst.height)
+type Pixels = Pick<ImageData, 'data' | 'width' | 'height'>
+
+/**
+ * The frames of an animation below each other, every one scaled to the slot size the texture has in the atlas (e.g. 32x32 frames of
+ * water_flow into 16x16). Done in plain memory from pixels that were read once: a canvas per animation meant 114 reads from the graphics
+ * process of Safari, which blocked an iPad for 10 s at every join.
+ */
+export const cutAnimationFrames = (source: Pixels, { animation, dst }: Pick<PlannedAnimation, 'animation' | 'dst'>) => {
+  const { data } = source
+  const from = new Uint32Array(data.buffer, data.byteOffset, data.byteLength / 4)
+  const to = new Uint32Array(dst.width * dst.height * animation.frameCount)
+  let i = 0
+  for (let frame = 0; frame < animation.frameCount; frame++) {
+    const rect = getAnimationFrameRect(animation, frame)
+    for (let y = 0; y < dst.height; y++) {
+      const row = (animation.y + rect.y + Math.floor(((y + 0.5) * rect.height) / dst.height)) * source.width + animation.x + rect.x
+      for (let x = 0; x < dst.width; x++) {
+        to[i++] = from[row + Math.floor(((x + 0.5) * rect.width) / dst.width)]!
+      }
+    }
   }
-  const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height)
-  return new THREE.DataTexture(new Uint8Array(data.buffer, data.byteOffset, data.byteLength), canvas.width, canvas.height)
+  return new Uint8Array(to.buffer)
+}
+
+const readPixels = (image: ImageBitmap): Pixels => {
+  const canvas = createCanvas(image.width, image.height)
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })!
+  ctx.drawImage(image, 0, 0)
+  return ctx.getImageData(0, 0, image.width, image.height)
 }
 
 const createAnimatedBlockTextures = (options: {
@@ -205,7 +223,12 @@ const createAnimatedBlockTextures = (options: {
   skip?: (name: string) => boolean
 }) => {
   const planned = planBlockAnimations(options.animations, options.atlasJson, options.version, options.skip)
-  const entries = planned.map((plan): AnimatedEntry => ({ ...plan, frames: makeFramesTexture(options.framesImage, plan), lastKey: 0 }))
+  const pixels = readPixels(options.framesImage)
+  const entries = planned.map((plan): AnimatedEntry => {
+    const { width, height } = plan.dst
+    const frames = new THREE.DataTexture(cutAnimationFrames(pixels, plan), width, height * plan.animation.frameCount)
+    return { ...plan, frames, lastKey: 0 }
+  })
   return new AnimatedBlockTextures(options.atlasTexture, entries)
 }
 

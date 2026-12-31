@@ -1,7 +1,15 @@
 import { describe, expect, test, vi } from 'vitest'
 import * as THREE from 'three'
 import { parseAnimationMcmeta, TextureAnimationsJson, AtlasTextureAnimation } from 'mc-assets/dist/textureAnimations'
-import { AnimatedBlockTextures, AnimatedEntry, SMOOTH_STEPS, blendFrames, getAnimationFrameToShow, planBlockAnimations } from './blockAnimations'
+import {
+  AnimatedBlockTextures,
+  AnimatedEntry,
+  SMOOTH_STEPS,
+  blendFrames,
+  cutAnimationFrames,
+  getAnimationFrameToShow,
+  planBlockAnimations
+} from './blockAnimations'
 
 const animation = (mcmeta: object, height: number): AtlasTextureAnimation => ({ ...parseAnimationMcmeta({ animation: mcmeta }, 16, height)!, x: 0, y: 0 })
 
@@ -175,5 +183,31 @@ describe('AnimatedBlockTextures.update', () => {
     // enabling again writes everything
     animated.update(renderer, tickMs(103), 'basic')
     expect(copiedDst(calls)).toEqual([0, 16, 32])
+  })
+})
+
+describe('cutAnimationFrames', () => {
+  // every pixel says where it is in the source picture
+  const source = (width: number, height: number) => {
+    const data = new Uint8ClampedArray(width * height * 4)
+    for (let i = 0; i < width * height; i++) data.set([i % width, Math.floor(i / width), 7, 255], i * 4)
+    return { data, width, height }
+  }
+  const at = (data: Uint8Array, width: number, x: number, y: number) => [...data.slice((y * width + x) * 4, (y * width + x) * 4 + 4)]
+
+  test('puts the frames of an animation below each other', () => {
+    const plan = { animation: { ...animation({}, 48), x: 32, y: 16 }, dst: { x: 0, y: 0, width: 16, height: 16 } }
+    const data = cutAnimationFrames(source(64, 80), plan)
+    expect(data).toHaveLength(16 * 48 * 4)
+    expect(at(data, 16, 0, 0)).toEqual([32, 16, 7, 255])
+    expect(at(data, 16, 15, 47)).toEqual([47, 63, 7, 255])
+  })
+
+  test('scales every frame to the slot with the nearest pixel', () => {
+    const half = cutAnimationFrames(source(16, 32), { animation: animation({}, 32), dst: { x: 0, y: 0, width: 8, height: 8 } })
+    expect(half).toHaveLength(8 * 16 * 4)
+    expect(at(half, 8, 1, 9)).toEqual([3, 19, 7, 255])
+    const double = cutAnimationFrames(source(16, 32), { animation: animation({}, 32), dst: { x: 0, y: 0, width: 32, height: 32 } })
+    expect(at(double, 32, 31, 32)).toEqual([15, 16, 7, 255])
   })
 })
