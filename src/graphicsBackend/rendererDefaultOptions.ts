@@ -95,8 +95,10 @@ export const RENDERER_DEFAULT_OPTIONS = {
   rendererFuturisticReveal: false as boolean,
   /** vanilla Chunk Fade: new chunks dissolve in (ms, 0 = off) */
   chunkFadeMs: 750,
-  /** WebGPU: land beyond the render distance, up to this many chunks (0 = off) */
-  farLandDistance: GPU_DEFAULTS.farLandDistance,
+  /** WebGPU: simple land beyond the render distance */
+  farLand: GPU_DEFAULTS.farLand as boolean,
+  /** how far from the player it reaches, in chunks */
+  farLandDistance: GPU_DEFAULTS.farLandDistance as number,
   rendererSmartCull: true as boolean,
   rendererPerfDebugOverlay: false as boolean,
   disableBlockEntityTextures: false as boolean,
@@ -272,6 +274,12 @@ export function migrateRendererOptions(saved: Record<string, unknown>): void {
     delete saved[oldKey]
   }
 
+  // 0 was "off" before there was a switch for it
+  if (saved.farLandDistance === 0) {
+    saved.farLand ??= false
+    delete saved.farLandDistance
+  }
+
   // Internal one-shot flag from an earlier lighting-default migration. Never a user option.
   delete saved.migratedNewVersionsLightingDefault
 }
@@ -339,7 +347,8 @@ export const RENDERER_OPTIONS_META: Partial<Record<RendererDefaultOptionKey, Ren
     text: 'Starfield'
   },
   cloudsRendering: {
-    text: 'Clouds'
+    text: 'Clouds',
+    performance: { level: 'free', note: 'About +0.1 ms GPU at 1080p with the sky in view.' }
   },
   wavingGrass: {
     text: 'Waving grass',
@@ -456,11 +465,16 @@ export const RENDERER_OPTIONS_META: Partial<Record<RendererDefaultOptionKey, Ren
     max: 2000,
     unit: ' ms'
   },
-  farLandDistance: {
-    text: 'Far land',
+  farLand: {
+    text: 'Far chunks',
     tooltip:
-      'Draws simple land beyond the render distance, up to this many chunks away. 0 is off. In singleplayer all of it is there at once, on servers the places you have been to. WebGPU only, not in the Nether.',
-    min: 0,
+      'Shows simple land instead of fog beyond the render distance. In singleplayer all of it is there at once, on servers only the places you have been to. WebGPU only, not in the Nether.',
+    performance: { level: 'light', note: '+0.2 to 0.7 ms GPU, about +4 ms on a low-end phone.' }
+  },
+  farLandDistance: {
+    text: 'Far chunks distance',
+    tooltip: 'How far away Far chunks end, counted from you. Only chunks beyond the render distance are drawn this way, so a value below it shows none.',
+    min: 8,
     max: 62,
     unit: ' chunks'
   },
@@ -615,6 +629,7 @@ export const RENDERER_RENDER_GUI_SECTIONS: ReadonlyArray<{
       'waterEffects',
       'heldLight',
       'chunkFadeMs',
+      'farLand',
       'farLandDistance',
       'animatedTextures',
       'mipmapLevels',

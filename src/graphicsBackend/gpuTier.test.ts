@@ -40,7 +40,8 @@ describe('weakGpuDefaults', () => {
     expect(weakGpuDefaults(true)).toEqual({
       sunShadows: 'off',
       waterEffects: false,
-      farLandDistance: 0,
+      farLand: false,
+      farLandDistance: 12,
       colorGrading: 'off',
       rendererWorldPerformance: 'low-energy',
       frameLimit: 60
@@ -48,6 +49,7 @@ describe('weakGpuDefaults', () => {
     expect(weakGpuDefaults(false)).toEqual({
       sunShadows: 'normal',
       waterEffects: true,
+      farLand: true,
       farLandDistance: 32,
       colorGrading: 'warm',
       rendererWorldPerformance: 'normal',

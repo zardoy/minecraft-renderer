@@ -21,6 +21,17 @@ describe('applyRendererOptions entity lighting', () => {
   })
 })
 
+describe('applyRendererOptions far land', () => {
+  it.each([
+    [true, 40, 40],
+    [false, 40, 0]
+  ])('switch %s with distance %i gives the renderer %i', (farLand, farLandDistance, expected) => {
+    const inWorldRenderingConfig = createWorldRendererConfig()
+    applyRendererOptions({ inWorldRenderingConfig, config: {}, currentDisplay: null } as any, { ...RENDERER_DEFAULT_OPTIONS, farLand, farLandDistance })
+    expect(inWorldRenderingConfig.farLandDistance).toBe(expected)
+  })
+})
+
 describe('client light URL override', () => {
   const apply = (clientLighting: boolean, search = '') => {
     const inWorldRenderingConfig = createWorldRendererConfig()
