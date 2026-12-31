@@ -65,6 +65,9 @@ export class WorldHost {
         this.heightmapsDue.add(`${cx},${cz}`)
         break
       }
+      case 'farColumn':
+        if (this.isLandOn) this.needWorld().seeColumn(message.cx, message.cz, message.words)
+        break
       case 'unload':
         this.customModels.delete(`${message.cx},${message.cz}`)
         this.heightmapsDue.delete(`${message.cx},${message.cz}`)

@@ -331,6 +331,7 @@ describe('another world', () => {
     for (const key of ['0,0,0', '0,16,0']) finish(key)
     for (const x of [0, 16]) worldView.emit('unloadChunk', { x, z: 0 })
     worldView.emit('onWorldSwitch')
+    world().take()
     worldView.emit('loadChunk', chunkAt(0, 0, { minY: -64, worldHeight: 384 }))
     expect(
       world()
@@ -346,6 +347,28 @@ describe('another world', () => {
     // back in the low one, everything of the high one is gone
     worldView.emit('unloadChunk', { x: 0, z: 0 })
     expect(renderer.finishedSections).toEqual({})
+  })
+
+  it('of the same size and light is another one too, a respawn with the chunks still there is not', async () => {
+    const { worldView } = await createGame()
+    world().take()
+    worldView.emit('onWorldSwitch')
+    expect(toldWorld()).toEqual([])
+    for (const x of [0, 16]) worldView.emit('unloadChunk', { x, z: 0 })
+    worldView.emit('onWorldSwitch')
+    expect(world().take('world')).toHaveLength(1)
+  })
+
+  it('has its own far chunks: those that come before its first real one are not for the last one', async () => {
+    const { worldView } = await createGame()
+    world().take()
+    worldView.emit('farChunk', chunkAt(320, -16))
+    worldView.emit('farChunk', chunkAt(336, 0, { minY: -64, worldHeight: 384 }))
+    expect(
+      world()
+        .take('farColumn')
+        .map(({ cx, cz }) => [cx, cz])
+    ).toEqual([[20, -1]])
   })
 
   it('while chunks of the last one are still there loads those again', async () => {

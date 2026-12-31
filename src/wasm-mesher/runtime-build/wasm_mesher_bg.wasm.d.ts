@@ -29,6 +29,7 @@ export const wasmworld_requestLand: (a: number, b: number, c: number) => [number
 export const wasmworld_revision: (a: number, b: number, c: number, d: number) => number;
 export const wasmworld_sectionLight: (a: number, b: number, c: number, d: number) => [number, number];
 export const wasmworld_sectionStates: (a: number, b: number, c: number, d: number) => [number, number];
+export const wasmworld_seeColumn: (a: number, b: number, c: number, d: number, e: number) => [number, number];
 export const wasmworld_setBlock: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
 export const wasmworld_setCamera: (a: number, b: number, c: number, d: number, e: number) => void;
 export const wasmworld_setLand: (a: number, b: number) => void;

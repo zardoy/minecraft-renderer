@@ -468,7 +468,7 @@ export const RENDERER_OPTIONS_META: Partial<Record<RendererDefaultOptionKey, Ren
   farLand: {
     text: 'Far land',
     tooltip:
-      'Shows simple land instead of fog beyond the render distance. In singleplayer all of it is there at once, on servers only the places you have been to. WebGPU only, not in the Nether.',
+      'Shows simple land instead of fog beyond the render distance. In singleplayer all of it is there at once, on servers as far as they send chunks, and where you have been. WebGPU only, not in the Nether.',
     performance: { level: 'light', note: '+0.2 to 0.7 ms GPU, about +4 ms on a low-end phone.' }
   },
   farLandDistance: {

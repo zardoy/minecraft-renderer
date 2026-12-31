@@ -7,7 +7,7 @@ use wasm_bindgen::prelude::*;
 
 use crate::column_dump::parse_column;
 use crate::block_traits::BlockTraits;
-use crate::column_store::{Channel, Snapshot, SNAPSHOT_VOLUME};
+use crate::column_store::{Channel, SectionData, ServerLight, Snapshot, SNAPSHOT_VOLUME};
 use crate::faces::{visible_faces, FaceLight};
 use crate::land::LandBatch;
 use crate::light_solver::LightTables;
@@ -188,8 +188,16 @@ impl WasmWorld {
     /// A column of any version, made by `packColumn`, see column_dump.rs.
     #[wasm_bindgen(js_name = loadColumn)]
     pub fn load_column(&mut self, cx: i32, cz: i32, words: &[u32], now: f64) -> Result<(), JsError> {
-        let (sections, light) = parse_column(words, self.world.store().section_count()).map_err(|reason| error(format!("column {cx},{cz}: {reason}")))?;
+        let (sections, light) = self.parse(cx, cz, words)?;
         self.world.load_column((cx, cz), sections, light, now);
+        Ok(())
+    }
+
+    /// The same for a chunk beyond the render distance: only what it looks like from far away is kept.
+    #[wasm_bindgen(js_name = seeColumn)]
+    pub fn see_column(&mut self, cx: i32, cz: i32, words: &[u32]) -> Result<(), JsError> {
+        let (sections, light) = self.parse(cx, cz, words)?;
+        self.world.see_column((cx, cz), sections, light);
         Ok(())
     }
 
@@ -325,6 +333,12 @@ impl WasmWorld {
         let land = self.world.land().map_or(0, |land| land.chunk_count());
         let (lit, gave_up) = (stats.columns_lit_by_server, stats.light_gave_up);
         vec![store.column_count() as u32, lit, stats.columns_calculated, gave_up, stats.edits_relit, stats.jobs, stats.empty_sections, store.dirty_count() as u32, land as u32]
+    }
+}
+
+impl WasmWorld {
+    fn parse(&self, cx: i32, cz: i32, words: &[u32]) -> Result<(Vec<SectionData>, Option<ServerLight>), JsError> {
+        parse_column(words, self.world.store().section_count()).map_err(|reason| error(format!("column {cx},{cz}: {reason}")))
     }
 }
 

@@ -100,7 +100,7 @@ export abstract class WorldRendererCommon {
     },
     onLand: (cx, cz, cells) => this.showLand?.(cx, cz, cells),
     onLandOutdated: () => this.landOutdated?.(),
-    onUnknownLand: chunks => this.generateLand(chunks),
+    onUnknownLand: chunks => this.askForLand(chunks),
     reloadChunks: () => void this.requestLoadedChunksReload()
   })
 
@@ -374,12 +374,12 @@ export abstract class WorldRendererCommon {
 
   protected showBlockEntityData?(data: Record<string, unknown>): void
 
-  /** Chunks the world generator is asked about that it has not answered yet. */
+  /** Chunks the world view is asked about that it has not answered yet: the world generator is working on them. */
   protected landInGenerator = 0
 
-  private generateLand(chunks: Int32Array) {
+  private askForLand(chunks: Int32Array) {
     this.landInGenerator += chunks.length / 2
-    void this.askWorldView({ type: 'generateLand', chunks })
+    void this.askWorldView({ type: 'land', chunks })
   }
 
   onReactivePlayerStateUpdated<T extends keyof PlayerStateReactive>(key: T, callback: (value: PlayerStateReactive[T]) => void, initial = true) {
@@ -753,6 +753,11 @@ export abstract class WorldRendererCommon {
     // todo remove and use other architecture instead so data flow is clear
     on('blockEntities', data => this.showBlockEntityData?.(data))
 
+    on('farChunk', ({ x, z, chunk, worldConfig: { minY, worldHeight } }) => {
+      // of the next dimension already, whose world starts with its first real chunk: it is asked for again then
+      if (minY !== this.worldSizeParams.minY || worldHeight !== this.worldSizeParams.worldHeight) return
+      this.mesher.addFarColumn(x >> 4, z >> 4, chunk)
+    })
     on('generatedLand', ({ requested, land }) => {
       this.landInGenerator = Math.max(this.landInGenerator - requested, 0)
       if (land) this.mesher.addGeneratedLand(land)
@@ -772,6 +777,9 @@ export abstract class WorldRendererCommon {
     on('onWorldSwitch', () => {
       this.protocolCustomBlocks.clear()
       this.landInGenerator = 0
+      // The world worker would take the next world for the same one if it has the same size and light, and show the land of the last one
+      // far away. With chunks left it is the same world (a respawn).
+      if (this.mesher.options && Object.keys(this.loadedChunks).length === 0) this.mesher.startWorld(this.worldOptions())
       for (const fn of this.onWorldSwitched) {
         try {
           fn()

@@ -22,7 +22,7 @@ describe('land that nobody has loaded yet', () => {
   })
   afterEach(() => vi.restoreAllMocks())
 
-  const ask = async (...chunks: number[]) => view.handleRequest({ type: 'generateLand', chunks: Int32Array.from(chunks) })
+  const ask = async (...chunks: number[]) => view.handleRequest({ type: 'land', chunks: Int32Array.from(chunks) })
 
   it('comes from the generator, and every request is answered', async () => {
     view.landGenerator = async chunks => {
@@ -50,6 +50,52 @@ describe('land that nobody has loaded yet', () => {
     await ask(1, 1)
     await ask(2, 2)
     expect(answers.map(({ land }) => [...land!.chunks])).toEqual([[2, 2]])
+  })
+
+  it('is what the server sent where it did, now or later', async () => {
+    vi.useFakeTimers()
+    const air = { sections: [], minY: 0, worldHeight: 0, biomes: [] }
+    // the server sends one ring more than the view distance of 4, and one chunk that cannot be read
+    const sent = new Map<string, unknown>([
+      ['80,0', air],
+      ['0,-80', air],
+      [
+        '96,0',
+        {
+          sections: [],
+          get worldHeight() {
+            throw new Error('broken')
+          }
+        }
+      ]
+    ])
+    view = new WorldView({ getColumnAt: ({ x, z }) => sent.get(`${x},${z}`) ?? null, setBlockStateId: () => {} }, 4)
+    const asked: number[][] = []
+    view.landGenerator = async chunks => void asked.push([...chunks])
+    const far: string[] = []
+    view.on('farChunk', ({ x, z }) => far.push(`${x},${z}`))
+    view.on('generatedLand', data => answers.push(data))
+    const arrive = async (key: string) => {
+      sent.set(key, air)
+      const [x, z] = key.split(',').map(Number) as [number, number]
+      view.columnArrived({ x, z })
+      await vi.advanceTimersByTimeAsync(50)
+      return far.splice(0)
+    }
+    expect(await arrive('-80,0'), 'nobody draws land yet').toEqual([])
+
+    await ask(6, 0, 5, 0, 0, -5, 7, 7)
+    await vi.advanceTimersByTimeAsync(50)
+    expect([asked, answers.at(-1)?.requested]).toEqual([[[7, 7]], 4])
+    expect(far.splice(0)).toEqual(['80,0', '0,-80'])
+    expect(console.error).toHaveBeenCalledTimes(1)
+    expect(await arrive('112,112')).toEqual(['112,112'])
+    expect(await arrive('112,112'), 'sent again, it has changed').toEqual(['112,112'])
+
+    view.columnUnloadedByServer({ x: 112, z: 112 })
+    view.emit('onWorldSwitch')
+    expect(await arrive('128,0'), 'of the next world, which the renderer has not started').toEqual([])
+    vi.useRealTimers()
   })
 
   it('moves over to a renderer in a worker', async () => {

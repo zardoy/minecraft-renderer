@@ -22,6 +22,8 @@ const SETTLE_MS: f64 = 1000.0;
 const LEAF_GAP: i32 = 2;
 /// Wood that goes on for more blocks than this is a trunk, not a branch.
 const BRANCH: i32 = 6;
+/// Sky light on the ground below a tree when nobody told: most of it comes from the sides.
+const SKY_BELOW_TREES: u8 = 12;
 
 /// The top of a tree in one block column.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,24 +83,26 @@ impl ChunkLand {
             let (x, z) = (cx * 16 + (cell & 15) as i32, cz * 16 + (cell >> 4) as i32);
             let from_above = |y| store.block(x, y, z).map(|state| traits.from_above(state));
             let top_of = |y| if from_above(y) == Some(FromAbove::Cover) { y } else { y + 1 };
-            let light_at = |y| {
-                // what is not known yet, or above the world, is as bright as outside
-                let sky = store.light(x, y, z, Channel::Sky).unwrap_or(if store.has_sky_light() { 15 } else { 0 });
+            // what is not known yet, or above the world, is as bright as outside
+            let light_at = |y, outside| {
+                let sky = store.light(x, y, z, Channel::Sky).unwrap_or(if store.has_sky_light() { outside } else { 0 });
                 store.light(x, y, z, Channel::Block).unwrap_or(0) | (sky << 4)
             };
+            let mut outside = 15;
             let mut y = height as i32;
             let top = top_of(y);
             // also below snow
             if from_above(top - 1) == Some(FromAbove::Crown) {
                 if let Some((low, below)) = below_crown(top - 1, from_above) {
                     let height = (top - low).min(255) as u8;
-                    land.crowns.push(Crown { state: store.block(x, y, z)?, top: top as i16, cell: cell as u8, height, light: light_at(top) });
+                    land.crowns.push(Crown { state: store.block(x, y, z)?, top: top as i16, cell: cell as u8, height, light: light_at(top, outside) });
                     y = below;
+                    outside = SKY_BELOW_TREES;
                 }
             }
             land.cells[cell] = land.index_of((store.block(x, y, z)?, store.biome(x, y, z)?));
             land.tops[cell] = top_of(y) as i16;
-            land.light[cell] = light_at(top_of(y));
+            land.light[cell] = light_at(top_of(y), outside);
         }
         land.crowns.shrink_to_fit();
         Some(land)
@@ -202,7 +206,7 @@ impl Land {
         self.due.values().copied().min_by(f64::total_cmp)
     }
 
-    fn look(&mut self, store: &ColumnStore, key: ColumnKey, traits: &BlockTraits) {
+    pub fn look(&mut self, store: &ColumnStore, key: ColumnKey, traits: &BlockTraits) {
         let Some(land) = ChunkLand::of(store, key, traits) else { return };
         if self.known.get(&key) == Some(&land) {
             return;
