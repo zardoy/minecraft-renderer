@@ -113,6 +113,11 @@ describe('the colour of a block from far above', () => {
     expect(names.filter(name => paint(stateOf(VERSION, name)).hasSoil)).toEqual(['grass_block', 'podzol', 'snow', 'dirt'])
   })
 
+  it('has no dirt in icebergs', () => {
+    const inBiome = (name: string) => paint(stateOf(VERSION, 'snow_block'), { biome: name }).hasSoil
+    expect(['snowy_plains', 'frozen_ocean', 'deep_frozen_ocean'].map(inBiome)).toEqual([true, false, false])
+  })
+
   it('knows places without any block, and heights below zero', () => {
     expect(paint(0, { top: -32_768 }).isNothing).toBe(true)
     expect(paint(1, { top: -63 }).top).toBe(-63)
