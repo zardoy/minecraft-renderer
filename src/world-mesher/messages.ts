@@ -58,6 +58,8 @@ export type PageToWorld =
   /** New chunk, or a loaded one again with other blocks or light. `words`: see `packColumn`. */
   | { type: 'column'; cx: number; cz: number; words: Uint32Array; customModels?: CustomBlockModels }
   | { type: 'unload'; cx: number; cz: number }
+  /** A chunk beyond the render distance: only what it looks like from far away is kept (while land is on). */
+  | { type: 'farColumn'; cx: number; cz: number; words: Uint32Array }
   /** x, y, z, state, x, ... What changed together is shown together. */
   | { type: 'blocks'; blocks: Int32Array }
   | { type: 'customModels'; cx: number; cz: number; models: CustomBlockModels; sy: number }

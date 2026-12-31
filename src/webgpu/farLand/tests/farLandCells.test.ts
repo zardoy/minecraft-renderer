@@ -77,13 +77,56 @@ describe('far land cells', () => {
     }
     expect([levels.maxTop, levels.minLow]).toEqual([72, 64])
     expect(levels.crowns[0]).toEqual(cells.subarray(512))
-    // halfway between the wood and the mean of what is there: three times grass, one time wood
-    expect(at(levels.words[1]!, 0)).toEqual({ red: 62, green: 106, top: 68, low: 64 })
-    expect(at(levels.words[1]!, 1)).toEqual({ red: 0, green: 200, top: 64, low: 64 })
+    // halfway between the wood and the mean of what is there: three times grass, darker next to the trunk, one time wood
+    // it ends where the crown begins: walls of both in the same place would flicker
+    expect(at(levels.words[1]!, 0)).toEqual({ red: 62, green: 99, top: 67, low: 64 })
+    expect(at(levels.words[1]!, 2)).toEqual({ red: 0, green: 200, top: 64, low: 64 })
     expect([0, 1, 8, 9].map(place => at(levels.crowns[1]!, place))).toEqual(Array(4).fill({ red: 0, green: 90, top: 72, low: 67 }))
     expect(levels.crowns[1]![2 * 2 + 1]).toBe(0)
     expect(levels.crowns).toHaveLength(2)
     expect(at(levels.words[2]!, 0)).toEqual({ red: 0, green: 90, top: 72, low: 64 })
     expect(at(levels.words[2]!, 1)).toEqual({ red: 0, green: 200, top: 64, low: 64 })
+  })
+
+  it('has the shade of the corners of single blocks in coarser cells', () => {
+    const coarse = (heightAt: (x: number, z: number) => number, isWater = false) => {
+      const cells = new Uint32Array(COLUMN_WORDS)
+      for (let i = 0; i < 256; i++) cells.set(packCell(200, 200, 200, 3, 15, heightAt(i & 15, i >> 4), isWater), i * 2)
+      const levels = new ColumnLevels()
+      levels.fill(cells)
+      expect(levels.words[0]).toEqual(cells.subarray(0, 512))
+      for (const words of levels.words) expect(words[0]! >>> 24).toBe(0xf3)
+      return levels.words.slice(1).map(words => [...new Set(words.filter((_, i) => i % 2 === 0).map(word0 => word0 & 255))])
+    }
+    expect(coarse(() => 70)).toEqual([[200], [200]])
+    // stairs: the two corners at the next step are darker, also at the edge of the chunk
+    expect(coarse(x => 70 + x)).toEqual([[160], [160]])
+    expect(coarse((_, z) => 70 - z)).toEqual([[160], [160]])
+    expect(coarse((x, z) => 70 + x - z)).toHaveLength(2)
+    expect(coarse(x => 70 + x, true)).toEqual([[200], [200]])
+  })
+
+  it('has no ground inside of crowns, also not where the averages of a steep slope are', () => {
+    const cells = new Uint32Array(COLUMN_WORDS)
+    let seed = 7
+    const random = (below: number) => (seed = (seed * 48271) % 0x7f_ff_ff_ff) % below
+    for (let i = 0; i < 256; i++) {
+      const ground = 60 + random(12)
+      cells.set(packCell(0, 200, 0, 0, 15, ground), i * 2)
+      const low = ground + random(4)
+      if (random(3) > 0) cells.set(packCell(0, 90, 0, 0, 15, low + 1 + random(6), false, low), 512 + i * 2)
+    }
+    const levels = new ColumnLevels()
+    levels.fill(cells)
+    const [ground, crowns] = [levels.words[1]!, levels.crowns[1]!]
+    let trees = 0
+    for (let word = 1; word < crowns.length; word += 2) {
+      if (crowns[word] === 0) continue
+      trees++
+      const low = cellTop(crowns[word]!) - (crowns[word]! >>> DROP_SHIFT)
+      expect(cellTop(ground[word]!)).toBeLessThanOrEqual(low)
+      expect(cellTop(crowns[word]!)).toBeGreaterThan(low)
+    }
+    expect(trees).toBeGreaterThan(30)
   })
 })

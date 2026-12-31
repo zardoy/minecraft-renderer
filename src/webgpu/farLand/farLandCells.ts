@@ -118,9 +118,23 @@ function keepTrunks(source: Uint32Array, sourceCrowns: Uint32Array, side: number
     const target = ((cell >> 1) % half) + (Math.floor(cell / side) >> 1) * half
     if (crowns[target * WORDS_PER_CELL + 1] === 0) continue
     const low = cellLow(cells[target * WORDS_PER_CELL + 1]!)
-    const top = cellTop(word1)
+    // The coarse crown is an average and can begin lower than this one. A trunk in it would have its walls where those of the crown are, and
+    // both would flicker.
+    const top = Math.max(Math.min(cellTop(word1), cellLow(crowns[target * WORDS_PER_CELL + 1]!)), low)
     cells[target * WORDS_PER_CELL] = meanOfWords(cells[target * WORDS_PER_CELL]!, source[at]!)
-    cells[target * WORDS_PER_CELL + 1] = ((word1 & 0xff_ff) | (Math.max(top - low, 0) << DROP_SHIFT)) >>> 0
+    cells[target * WORDS_PER_CELL + 1] = ((word1 & 0xe0_00) | (top + TOP_BIAS) | ((top - low) << DROP_SHIFT)) >>> 0
+  }
+}
+
+/** On a slope the averages of the ground and of the crowns can overlap. Both would flicker there, so the crown begins where the ground ends. */
+function liftCrowns(cells: Uint32Array, crowns: Uint32Array): void {
+  for (let at = 0; at < crowns.length; at += WORDS_PER_CELL) {
+    const crown = crowns[at + 1]!
+    const ground = cellTop(cells[at + 1]!)
+    if (crown === 0 || ground <= cellLow(crown)) continue
+    const height = cellTop(crown) - ground
+    if (height <= 0) crowns[at] = crowns[at + 1] = 0
+    else crowns[at + 1] = ((crown & 0xff_ff) | (height << DROP_SHIFT)) >>> 0
   }
 }
 
@@ -133,11 +147,79 @@ function mergeCrowns(cells: Uint32Array, crowns: Uint32Array, out: Uint32Array):
   }
 }
 
+/** Side of a chunk with one more cell around it. */
+const PADDED = 18
+
+/** Heights of the cells of a chunk (`above`: or of what is above them, if there is any) and around it: what is there is not known, so slopes go on. */
+function heightsAround(cells: Uint32Array, above: Uint32Array | undefined, out: Int32Array): void {
+  for (let cell = 0; cell < 256; cell++) {
+    const word1 = above?.[cell * WORDS_PER_CELL + 1] || cells[cell * WORDS_PER_CELL + 1]!
+    out[(cell >> 4) * PADDED + (cell & 15) + PADDED + 1] = word1 & TOP_MASK
+  }
+  for (let row = PADDED; row < 17 * PADDED; row += PADDED) {
+    out[row] = 2 * out[row + 1]! - out[row + 2]!
+    out[row + 17] = 2 * out[row + 16]! - out[row + 15]!
+  }
+  const last = 17 * PADDED
+  for (let x = 0; x < PADDED; x++) {
+    out[x] = 2 * out[x + PADDED]! - out[x + 2 * PADDED]!
+    out[last + x] = 2 * out[last + x - PADDED]! - out[last + x - 2 * PADDED]!
+  }
+}
+
+/**
+ * How bright the top of a block is on average (of 256) with the shaded corners of the block shader, by which of the columns around it are
+ * higher: 1 = east, 2 = west, 4 = south, 8 = north, 16 = south east, 32 = south west, 64 = north east, 128 = north west.
+ */
+const TOP_SHADES = Uint16Array.from({ length: 256 }, (_, higher) => {
+  const corner = (sideA: number, sideB: number, between: number) => {
+    const [a, b, c] = [sideA, sideB, between].map(bit => ((higher & bit) === 0 ? 0 : 1)) as [number, number, number]
+    const open = a + b === 2 ? 0 : 3 - a - b - c
+    return 0.4 + 0.2 * open
+  }
+  return Math.round((256 * (corner(1, 4, 16) + corner(2, 4, 32) + corner(1, 8, 64) + corner(2, 8, 128))) / 4)
+})
+
+/**
+ * Makes the cells of one block as dark as their tops are on average (`TOP_SHADES`). Coarser cells get their colour from them: they have no
+ * shaded corners of their own, and hills without any look flat.
+ */
+function shadeTops(cells: Uint32Array, heights: Int32Array, out: Uint32Array): void {
+  for (let at = 0; at < LAYER_WORDS; at += WORDS_PER_CELL) {
+    const word0 = cells[at]!
+    const word1 = cells[at + 1]!
+    out[at] = word0
+    out[at + 1] = word1
+    if (word1 === 0 || isWater(word1)) continue
+    const own = (at >> 5) * PADDED + ((at >> 1) & 15) + PADDED + 1
+    const top = word1 & TOP_MASK
+    // the sign bit of each difference: a branch per column would take longer than all the rest
+    const higher =
+      ((top - heights[own + 1]!) >>> 31) |
+      (((top - heights[own - 1]!) >>> 31) << 1) |
+      (((top - heights[own + PADDED]!) >>> 31) << 2) |
+      (((top - heights[own - PADDED]!) >>> 31) << 3) |
+      (((top - heights[own + PADDED + 1]!) >>> 31) << 4) |
+      (((top - heights[own + PADDED - 1]!) >>> 31) << 5) |
+      (((top - heights[own - PADDED + 1]!) >>> 31) << 6) |
+      (((top - heights[own - PADDED - 1]!) >>> 31) << 7)
+    if (higher === 0) continue
+    const shade = TOP_SHADES[higher]!
+    // red and blue at once, 8 bits apart
+    const redBlue = (((word0 & 0xff_00_ff) * shade + 0x80_00_80) / 256) & 0xff_00_ff
+    const green = (((word0 & 0xff_00) * shade + 0x80_00) / 256) & 0xff_00
+    out[at] = ((word0 & 0xff_00_00_00) | redBlue | green) >>> 0
+  }
+}
+
 /** The cells of one chunk for every level; reused for the next one. */
 export class ColumnLevels {
   readonly words = Array.from({ length: FAR_LAND_LEVELS }, (_, level) => new Uint32Array((16 >> level) ** 2 * WORDS_PER_CELL))
   readonly crowns = this.words.slice(0, CROWN_LEVELS).map(words => new Uint32Array(words.length))
   private readonly merged = new Uint32Array(this.crowns.at(-1)!.length)
+  private readonly heights = new Int32Array(PADDED * PADDED)
+  /** The cells and crowns of one block as the coarser ones see them. */
+  private readonly shaded = [new Uint32Array(LAYER_WORDS), new Uint32Array(LAYER_WORDS)] as const
   maxTop = 0
   /** Of all cells with land, the lowest height in them. */
   minLow = 0
@@ -161,13 +243,20 @@ export class ColumnLevels {
       }
       if (crowns[i + 1] !== 0) this.maxTop = Math.max(this.maxTop, cellTop(crowns[i + 1]!))
     }
+    const { heights, shaded } = this
+    heightsAround(full, undefined, heights)
+    shadeTops(full, heights, shaded[0])
+    heightsAround(full, crowns, heights)
+    shadeTops(crowns, heights, shaded[1])
     for (let level = 1; level < FAR_LAND_LEVELS; level++) {
       const side = 16 >> (level - 1)
-      const [finer, finerCrowns, words] = [this.words[level - 1]!, this.crowns[level - 1]!, this.words[level]!]
+      const [finer, finerCrowns] = level === 1 ? shaded : [this.words[level - 1]!, this.crowns[level - 1]!]
+      const words = this.words[level]!
       if (level < CROWN_LEVELS) {
         halveCells(finer, side, words)
         halveCells(finerCrowns, side, this.crowns[level]!)
         keepTrunks(finer, finerCrowns, side, words, this.crowns[level]!)
+        liftCrowns(words, this.crowns[level]!)
       } else {
         mergeCrowns(finer, finerCrowns, this.merged)
         halveCells(this.merged, side, words)

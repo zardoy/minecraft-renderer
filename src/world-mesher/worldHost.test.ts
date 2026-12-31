@@ -409,6 +409,20 @@ describe('land beyond the render distance', () => {
     expect(unknown(game)).toEqual([[7, 7]])
   })
 
+  it('also comes from chunks beyond the render distance, which are not loaded for it', () => {
+    const game = makeGame()
+    receive(game)
+    const { columns } = game.host.stats()
+    const far = (cx: number) => game.host.handle({ type: 'farColumn', cx, cz: 4, words: pack(ground()) })
+    far(20)
+    far(21)
+    expect(receive(game)).toEqual(['20,4', '21,4'])
+    expect(game.host.stats()).toMatchObject({ columns, landChunks: 5, waiting: 0 })
+    game.host.handle({ type: 'land', on: false })
+    far(22)
+    expect(receive(game)).toEqual([])
+  })
+
   it('comes from the world generator where nobody was yet, and what was loaded stays as it is', () => {
     const game = makeGame()
     const id = 1

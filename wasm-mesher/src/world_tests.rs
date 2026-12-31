@@ -618,6 +618,34 @@ fn land_is_sent_again_only_when_it_is_asked_for_or_different() {
     assert_eq!((world.take_land(9), world.land().is_none()), (None, true));
 }
 
+#[test]
+fn a_chunk_beyond_the_render_distance_is_only_looked_at() {
+    let mut world = world(|_| {});
+    let mut blocks = vec![AIR; HEIGHT * 256];
+    blocks[..256 * 3].fill(STONE);
+    blocks[256 * 6] = MOSS;
+    let mut light = ServerLight { block: vec![None; HEIGHT / 16], sky: vec![None; HEIGHT / 16], sky_above: Some(Light::Uniform(15)) };
+    light.block[0] = Some(Light::Uniform(7));
+    world.see_column((0, 0), sections_of(&blocks), Some(light.clone()));
+    world.set_land(true);
+    assert_eq!(world.request_land([(0, 0)]), [(0, 0)], "land was off");
+
+    world.see_column((0, 0), sections_of(&blocks), Some(light));
+    world.see_column((1, 0), sections_of(&blocks), None);
+    let batch = world.take_land(9).unwrap();
+    assert_eq!((&batch.chunks[..], batch.tops[0], batch.crown_tops[0]), (&[0, 0, 1, 0][..], 3, 7));
+    // with the light of the server, and without any: a bit darker below the tree
+    assert_eq!((&batch.light[..2], &batch.light[256..258]), (&[0xf7, 0xf7][..], &[0xc0, 0xf0][..]));
+    assert_eq!((world.store().column_count(), world.next_job(0.0).is_none()), (0, true), "nothing is loaded");
+
+    // a loaded one is newer
+    let flat: Vec<u16> = (0..HEIGHT * 256).map(|cell| if cell < 256 { STONE } else { AIR }).collect();
+    world.load_column((0, 0), sections_of(&flat), None, 0.0);
+    world.see_column((0, 0), sections_of(&blocks), None);
+    finish(&mut world, &mut Screen::default(), &mut 0.0);
+    assert_eq!(world.take_land(9).unwrap().tops[..2], [1, 1]);
+}
+
 /// Of the block column in the middle of the section.
 fn water_below_job(world: &mut World, key: SectionKey, now: f64) -> Option<u8> {
     while world.work(now) == Work::Done {}

@@ -168,7 +168,7 @@ impl World {
         sections.resize_with(self.store.section_count(), SectionData::air);
         let was_lit = self.is_lit(key);
         let had_server_light = was_lit && !self.store.is_calculated(key.0, key.1);
-        let light = light.filter(|light| self.options.use_server_light && !light.is_empty());
+        let light = self.usable(light);
         let lit = light.is_some();
         if let Some(mut light) = light {
             light.complete();
@@ -423,6 +423,24 @@ impl World {
         });
     }
 
+    /// A chunk that the server sent although it is beyond the render distance: only what it looks like from far away is kept. The
+    /// blocks of a loaded one are newer.
+    pub fn see_column(&mut self, key: ColumnKey, mut sections: Vec<SectionData>, light: Option<ServerLight>) {
+        if self.land.is_none() || self.progress.contains_key(&key) {
+            return;
+        }
+        let mut store = ColumnStore::new(self.options.min_y, self.options.height, self.options.has_sky_light);
+        sections.resize_with(store.section_count(), SectionData::air);
+        if let Some(mut light) = self.usable(light) {
+            light.complete();
+            light.move_into(&mut sections);
+        }
+        store.set_column(key.0, key.1, sections);
+        if let Some(land) = &mut self.land {
+            land.look(&store, key, &self.traits);
+        }
+    }
+
     /// The page wants the land of these chunks. Returns the ones that are not known.
     pub fn request_land(&mut self, keys: impl IntoIterator<Item = ColumnKey>) -> Vec<ColumnKey> {
         self.land.as_mut().map_or_else(Vec::new, |land| land.request(keys))
@@ -443,6 +461,10 @@ impl World {
     }
 
     // ── light ──
+
+    fn usable(&self, light: Option<ServerLight>) -> Option<ServerLight> {
+        light.filter(|light| self.options.use_server_light && !light.is_empty())
+    }
 
     fn relight_edits(&mut self) -> bool {
         if self.edits.is_empty() {

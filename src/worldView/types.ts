@@ -43,11 +43,11 @@ export interface BiomeUpdateData {
   biome: any
 }
 
-/** Answer to the request `generateLand`. */
+/** Answer to the request `land`. */
 export interface GeneratedLandData {
   /** Number of chunks that were asked for. */
   requested: number
-  /** Missing: this world has no generator that could tell. The arrays move over to the renderer. */
+  /** Missing: there is no generator that could tell. The arrays move over to the renderer. */
   land?: LandChunks
 }
 
@@ -56,8 +56,11 @@ export type WorldViewRequest =
   | { type: 'reloadLoadedChunks' }
   /** Answered with a `blockEntities` event. */
   | { type: 'blockEntities'; positions: string[] }
-  /** What chunks (cx, cz, cx, ...) look like from far away that were never loaded. Every request gets a `generatedLand` event. */
-  | { type: 'generateLand'; chunks: Int32Array }
+  /**
+   * What chunks (cx, cz, cx, ...) look like from far away that were never loaded. Those that the server sent come as `farChunk`, now or
+   * when they arrive. Every request gets a `generatedLand` event, with the others if a world generator can tell.
+   */
+  | { type: 'land'; chunks: Int32Array }
 
 /**
  * WorldView events emitted to the renderer.
@@ -77,6 +80,8 @@ export type WorldViewEvents = {
   markAsLoaded: (data: ChunkPos) => void
   unloadChunk: (data: UnloadChunkData) => void
   generatedLand: (data: GeneratedLandData) => void
+  /** A chunk that the server sent although it is beyond the render distance, for the land there. */
+  farChunk: (data: LoadChunkData) => void
   loadChunk: (data: LoadChunkData) => void
   onWorldSwitch: () => void
   end: () => void

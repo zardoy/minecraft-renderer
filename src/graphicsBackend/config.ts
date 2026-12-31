@@ -37,6 +37,11 @@ export const defaultWorldRendererConfig = {
    * that land, see `FarLandLayer`; not in the Nether.
    */
   farLandDistance: 32,
+  /**
+   * WebGPU: how wide (pixels) the columns of one block of the far land are at least; where they would be smaller there are some of two and
+   * four blocks. `AppViewer` takes larger ones on phones: on an iPhone 14 Pro they cost half as much GPU time.
+   */
+  farLandCellPixels: 4.5,
 
   // Performance settings
   /** Render full 1×1 cubes through the instanced shader path (requires WebGL2). */

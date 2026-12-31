@@ -323,6 +323,20 @@ export class WasmWorld {
         wasm.wasmworld_meshAgain(this.__wbg_ptr, sx, sy, sz);
     }
     /**
+     * The same for a chunk beyond the render distance: only what it looks like from far away is kept.
+     * @param {number} cx
+     * @param {number} cz
+     * @param {Uint32Array} words
+     */
+    seeColumn(cx, cz, words) {
+        const ptr0 = passArray32ToWasm0(words, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmworld_seeColumn(this.__wbg_ptr, cx, cz, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * Camera position in blocks and render distance in chunks.
      * @param {number} x
      * @param {number} y

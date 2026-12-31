@@ -92,7 +92,7 @@ export const createOffThreadBackend = (initOptions: GraphicsInitOptions, spec: O
       sound?.dispose()
       sound = new PageSound({ worldView, inWorldRenderingConfig: options.inWorldRenderingConfig, playerStateReactive: options.playerStateReactive })
       workerSideChannel.onMessage = (data: any) => {
-        if (data?.type !== 'reloadLoadedChunks' && data?.type !== 'generateLand' && data?.type !== 'blockEntities') return
+        if (data?.type !== 'reloadLoadedChunks' && data?.type !== 'land' && data?.type !== 'blockEntities') return
         worldView.handleRequest(data).catch(err => {
           console.error(`[Renderer] ${data.type} failed:`, err)
         })

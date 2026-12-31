@@ -27,7 +27,7 @@ export type WorldClientHost = {
   onStats?: (stats: WorldStats) => void
   /** What a chunk looks like from far away, in the format of `farLandCells.ts`. The array is only valid during the call. */
   onLand?: (cx: number, cz: number, cells: Uint32Array) => void
-  /** Land that was asked for but never seen (cx, cz, cx, ...). It comes when the chunk is loaded, or with `addGeneratedLand`. */
+  /** Land that was asked for but never seen (cx, cz, cx, ...). It comes when the chunk is loaded, or with `addFarColumn` or `addGeneratedLand`. */
   onUnknownLand?: (chunks: Int32Array) => void
   /** All land has to be asked for again: it has other colours now, or a new world started and requests from before it get no answer. */
   onLandOutdated?: () => void
@@ -161,6 +161,11 @@ export class WorldClient {
   /** cx, cz, cx, ... What is not known comes as soon as it is. */
   requestLand(chunks: Int32Array) {
     this.toWorld({ type: 'landWanted', chunks })
+  }
+
+  /** A chunk that is not going to be loaded, only for the land. */
+  addFarColumn(cx: number, cz: number, words: Uint32Array) {
+    this.toWorld({ type: 'farColumn', cx, cz, words }, [words.buffer as ArrayBuffer])
   }
 
   /** What the chunks of `onUnknownLand` will look like. What was loaded in the meantime stays as it is. */

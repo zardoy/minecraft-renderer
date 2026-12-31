@@ -29,18 +29,16 @@ const RING_CHUNKS = RING_TILES << COARSEST
 export const MAX_REACH = (RING_CHUNKS / 2 - (1 << COARSEST) / 2) * 16
 /** The tiles are picked again when the camera is in another chunk; until then it moves up to this far. */
 const CAMERA_SLACK = 24
-/**
- * A finer level is used where its cells are at least this wide on the screen. Smaller ones cost as much as big ones (a phone's GPU spends
- * its time on the number of faces, not on their pixels) and only flicker.
- */
-const MIN_CELL_PIXELS = 4.5
 /** Next to the player blocks of two and four would look like walls. */
 const MIN_FINE_DISTANCE = 48
 
-/** How far away (blocks) cells of one block are still wide enough to be drawn, in whole chunks. `height`: of the picture in visible pixels, `fov`: vertical, degrees. */
-export const fineDistance = (height: number, fov: number): number => {
+/**
+ * How far away (blocks) cells of one block are still `cellPixels` wide, in whole chunks. Smaller ones cost as much as big ones (a phone's GPU
+ * spends its time on the number of faces, not on their pixels) and only flicker. `height`: of the picture in visible pixels, `fov`: vertical, degrees.
+ */
+export const fineDistance = (height: number, fov: number, cellPixels: number): number => {
   const pixelsAtOneBlock = height / 2 / Math.tan((fov * Math.PI) / 360)
-  return Math.max(Math.round(pixelsAtOneBlock / MIN_CELL_PIXELS / 16) * 16, MIN_FINE_DISTANCE)
+  return Math.max(Math.round(pixelsAtOneBlock / cellPixels / 16) * 16, MIN_FINE_DISTANCE)
 }
 
 /**
@@ -67,8 +65,12 @@ export const Beyond = {
   finer: 2
 } as const
 
+const TILES_IN_CIRCLE = Math.ceil(Math.PI * (RING_TILES / 2) ** 2)
 /** Every tile that can be picked at once: the two finer levels lie in a circle, the coarsest one has its whole square. */
-export const MAX_TILES = (FAR_LAND_LEVELS - 1) * Math.ceil(Math.PI * (RING_TILES / 2) ** 2) + TILES_PER_LEVEL
+export const MAX_TILES = (FAR_LAND_LEVELS - 1) * TILES_IN_CIRCLE + TILES_PER_LEVEL
+/** The same for those with cells of one block, and for the others. */
+export const MAX_NEAR_TILES = TILES_IN_CIRCLE
+export const MAX_FAR_TILES = MAX_TILES - MAX_NEAR_TILES
 
 const PRESENT = 1
 const ASKED = PRESENT << FAR_LAND_LEVELS
@@ -115,7 +117,8 @@ export class FarLandTiles {
   private readonly isKnown = new Uint8Array(LAND_DIRECTIONS)
 
   private reach = 0
-  private fineUntil = Infinity
+  /** How far away (blocks) there are cells of one block. */
+  fineUntil = Infinity
   private cameraX = 0
   private cameraZ = 0
   private placed = false

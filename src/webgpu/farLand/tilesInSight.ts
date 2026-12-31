@@ -13,13 +13,14 @@ export type LandView = {
   fogFar: number
 }
 
-/** Copies the records of the tiles in sight to `seen` and returns how many there are. */
-export function tilesInSight(records: Int32Array, count: number, seen: Int32Array, view: LandView): number {
+/** Copies the records of the tiles in sight to `seen` and returns how many there are. Only those with cells of one block, or only the others. */
+export function tilesInSight(records: Int32Array, count: number, seen: Int32Array, view: LandView, ofOneBlock: boolean): number {
   const { planes, section, inSection, worldMinY, fogFar } = view
   const eyeY = section.y * 16 + inSection.y
   let seenCount = 0
   for (let tile = 0; tile < count; tile++) {
     const at = tile * TILE_RECORD
+    if ((records[at + 2] === 0) !== ofOneBlock) continue
     const size = 16 << records[at + 2]!
     const minX = records[at]! * size - section.x * 16 - inSection.x
     const minZ = records[at + 1]! * size - section.z * 16 - inSection.z

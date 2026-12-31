@@ -358,8 +358,8 @@ export const RENDERER_OPTIONS_META: Partial<Record<RendererDefaultOptionKey, Ren
   waterEffects: {
     text: 'Realistic water',
     tooltip:
-      'Smooth waves that reflect the sky and the sun instead of the texture of the game. The deeper the water, the less of the ground can be seen. WebGPU only.',
-    performance: { level: 'light', note: 'About +0.15 ms GPU at 1080p with the screen full of water, nothing without.' }
+      'Waves with the sky and a golden sun in them instead of the texture of the game. Clear and turquoise where it is shallow, dark blue where it is deep. WebGPU only.',
+    performance: { level: 'moderate', note: 'With the screen full of water about +0.4 ms GPU at 1080p, +1.5 ms at 4K. Nothing without water.' }
   },
   heldLight: {
     text: 'Light in the hand',
@@ -468,8 +468,8 @@ export const RENDERER_OPTIONS_META: Partial<Record<RendererDefaultOptionKey, Ren
   farLand: {
     text: 'Far land',
     tooltip:
-      'Shows simple land instead of fog beyond the render distance. In singleplayer all of it is there at once, on servers only the places you have been to. WebGPU only, not in the Nether.',
-    performance: { level: 'light', note: '+0.2 to 0.7 ms GPU, about +4 ms on a low-end phone.' }
+      'Shows simple land instead of fog beyond the render distance. In singleplayer all of it is there at once, on servers as far as they send chunks, and where you have been. WebGPU only, not in the Nether.',
+    performance: { level: 'light', note: '+0.2 to 0.7 ms GPU, about +2 ms on a low-end phone.' }
   },
   farLandDistance: {
     text: 'Far land distance',

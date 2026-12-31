@@ -138,10 +138,11 @@ describe('FarLandTiles', () => {
   })
 
   it('takes the picture for how fine that is', () => {
-    expect(fineDistance(1080, 75)).toBeGreaterThan(fineDistance(786, 75))
-    expect(fineDistance(786, 30)).toBeGreaterThan(fineDistance(786, 75))
+    expect(fineDistance(1080, 75, 4.5)).toBeGreaterThan(fineDistance(786, 75, 4.5))
+    expect(fineDistance(786, 30, 4.5)).toBeGreaterThan(fineDistance(786, 75, 4.5))
+    expect(fineDistance(1080, 75, 8)).toBeLessThan(fineDistance(1080, 75, 4.5))
     // never blocks of four next to the player
-    expect(fineDistance(100, 110)).toBe(48)
+    expect(fineDistance(100, 110, 4.5)).toBe(48)
   })
 
   it('never picks more tiles than there is room for', () => {

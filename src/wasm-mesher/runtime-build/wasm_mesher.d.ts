@@ -47,6 +47,10 @@ export class WasmWorld {
    */
   meshAgain(sx: number, sy: number, sz: number): void;
   /**
+   * The same for a chunk beyond the render distance: only what it looks like from far away is kept.
+   */
+  seeColumn(cx: number, cz: number, words: Uint32Array): void;
+  /**
    * Camera position in blocks and render distance in chunks.
    */
   setCamera(x: number, y: number, z: number, distance: number): void;
@@ -197,6 +201,7 @@ export interface InitOutput {
   readonly wasmworld_revision: (a: number, b: number, c: number, d: number) => number;
   readonly wasmworld_sectionLight: (a: number, b: number, c: number, d: number) => [number, number];
   readonly wasmworld_sectionStates: (a: number, b: number, c: number, d: number) => [number, number];
+  readonly wasmworld_seeColumn: (a: number, b: number, c: number, d: number, e: number) => [number, number];
   readonly wasmworld_setBlock: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
   readonly wasmworld_setCamera: (a: number, b: number, c: number, d: number, e: number) => void;
   readonly wasmworld_setLand: (a: number, b: number) => void;
