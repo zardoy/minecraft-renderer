@@ -55,9 +55,9 @@ export const WATER_BRIGHTNESS = 0.69
 /** What water in most biomes looks like, `lit` in full light: the colours below are for it, other biomes shift them. */
 const USUAL = [0.247 * WATER_BRIGHTNESS, 0.463 * WATER_BRIGHTNESS, 0.894 * WATER_BRIGHTNESS] as const
 const SHALLOW = [0.08, 0.56, 0.62] as const
-const DEEP = [0.025, 0.09, 0.19] as const
+const DEEP = [0.09, 0.3, 0.54] as const
 /** How fast the one turns into the other, per block. */
-const TURNS_DEEP = 0.32
+const TURNS_DEEP = 0.2
 /** Reflected at most, else flat water far away is a mirror without a colour of its own. */
 const MOST_REFLECTED = 0.75
 /** How much it hides of the ground and how fast that gets more, per block. */
@@ -171,7 +171,7 @@ const surfaceWith = (normal: any, { lit, depth, offset, sky }: Omit<WaterPixel, 
     .toVar()
   const towards = node(reflect(view, normal)).toVar()
   // steep waves close to the eye show other waves instead of the sky
-  const skyThere = mix(u.skyHorizon, u.skyZenith, smoothstep(0, 0.6, towards.y)).mul(mix(float(0.45), float(1.12), smoothstep(-0.2, 0.12, towards.y)))
+  const skyThere = mix(u.skyHorizon, u.skyZenith, smoothstep(0, 0.6, towards.y)).mul(mix(float(0.7), float(1.12), smoothstep(-0.2, 0.12, towards.y)))
 
   // what is reflected hides the ground as well
   const alpha = float(1)
