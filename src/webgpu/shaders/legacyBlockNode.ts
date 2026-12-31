@@ -205,7 +205,8 @@ export function createLegacyBlockNodeMaterial(
     if (mipmaps && level) {
       If(level.greaterThan(int(0)), () => {
         const small = loadMipmap(mipmaps, ivec2n(texels), level).toVar()
-        If(small.a.greaterThan(0), () => {
+        // lower: a texture with holes, whose shape has to stay as it is
+        If(small.a.greaterThan(0.05), () => {
           baseColor.assign(small)
         })
       })

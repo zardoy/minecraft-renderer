@@ -24,7 +24,7 @@ export function mipmapLevel(texels: any, maxLevel: any): any {
   return int(min(max(floor(level.add(0.5)), float(0)), maxLevel)).toVar()
 }
 
-/** `texel`: of the atlas, `level`: 1 or more. Alpha 0 = this texture has holes and no smaller versions. */
+/** `texel`: of the atlas, `level`: 1 or more. Alpha 0 = no smaller versions; `SMALL_HOLE` / `SMALL_SOLID` = a texture with holes. */
 export function loadMipmap(mipmaps: AtlasMipmaps, texel: any, level: any): any {
   const at = node(texel).toVar()
   const small = ivec2n(at.x.shiftRight(uint(level)), at.y.shiftRight(uint(level)))

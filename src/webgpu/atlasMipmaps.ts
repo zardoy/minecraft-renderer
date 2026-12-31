@@ -43,27 +43,56 @@ export function halve({ data, width, height }: Pixels): Pixels {
   return { data: out, width: w, height: h }
 }
 
-/** Levels 1..4 of an image made of whole tiles. Tiles with holes are left empty (alpha 0): the shaders then stay at full size. */
+/**
+ * Alpha of the smaller versions of a texture with holes, instead of an average: only the cutout cube shader (leaves) reads those,
+ * everything else takes an alpha this low as "no smaller version" and stays at full size.
+ */
+export const SMALL_HOLE = 1
+export const SMALL_SOLID = 2
+
+/**
+ * Levels 1..4 of an image made of whole tiles. Tiles that are mostly solid but have holes (leaves) keep the same share of holes in
+ * every level, or trees would get thinner or denser with distance. Tiles that are mostly holes are left empty (alpha 0): the shaders
+ * then stay at full size.
+ */
 export function buildLevels(source: Pixels): Pixels[] {
   const { width, height } = source
   const data = source.data.slice()
+  const withHoles: Array<{ tx: number; ty: number; solid: number }> = []
   for (let ty = 0; ty + TILE <= height; ty += TILE) {
     for (let tx = 0; tx + TILE <= width; tx += TILE) {
-      if (!hasHoles(data, width, tx, ty)) continue
-      for (let y = ty; y < ty + TILE; y++) data.fill(0, (y * width + tx) * 4, (y * width + tx + TILE) * 4)
+      const solid = solidShare(data, width, tx, ty)
+      if (solid === 1) continue
+      if (solid >= 0.5) withHoles.push({ tx, ty, solid })
+      else for (let y = ty; y < ty + TILE; y++) data.fill(0, (y * width + tx) * 4, (y * width + tx + TILE) * 4)
     }
   }
   const levels: Pixels[] = []
   let level: Pixels = { data, width, height }
   for (let i = 0; i < MAX_MIPMAP_LEVELS; i++) levels.push((level = halve(level)))
+  // last: every level is made from the real alpha of the one before
+  for (const [i, small] of levels.entries()) {
+    for (const { tx, ty, solid } of withHoles) markHoles(small, tx >> (i + 1), ty >> (i + 1), TILE >> (i + 1), solid)
+  }
   return levels
 }
 
-function hasHoles(data: Uint8Array, width: number, tx: number, ty: number): boolean {
+/** The texels with the least alpha become holes, as many as keep the tile's share of solid ones. */
+function markHoles({ data, width }: Pixels, left: number, top: number, size: number, solid: number): void {
+  const texels: number[] = []
+  for (let y = top; y < top + size; y++) for (let x = left; x < left + size; x++) texels.push((y * width + x) * 4 + 3)
+  texels.sort((a, b) => data[b]! - data[a]! || a - b)
+  const solidCount = Math.round(solid * texels.length)
+  for (const [i, at] of texels.entries()) data[at] = i < solidCount ? SMALL_SOLID : SMALL_HOLE
+}
+
+/** 1 = no holes. */
+function solidShare(data: Uint8Array, width: number, tx: number, ty: number): number {
+  let solid = 0
   for (let y = ty; y < ty + TILE; y++) {
-    for (let x = tx; x < tx + TILE; x++) if (data[(y * width + x) * 4 + 3]! < MIN_ALPHA) return true
+    for (let x = tx; x < tx + TILE; x++) if (data[(y * width + x) * 4 + 3]! >= MIN_ALPHA) solid++
   }
-  return false
+  return solid / (TILE * TILE)
 }
 
 export const readPixels = (image: ImageBitmap): Pixels | undefined => {
