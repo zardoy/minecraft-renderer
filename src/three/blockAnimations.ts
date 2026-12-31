@@ -181,6 +181,9 @@ export class AnimatedBlockTextures {
   }
 }
 
+/** Like a canvas: the first of two when the middle of the scaled pixel is on their border (frames of half the size) */
+const nearestPixel = (index: number, size: number, sourceSize: number) => Math.ceil(((index + 0.5) * sourceSize) / size) - 1
+
 type Pixels = Pick<ImageData, 'data' | 'width' | 'height'>
 
 /**
@@ -196,9 +199,9 @@ export const cutAnimationFrames = (source: Pixels, { animation, dst }: Pick<Plan
   for (let frame = 0; frame < animation.frameCount; frame++) {
     const rect = getAnimationFrameRect(animation, frame)
     for (let y = 0; y < dst.height; y++) {
-      const row = (animation.y + rect.y + Math.floor(((y + 0.5) * rect.height) / dst.height)) * source.width + animation.x + rect.x
+      const row = (animation.y + rect.y + nearestPixel(y, dst.height, rect.height)) * source.width + animation.x + rect.x
       for (let x = 0; x < dst.width; x++) {
-        to[i++] = from[row + Math.floor(((x + 0.5) * rect.width) / dst.width)]!
+        to[i++] = from[row + nearestPixel(x, dst.width, rect.width)]!
       }
     }
   }

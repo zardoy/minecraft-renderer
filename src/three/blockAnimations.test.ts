@@ -206,7 +206,7 @@ describe('cutAnimationFrames', () => {
   test('scales every frame to the slot with the nearest pixel', () => {
     const half = cutAnimationFrames(source(16, 32), { animation: animation({}, 32), dst: { x: 0, y: 0, width: 8, height: 8 } })
     expect(half).toHaveLength(8 * 16 * 4)
-    expect(at(half, 8, 1, 9)).toEqual([3, 19, 7, 255])
+    expect(at(half, 8, 1, 9)).toEqual([2, 18, 7, 255])
     const double = cutAnimationFrames(source(16, 32), { animation: animation({}, 32), dst: { x: 0, y: 0, width: 32, height: 32 } })
     expect(at(double, 32, 31, 32)).toEqual([15, 16, 7, 255])
   })
