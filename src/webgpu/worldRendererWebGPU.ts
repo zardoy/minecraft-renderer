@@ -17,7 +17,7 @@ import { Vec3 } from 'vec3'
 import { WorldRendererCommon } from '../lib/worldrendererCommon'
 import type { GraphicsInitOptions, DisplayWorldOptions } from '../graphicsBackend'
 import type { UpdateCameraOptions } from '../graphicsBackend/types'
-import { getCameraMovementTweenDurationMs, shouldRestartCameraPositionTween, type CameraMovementMode } from '../three/entity/interpolationPolicy'
+import { shouldRestartCameraPositionTween, type CameraMovementMode } from '../three/entity/interpolationPolicy'
 import { resolveEntityHeadPose } from '../three/entity/entityHeadPose'
 import type { MesherGeometryOutput } from '../mesher-shared/shared'
 import { calculateSkyLightSimple } from '../lib/skyLight'
@@ -27,6 +27,7 @@ import type { LoadChunkData } from '../worldView'
 import { EntityLightController } from '../lighting/entity/entityLightController'
 import { collectHeldLights, type HeldLight, heldLightAt, type Holder, ItemLight } from '../lighting/heldLights'
 import { SceneOrigin } from '../three/sceneOrigin'
+import { CameraGlide } from '../three/cameraGlide'
 import { CameraShake } from '../three/cameraShake'
 import { SmoothFov } from '../three/smoothFov'
 import { createSceneFogNode } from './shaders/fogNode'
@@ -547,13 +548,15 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
       if (
         shouldRestartCameraPositionTween({ target, currentTarget: this.cameraTarget, movementMode, previousMovementMode: this.cameraMovementMode, instant })
       ) {
+        const isFirst = !this.cameraTarget
         this.cameraTarget = target
         this.cameraMovementMode = movementMode
-        this.cameraFrom = { x: this.cameraWorldPos.x, y: this.cameraWorldPos.y, z: this.cameraWorldPos.z }
-        this.cameraTweenStart = performance.now()
-        this.cameraTweenMs = this.hasCameraPosition ? getCameraMovementTweenDurationMs(movementMode, instant) : 0
-        this.hasCameraPosition = true
-        if (this.cameraTweenMs === 0) this.placeCamera(target.x, target.y, target.z)
+        if (instant || isFirst) {
+          this.cameraGlide.stop()
+          this.placeCamera(target.x, target.y, target.z)
+        } else {
+          this.cameraGlide.moveTo(target, movementMode, this.cameraWorldPos, performance.now())
+        }
       }
     }
     // yaw / pitch (+ damage roll, bobbing) go through CameraShake onto the camera container
@@ -568,19 +571,12 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   }
 
   private cameraTarget: { x: number; y: number; z: number } | null = null
-  private cameraFrom = { x: 0, y: 0, z: 0 }
   private cameraMovementMode: CameraMovementMode | null = null
-  private cameraTweenStart = 0
-  private cameraTweenMs = 0
-  private hasCameraPosition = false
+  private readonly cameraGlide = new CameraGlide()
 
   private advanceCamera(now: number): void {
-    const target = this.cameraTarget
-    if (!target || this.cameraTweenMs === 0) return
-    const t = Math.min(1, (now - this.cameraTweenStart) / this.cameraTweenMs)
-    const from = this.cameraFrom
-    this.placeCamera(from.x + (target.x - from.x) * t, from.y + (target.y - from.y) * t, from.z + (target.z - from.z) * t)
-    if (t >= 1) this.cameraTweenMs = 0
+    const place = this.cameraGlide.update(now)
+    if (place) this.placeCamera(place.x, place.y, place.z)
   }
 
   private placeCamera(x: number, y: number, z: number): void {
@@ -612,13 +608,16 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.blockEntities.lights.setSkyLevel(skyLevel)
   }
 
-  /** Called by the backend once per animation frame, before the GPU frame is submitted. `draw`: to the screen, or in VR to the eyes. */
-  render(draw: () => void = this.drawToScreen): void {
+  /**
+   * Called by the backend once per animation frame, before the GPU frame is submitted. `draw`: to the screen, or in VR to the eyes.
+   * `frameTime`: of the animation frame. Frames start their work at uneven times, but are shown at even ones.
+   */
+  render(draw: () => void = this.drawToScreen, frameTime = performance.now()): void {
     this.currentRenderedFrames++
     const start = performance.now()
     const deltaTime = this.lastRenderTime > 0 ? Math.min(Math.max((start - this.lastRenderTime) / 1000, 0), 0.1) : 1 / 60
     this.lastRenderTime = start
-    this.advanceCamera(start)
+    this.advanceCamera(frameTime)
     this.keepBlocksAroundCamera(this.cameraWorldPos)
     this.updateHeldLights()
     this.entities.render()

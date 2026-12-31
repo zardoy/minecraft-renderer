@@ -161,7 +161,7 @@ class WebGPUBackend implements GraphicsBackend {
     // entity movement and damage tints run on the global tween group (the WebGL backend updates it the same way)
     tween.update()
     if (menu) menu.render(now)
-    else this.worldRenderer!.render()
+    else this.worldRenderer!.render(undefined, now)
     this.stats?.markEnd()
     // a changed pixel ratio is picked up by the next frame
     this.tuning.endFrame(performance.now(), this.tuning.basePixelRatio(this.devicePixelRatio))

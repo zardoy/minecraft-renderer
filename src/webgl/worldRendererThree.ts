@@ -27,13 +27,9 @@ import { disposeObject, loadThreeJsTextureFromBitmap } from '../three/threeJsUti
 import { CursorBlock } from '../three/world/cursorBlock'
 import { getItemUv } from '../three/appShared'
 import { Entities } from '../three/entities'
-import {
-  getCameraMovementTweenDurationMs,
-  shouldRestartCameraPositionTween,
-  type CameraMovementMode,
-  type UpdateCameraOptions
-} from '../three/entity/interpolationPolicy'
+import { shouldRestartCameraPositionTween, type CameraMovementMode, type UpdateCameraOptions } from '../three/entity/interpolationPolicy'
 import { ThreeJsSound } from '../three/threeJsSound'
+import { CameraGlide } from '../three/cameraGlide'
 import { CameraShake } from '../three/cameraShake'
 import { ThreeJsMedia } from '../three/threeJsMedia'
 import { Fountain } from '../three/threeJsParticles'
@@ -191,7 +187,7 @@ export class WorldRendererThree extends WorldRendererCommon {
 
   private readonly _tmpCameraPos = new THREE.Vector3()
 
-  private currentPosTween?: tweenJs.Tween<{ x: number; y: number; z: number }>
+  private readonly cameraGlide = new CameraGlide()
   private currentRotTween?: tweenJs.Tween<{ pitch: number; yaw: number }>
   private currentCameraTarget: { x: number; y: number; z: number } | null = null
   private currentCameraMovementMode: CameraMovementMode | null = null
@@ -801,13 +797,18 @@ export class WorldRendererThree extends WorldRendererCommon {
 
   prevFramePerspective = null as string | null
 
+  private placeCamera({ x, y, z }: { x: number; y: number; z: number }): void {
+    this.cameraWorldPos.x = x
+    this.cameraWorldPos.y = y
+    this.cameraWorldPos.z = z
+    this.sceneOrigin.update(x, y, z)
+    this.cameraObject.position.set(0, 0, 0)
+  }
+
   setCinimaticCamera(pos: Vec3, yaw: number, pitch: number): void {
     // Directly set camera position and rotation for cinematic mode
-    this.cameraWorldPos.x = pos.x
-    this.cameraWorldPos.y = pos.y
-    this.cameraWorldPos.z = pos.z
-    this.sceneOrigin.update(pos.x, pos.y, pos.z)
-    this.cameraObject.position.set(0, 0, 0)
+    this.cameraGlide.stop()
+    this.placeCamera(pos)
     this.cameraShake.setBaseRotation(pitch, yaw)
     this.updateCameraSectionPos()
   }
@@ -849,27 +850,16 @@ export class WorldRendererThree extends WorldRendererCommon {
         previousMovementMode: this.currentCameraMovementMode,
         instant
       })
-      const tweenDelay = getCameraMovementTweenDurationMs(movementMode, instant)
 
       if (restartTween) {
+        const isFirst = !this.currentCameraTarget
         this.currentCameraTarget = { ...target }
         this.currentCameraMovementMode = movementMode
-        this.currentPosTween?.stop()
-        if (instant || tweenDelay === 0) {
-          this.cameraWorldPos.x = target.x
-          this.cameraWorldPos.y = target.y
-          this.cameraWorldPos.z = target.z
-          this.sceneOrigin.update(target.x, target.y, target.z)
-          this.cameraObject.position.set(0, 0, 0)
-          this.currentPosTween = undefined
+        if (instant || isFirst) {
+          this.cameraGlide.stop()
+          this.placeCamera(target)
         } else {
-          this.currentPosTween = new tweenJs.Tween(this.cameraWorldPos)
-            .to(target, tweenDelay)
-            .onUpdate(() => {
-              this.sceneOrigin.update(this.cameraWorldPos.x, this.cameraWorldPos.y, this.cameraWorldPos.z)
-              this.cameraObject.position.set(0, 0, 0)
-            })
-            .start()
+          this.cameraGlide.moveTo(target, movementMode, this.cameraWorldPos, performance.now())
         }
       }
     }
@@ -975,6 +965,8 @@ export class WorldRendererThree extends WorldRendererCommon {
     this.lastRendered = performance.now()
     const deltaTime = this.lastRenderTime > 0 ? Math.min(Math.max((start - this.lastRenderTime) / 1000, 0), 0.1) : 1 / 60
     this.lastRenderTime = start
+    const place = this.cameraGlide.update(start)
+    if (place) this.placeCamera(place)
     this.keepBlocksAroundCamera(this.cameraWorldPos)
     this.cursorBlock.render()
     this.updateSectionOffsets()
