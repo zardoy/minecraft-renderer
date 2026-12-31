@@ -16,7 +16,7 @@ import { HEADSET_BROWSER } from './headsetBrowser'
 import type { GraphicsBackend, GraphicsBackendLoader, GraphicsInitOptions } from '../graphicsBackend'
 import { detectWebGpuSupport } from './capabilities'
 import { createGraphicsBackendWebGPU } from './graphicsBackendWebGPU'
-import createGraphicsBackendSingleThread from '../three/graphicsBackendSingleThread'
+import createGraphicsBackendSingleThread from '../webgl/graphicsBackendSingleThread'
 
 export type AutoBackendChoice = {
   backend: 'webgpu' | 'threejs'

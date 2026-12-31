@@ -511,6 +511,5 @@ export const blockBreakParticlesManifest: RendererModuleManifest<ModuleHost> = {
   id: 'blockBreakParticles',
   controller: BlockBreakParticlesModule,
   enabledDefault: true,
-  cannotBeDisabled: true,
-  requiresHeightmap: false
+  cannotBeDisabled: true
 }

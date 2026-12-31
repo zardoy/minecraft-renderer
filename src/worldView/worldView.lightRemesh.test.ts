@@ -34,8 +34,8 @@ describe('WorldView.queueLightRemesh', () => {
 
     vi.runAllTimers()
     expect(loadChunk).toHaveBeenCalledTimes(2)
-    expect(loadChunk).toHaveBeenCalledWith({ x: 0, z: 0 }, true, 'update_light')
-    expect(loadChunk).toHaveBeenCalledWith({ x: 16, z: 0 }, true, 'update_light')
+    expect(loadChunk).toHaveBeenCalledWith({ x: 0, z: 0 }, 'update_light')
+    expect(loadChunk).toHaveBeenCalledWith({ x: 16, z: 0 }, 'update_light')
 
     view.queueLightRemesh(0, 0)
     vi.runAllTimers()

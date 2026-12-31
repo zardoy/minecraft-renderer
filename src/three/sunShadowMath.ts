@@ -159,3 +159,13 @@ export function shadowNeedsRerender(
   if (angleBetweenDeg(previous.sunDir, sunDir) > SHADOW_SUN_ANGLE_EPSILON_DEG && now - previous.renderedAt >= SHADOW_SUN_MIN_INTERVAL_MS) return true
   return previous.geometryVersion !== geometryVersion && now - previous.renderedAt >= SHADOW_GEOMETRY_THROTTLE_MS
 }
+
+export const SHADOW_MAP_SIZE = 2048
+export const MIN_SHADOW_DISTANCE = 16
+export const MAX_SHADOW_DISTANCE = 128
+
+/** Distance from the option, clamped: the map covers twice this plus a margin, so large values blur the shadows. */
+export function resolveShadowDistance(value: number): number {
+  if (!Number.isFinite(value)) return 64
+  return Math.min(MAX_SHADOW_DISTANCE, Math.max(MIN_SHADOW_DISTANCE, Math.round(value)))
+}

@@ -5,12 +5,12 @@ import { describe, expect, it } from 'vitest'
 import { bundlePrepareMesherWorkers, MESHER_DIST_FILES } from './bundlePrepare'
 
 describe('MESHER_DIST_FILES', () => {
-  it('is the source of truth for lightOwnerWorker.js', () => {
-    expect(MESHER_DIST_FILES).toContain('lightOwnerWorker.js')
-    expect(MESHER_DIST_FILES).toContain('lightOwnerWorker.js.map')
+  it('is the source of truth for worldWorker.js', () => {
+    expect(MESHER_DIST_FILES).toContain('worldWorker.js')
+    expect(MESHER_DIST_FILES).toContain('worldWorker.js.map')
   })
 
-  it('copies lightOwnerWorker.js from renderer dist', async () => {
+  it('copies worldWorker.js from renderer dist', async () => {
     const mesherDistDir = await mkdtemp(join(tmpdir(), 'renderer-dist-'))
     const outDir = await mkdtemp(join(tmpdir(), 'app-dist-'))
     for (const name of MESHER_DIST_FILES) {
@@ -18,7 +18,7 @@ describe('MESHER_DIST_FILES', () => {
     }
 
     const copied = await bundlePrepareMesherWorkers({ cwd: outDir, mesherDistDir, outDir })
-    expect(copied.some(path => path.endsWith('lightOwnerWorker.js'))).toBe(true)
-    expect(await readFile(join(outDir, 'lightOwnerWorker.js'), 'utf8')).toBe('asset:lightOwnerWorker.js')
+    expect(copied.some(path => path.endsWith('worldWorker.js'))).toBe(true)
+    expect(await readFile(join(outDir, 'worldWorker.js'), 'utf8')).toBe('asset:worldWorker.js')
   })
 })

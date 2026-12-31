@@ -31,21 +31,19 @@ const DEFAULT_PING_MS = 10_000
 
 /**
  * Validates a mesher worker script over HTTP (not HTML/error page), instantiates a Worker, and waits for `mc-web-pong`.
- * Use `mesher.js` for the legacy mesher bundle and `mesherWasm.js` for the WASM mesher bundle.
  * Single-file builds skip (blob worker).
  */
-export async function preloadMesherWorkerScript(opts?: {
+export async function preloadMesherWorkerScript(opts: {
   fetchTimeoutMs?: number
   pingTimeoutMs?: number
-  /** Worker script basename relative to `document.baseURI`. Defaults to `mesher.js`. */
-  script?: string
+  /** Worker script basename relative to `document.baseURI`. */
+  script: string
 }): Promise<void> {
   if (process.env.SINGLE_FILE_BUILD) return
 
-  const fetchTimeoutMs = opts?.fetchTimeoutMs ?? DEFAULT_FETCH_MS
-  const pingTimeoutMs = opts?.pingTimeoutMs ?? DEFAULT_PING_MS
-  const scriptBasename = opts?.script ?? 'mesher.js'
-  const scriptUrl = new URL(scriptBasename, document.baseURI).href
+  const fetchTimeoutMs = opts.fetchTimeoutMs ?? DEFAULT_FETCH_MS
+  const pingTimeoutMs = opts.pingTimeoutMs ?? DEFAULT_PING_MS
+  const scriptUrl = new URL(opts.script, document.baseURI).href
 
   let res: Response
   try {

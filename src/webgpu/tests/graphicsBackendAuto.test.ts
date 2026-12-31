@@ -3,7 +3,7 @@ import { afterEach, expect, test, vi } from 'vitest'
 const support = { supported: true, isFallbackAdapter: false, adapterInfo: { vendor: 'test', architecture: 'gpu' } }
 vi.mock('../capabilities', () => ({ detectWebGpuSupport: async () => support }))
 vi.mock('../graphicsBackendWebGPU', () => ({ createGraphicsBackendWebGPU: vi.fn() }))
-vi.mock('../../three/graphicsBackendSingleThread', () => ({ default: vi.fn() }))
+vi.mock('../../webgl/graphicsBackendSingleThread', () => ({ default: vi.fn() }))
 
 import { resolveAutoBackend } from '../graphicsBackendAuto'
 

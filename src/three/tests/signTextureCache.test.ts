@@ -11,7 +11,7 @@ vi.mock('prismarine-chat', () => ({
 }))
 
 import { getSignTexture, releaseSignTexture, disposeAllSignTextures } from '../signTextureCache'
-import type { WorldRendererThree } from '../worldRendererThree'
+import type { WorldRendererThree } from '../../webgl/worldRendererThree'
 
 function createWorldRenderer(): WorldRendererThree {
   return { version: '1.20' } as WorldRendererThree

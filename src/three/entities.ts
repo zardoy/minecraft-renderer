@@ -32,7 +32,6 @@ import { releaseVehiclePassengerPosition } from './entity/vehiclePassengerRender
 import { updateVehiclePassengerPositions as applyVehiclePassengerPositions } from './entity/vehiclePassengerUpdate'
 import { applyNetworkHeadPitch, storeNetworkHeadPitch, storeNetworkHeadYaw } from './entity/networkHeadPitchRendering'
 import { processRemoteBoatPassengerRotations, type RemoteBoatPassengerEntity } from './entity/remoteBoatPassengerRotation'
-import { isClientLightTraceEnabled, recordClientLightTrace } from '../lighting/debug/clientLightTrace'
 import {
   ENTITY_TWEEN_DURATION_MS,
   applyLocalHorseCameraYawLock,
@@ -62,7 +61,7 @@ import { WalkingGeneralSwing } from './entity/animations'
 import { LEG_ANIMATION_USER_DATA_KEY, LEG_RIG_USER_DATA_KEY, applyLegRig, createLegRig, type LegRig } from './entity/legWalkAnimation'
 import { disposeObject, loadNearestFilterTexture, loadTexture, loadThreeJsTextureFromUrl } from './threeJsUtils'
 import { armorModel, armorTextures, elytraTexture } from './entity/armorModels'
-import type { WorldRendererThree } from './worldRendererThree'
+import type { WorldRendererThree } from '../webgl/worldRendererThree'
 import type { EntityLightMeta } from '../lighting/entity/entityLightController'
 import { IndexedData } from 'minecraft-data'
 import { ItemSpecificContextProperties } from '../playerState/types'
@@ -1085,7 +1084,6 @@ export class Entities {
     if (!playerObject || !playerObject.playerObject?.animation) return
     const anim = playerObject.playerObject.animation as any
     if (anim.swingArm) {
-      if (isClientLightTraceEnabled()) recordClientLightTrace({ phase: 'inputHand' })
       anim.swingArm()
     }
   }
@@ -1098,7 +1096,6 @@ export class Entities {
     if (!anim) return
 
     if (animation === 'oneSwing') {
-      if (isClientLightTraceEnabled()) recordClientLightTrace({ phase: 'inputHand' })
       anim.swingArm()
       return
     }

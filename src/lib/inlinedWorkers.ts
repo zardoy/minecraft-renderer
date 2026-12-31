@@ -1,17 +1,17 @@
 /**
  * Worker scripts of a single file build. There is nothing to load by name there: the client inlines every worker script as
- * `<script id="<name>-worker-code">` (mesher.js -> mesher-worker-code) and the mesher wasm as a base64 JSON string in
+ * `<script id="<name>-worker-code">` (worldWorker.js -> worldWorker-worker-code) and the mesher wasm as a base64 JSON string in
  * `<script id="mesher-wasm">`.
  *
- * Only the page can read those elements. A render worker starts workers too (meshers, light engine), so the page hands it their scripts
+ * Only the page can read those elements. A render worker starts workers too (world, meshers), so the page hands it their scripts
  * first (`handInlinedWorkers`). They go as Blobs, which are passed by reference, not as text or blob: URLs: a URL made by a page
  * without an origin (file://) is not certain to load in another thread, so each thread makes its own.
  */
 
 import { WASM_MESHER_URL_GLOBAL } from '../wasm-mesher/wasmBinaryUrl'
 
-/** What a render worker may start itself (see `initMesherWorker`). */
-const NESTED_WORKERS = ['mesher', 'mesherWasm', 'lightOwnerWorker']
+/** What a render worker may start itself. */
+const NESTED_WORKERS = ['mesherWasm', 'worldWorker']
 const HANDOVER_MESSAGE = 'inlinedWorkers'
 
 /** One per script and thread, however many workers run it. */
@@ -22,11 +22,8 @@ const scriptName = (workerName: string): string => workerName.replace(/^.*\//, '
 const inlinedText = (id: string): string | null | undefined => (typeof document === 'undefined' ? undefined : document.getElementById(id)?.textContent)
 
 const createBlob = (name: string): Blob => {
-  let code = inlinedText(`${name}-worker-code`)
-  // single file builds that inline only the legacy mesher: the meshers fall back to it (no wasm, no shader cubes)
-  if (!code && name.startsWith('mesher')) code = inlinedText('mesher-worker-code')
-  // any other worker (the light engine) fails on start, through the worker's error path, instead of running the mesher's code
-  code ||= `throw new Error(${JSON.stringify(`${name}.js is not inlined in this single file build`)})`
+  // a missing one fails on start, through the worker's error path
+  const code = inlinedText(`${name}-worker-code`) || `throw new Error(${JSON.stringify(`${name}.js is not inlined in this single file build`)})`
 
   // a blob worker cannot fetch the binary, so it gets it as a `data:` URL in a global (see `getWasmMesherBinaryUrl`)
   const wasm = inlinedText('mesher-wasm')
@@ -58,6 +55,9 @@ export const inlinedWorkerUrl = (workerName: string): string | undefined => {
   }
   return url
 }
+
+/** Starts a worker by the name of its script, wherever that is. */
+export const startWorker = (script: string): Worker => new Worker(inlinedWorkerUrl(script) ?? script)
 
 /** Page side: gives a render worker the scripts it will need. Nothing to do outside single file builds. */
 export const handInlinedWorkers = (worker: Pick<Worker, 'postMessage'>): void => {

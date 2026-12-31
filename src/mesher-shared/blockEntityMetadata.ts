@@ -1,5 +1,3 @@
-import { Vec3 } from 'vec3'
-
 export interface SignMeta {
   isWall: boolean
   isHanging: boolean
@@ -11,84 +9,43 @@ export interface HeadMeta {
 }
 export interface BannerMeta {
   isWall: boolean
+  /** The base colour comes from it. */
   blockName: string
   rotation: number
   blockLightNorm: number
   skyLightNorm: number
 }
 
-export interface BlockEntityMetadataTarget {
+/** By position, "x,y,z". */
+export interface BlockEntityMetadata {
   signs: Record<string, SignMeta>
   heads: Record<string, HeadMeta>
   banners: Record<string, BannerMeta>
 }
 
-export interface BlockEntityMetadataOptions {
-  disableBlockEntityTextures?: boolean
-}
+export type BlockEntity =
+  | { kind: 'signs'; meta: SignMeta }
+  | { kind: 'heads'; meta: HeadMeta }
+  | { kind: 'banners'; meta: Omit<BannerMeta, 'blockLightNorm' | 'skyLightNorm'> }
 
-type BlockLike = { name: string; getProperties(): any }
+type Properties = Readonly<Record<string, unknown>>
 
-type LightSampler = {
-  getChannelLightNorm(pos: Vec3): { block: number; sky: number }
-}
+const SIGN_FACING: Record<string, number> = { south: 0, west: 1, north: 2, east: 3 }
+const HEAD_FACING: Record<string, number> = { north: 0, east: 1, south: 2, west: 3 }
 
-export function collectBlockEntityMetadata(
-  block: BlockLike,
-  x: number,
-  y: number,
-  z: number,
-  target: BlockEntityMetadataTarget,
-  options: BlockEntityMetadataOptions,
-  world?: LightSampler
-): void {
-  if ((block.name.includes('_sign') || block.name === 'sign') && !options.disableBlockEntityTextures) {
-    const key = `${x},${y},${z}`
-    const props: any = block.getProperties()
-    const facingRotationMap = {
-      north: 2,
-      south: 0,
-      west: 1,
-      east: 3
-    }
-    const isWall = block.name.endsWith('wall_sign') || block.name.endsWith('wall_hanging_sign')
-    const isHanging = block.name.endsWith('hanging_sign')
-    target.signs[key] = {
-      isWall,
-      isHanging,
-      rotation: isWall ? facingRotationMap[props.facing] : +props.rotation
-    }
-  } else if (block.name === 'player_head' || block.name === 'player_wall_head') {
-    const key = `${x},${y},${z}`
-    const props: any = block.getProperties()
-    const facingRotationMap = {
-      north: 0,
-      south: 2,
-      west: 3,
-      east: 1
-    }
-    const isWall = block.name === 'player_wall_head'
-    target.heads[key] = {
-      isWall,
-      rotation: isWall ? facingRotationMap[props.facing] : +props.rotation
-    }
-  } else if (block.name.includes('_banner') && !options.disableBlockEntityTextures) {
-    const key = `${x},${y},${z}`
-    const props: any = block.getProperties()
-    const facingRotationMap = {
-      north: 2,
-      south: 0,
-      west: 1,
-      east: 3
-    }
-    const isWall = block.name.endsWith('_wall_banner')
-    const light = world?.getChannelLightNorm(new Vec3(x, y, z)) ?? { block: 0, sky: 1 }
-    target.banners[key] = {
-      isWall,
-      blockName: block.name, // Pass block name for base color extraction
-      rotation: isWall ? facingRotationMap[props.facing] : props.rotation === undefined ? 0 : +props.rotation,
-      blockLightNorm: light.block,
-      skyLightNorm: light.sky
-    }
+/** What the page has to know to draw the part of this block that is not in the geometry of the section. */
+export const blockEntityOf = (name: string, properties: Properties): BlockEntity | undefined => {
+  const rotation = (isWall: boolean, facings: Record<string, number>) => (isWall ? facings[String(properties.facing)]! : Number(properties.rotation ?? 0))
+  if (name === 'sign' || name.includes('_sign')) {
+    const isWall = name.endsWith('wall_sign') || name.endsWith('wall_hanging_sign')
+    return { kind: 'signs', meta: { isWall, isHanging: name.endsWith('hanging_sign'), rotation: rotation(isWall, SIGN_FACING) } }
+  }
+  if (name === 'player_head' || name === 'player_wall_head') {
+    const isWall = name === 'player_wall_head'
+    return { kind: 'heads', meta: { isWall, rotation: rotation(isWall, HEAD_FACING) } }
+  }
+  if (name.includes('_banner')) {
+    const isWall = name.endsWith('_wall_banner')
+    return { kind: 'banners', meta: { isWall, blockName: name, rotation: rotation(isWall, SIGN_FACING) } }
   }
 }

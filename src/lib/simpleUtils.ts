@@ -38,3 +38,5 @@ export function sectionPos(pos: { x: number; y: number; z: number }) {
   const z = Math.floor(pos.z / 16)
   return [x, y, z]
 }
+
+export const isWebWorker = typeof (globalThis as any).WorkerGlobalScope !== 'undefined' && globalThis instanceof (globalThis as any).WorkerGlobalScope

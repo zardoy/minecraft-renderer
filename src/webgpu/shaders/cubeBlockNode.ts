@@ -11,7 +11,7 @@
  *  - Geometry/UV tables are imported from `faceTables.ts` rather than duplicated as
  *    GLSL literals.
  *
- * Bit layout is shared with the WebGL path via WORD0..WORD3 from cubeBlockShader.ts —
+ * Bit layout is shared with the WebGL path via WORD0..WORD3 from shaderCubeFormat.ts —
  * the one thing that must never diverge.
  */
 
@@ -44,11 +44,11 @@ import {
   smoothstep
 } from 'three/tsl'
 
-import { WORD0, WORD1, WORD2, WORD3 } from '../../three/shaders/cubeBlockShader'
+import { WORD0, WORD1, WORD2, WORD3 } from '../../mesher-shared/shaderCubeFormat'
 import { FACE_BASE, FACE_DU, FACE_DV, FACE_NORMAL } from './faceTables'
 import { faceUvTsl } from './faceUvTsl'
 import { storageTyped, ivec2n, node } from './tslCompat'
-import { fogDistanceTsl } from './fogNode'
+import { createFogDirections, fogDistanceTsl } from './fogNode'
 import { colorGrade, cubeSkyLight, emissionAlpha, facingSun, leafSway, shadowCoord } from './blockEffectsNode'
 import type { BlockEffectsGPU } from '../blockEffectsGPU'
 import { DRAW_CHUNK_QUADS, VISIBLE_SENTINEL, listPlace } from '../cullCompute'
@@ -60,7 +60,7 @@ import { DEFAULT_LIGHTMAP_PARAMS, type BlockLightmapParams } from '../../lib/blo
 /** Uniforms mirrored from the GLSL material, exposed for the renderer to drive. */
 export type CubeBlockUniforms = ReturnType<typeof createCubeBlockUniforms>
 
-export function createCubeBlockUniforms() {
+export function createCubeBlockUniforms(fogDirections = createFogDirections()) {
   return {
     // Held as vec3 and converted with int() at use sites: TSL's typed-uniform overloads
     // don't cover ivec3, and section indices are exact in float32 at any renderable range.
@@ -76,7 +76,8 @@ export function createCubeBlockUniforms() {
     fogColor: uniform(new THREE.Color(0xff_ff_ff)),
     fogNear: uniform(1),
     fogFar: uniform(1000),
-    fogEnabled: uniform(0)
+    fogEnabled: uniform(0),
+    fogDirections
   }
 }
 
@@ -90,7 +91,7 @@ function selectVec3(table: readonly (readonly [number, number, number])[], idx: 
 }
 
 /** Mirrors `applyLightmap` in blockEntityLighting.ts / APPLY_LIGHTMAP_GLSL. */
-const applyLightmapTsl = (L: any, u: CubeBlockUniforms) => {
+export const applyLightmapTsl = (L: any, u: CubeBlockUniforms) => {
   const curved = L.div(float(4).sub(L.mul(3)))
   const shaped = mix(L, curved, u.lightCurve)
   const lifted = mix(u.minBrightness, float(1), shaped)
@@ -98,7 +99,7 @@ const applyLightmapTsl = (L: any, u: CubeBlockUniforms) => {
 }
 
 /** Mirrors `sideShadingFromFaceId`. */
-const sideShadingTsl = (faceId: any, theme: any, cardinal: any) => {
+export const sideShadingTsl = (faceId: any, theme: any, cardinal: any) => {
   const n = selectVec3(FACE_NORMAL, faceId)
   const hc = float(0.8).add(max(float(0), n.x.mul(0.66).add(n.y.mul(0.66)).add(n.z.mul(0.33))).mul(0.5))
   const nether = float(0.5).add(abs(n.x.mul(0.1).add(n.y.mul(0.4)).add(n.z.mul(0.3))))
@@ -272,7 +273,7 @@ export function createCubeBlockNodeMaterial(
       vShadowFacing.assign(vec2(facingSun(normal, fx.uniforms), length(relativePos.xz)))
     }
 
-    vFogDepth.assign(fogDistanceTsl(relativePos, u.fogNear))
+    vFogDepth.assign(fogDistanceTsl(relativePos, u.fogNear, u.fogDirections))
     if (opts.fade && vFade) {
       const columnCenter = sectionBase.add(u.originDelta).sub(u.cameraOriginFrac).xz.add(8)
       vFade.assign(vec4(facePos.add(blockLocal), opts.fade.visibility({ x: sX, y: sY, z: sZ }, columnCenter)))

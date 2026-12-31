@@ -1,5 +1,5 @@
 /**
- * Side effects every render worker needs before anything else runs: receives the `mcData` message (see `meshersSendMcDataAwait`) and
+ * Side effects every render worker needs before anything else runs: receives the `mcData` message (see `sendMcDataToRenderWorker`) and
  * confirms it, and in single file builds the scripts of the workers it starts itself. Imported first by the worker entry points.
  */
 import { augmentWorkerMcData } from '../lib/buildWorkerMcDataIndexes'

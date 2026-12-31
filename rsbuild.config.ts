@@ -39,7 +39,7 @@ export default defineConfig({
     writeToDisk: true,
     watchFiles: [
       {
-        paths: ['dist/mesher.js']
+        paths: ['dist/mesherWasm.js', 'dist/worldWorker.js']
       }
     ]
   },

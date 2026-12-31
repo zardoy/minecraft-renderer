@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { GlobalBlockBufferGPU, WORDS_PER_FACE, SECTION_META_STRIDE, RUN_COUNTS_OFFSET, FACE_DIRECTIONS, sortFacesByDirection } from '../globalBlockBufferGPU'
-import { WORD0 } from '../../three/shaders/cubeBlockShader'
+import { WORD0 } from '../../mesher-shared/shaderCubeFormat'
 import { createFakeGpu } from './fakeGpu'
 
 const gpu = createFakeGpu()

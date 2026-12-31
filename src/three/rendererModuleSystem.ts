@@ -1,4 +1,4 @@
-import type { WorldRendererThree } from './worldRendererThree'
+import type { WorldRendererThree } from '../webgl/worldRendererThree'
 import type { SkyMaterials } from './modules/skyMaterials'
 
 /** What the modules that run on both renderers read from the world renderer. */
@@ -23,6 +23,8 @@ export type ModuleHost = Pick<
 > & {
   /** Stars and clouds have their own shaders; without this they use the WebGL ones. */
   skyMaterials?: SkyMaterials
+  /** How much farther away and larger than in vanilla sun and moon are: looks the same, but terrain behind 100 blocks hides them too. */
+  skyBodyScale?: number
 }
 
 /**
@@ -55,8 +57,6 @@ export interface RendererModuleManifest<Host = WorldRendererThree> {
   cannotBeDisabled?: boolean
   slowSystemAutoDisable?: boolean
   userSettingsSchema?: Record<string, any>
-
-  requiresHeightmap?: boolean
 }
 
 export interface RegisteredModule {
@@ -135,10 +135,6 @@ export class RendererModules<Host extends { worldRendererConfig: { moduleStates:
 
   updateMoonPhase(phase: number): void {
     for (const { controller } of Object.values(this.modules)) controller.updateMoonPhase?.(phase)
-  }
-
-  get requiresHeightmap(): boolean {
-    return Object.values(this.modules).some(m => m.enabled && m.manifest.requiresHeightmap)
   }
 
   dispose(): void {

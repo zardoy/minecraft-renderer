@@ -1,15 +1,17 @@
 import { describe, expect, it, vi } from 'vitest'
 import { WorldView } from './worldView'
 
-const column = () => ({ toJson: () => '{}', minY: 0, worldHeight: 256 })
+vi.mock('../world-mesher/packColumn', () => ({ packColumn: () => new Uint32Array(1) }))
+
+const column = () => ({ minY: 0, worldHeight: 256 })
 function setup(getColumnAt = vi.fn(async () => column())) {
   const view = new WorldView({ getColumnAt, setBlockStateId: vi.fn() }, 4)
   view.loadedChunks = { '0,0': true, '16,0': true }
   return { view, getColumnAt }
 }
 
-describe('geometry-only column reload', () => {
-  it('retains membership and requests light preservation', async () => {
+describe('WorldView.reloadColumnGeometry', () => {
+  it('takes every column off the screen and sends it again', async () => {
     const { view } = setup()
     const unload = vi.fn()
     const load = vi.fn()
@@ -18,8 +20,8 @@ describe('geometry-only column reload', () => {
     await view.reloadColumnGeometry()
     expect(view.loadedChunks).toEqual({ '0,0': true, '16,0': true })
     expect(unload.mock.calls.map(([data]) => data)).toEqual([
-      { x: 0, z: 0, preserveClientLight: true },
-      { x: 16, z: 0, preserveClientLight: true }
+      { x: 0, z: 0 },
+      { x: 16, z: 0 }
     ])
     expect(load).toHaveBeenCalledTimes(2)
   })
@@ -43,7 +45,7 @@ describe('geometry-only column reload', () => {
   })
 
   it('cleans up failed columns and continues loading the rest', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
       const get = vi.fn().mockRejectedValueOnce(new Error('fetch failed')).mockResolvedValue(column())
       const { view } = setup(get)
@@ -52,9 +54,9 @@ describe('geometry-only column reload', () => {
       await view.reloadColumnGeometry()
       expect(view.loadedChunks).toEqual({ '16,0': true })
       expect(load).toHaveBeenCalledTimes(1)
-      expect(warn).toHaveBeenCalledOnce()
+      expect(error).toHaveBeenCalledOnce()
     } finally {
-      warn.mockRestore()
+      error.mockRestore()
     }
   })
 

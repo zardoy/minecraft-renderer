@@ -72,7 +72,7 @@ export type WorldPassOptions = {
 /** The compute nodes of one cull: one dispatch over all sections, two for a sorted pass with `bucketStarts` between them. */
 type CullStep = { culls: THREE.ComputeNode[]; finalize: THREE.ComputeNode }
 
-const setWorkgroups = (node: THREE.ComputeNode, count: number): void => {
+export const setWorkgroups = (node: THREE.ComputeNode, count: number): void => {
   const size = (node as any).dispatchSize as number[] | null
   if (size) size[0] = count
   else (node as any).dispatchSize = [count, 1, 1]

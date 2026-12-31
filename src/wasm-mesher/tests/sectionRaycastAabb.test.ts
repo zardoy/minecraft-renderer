@@ -1,7 +1,7 @@
 import { test, expect } from 'vitest'
 import { computeShaderSectionRaycastAabb, raycastAabb } from '../../three/sectionRaycastAabb'
-import { SHADER_CUBES_WORDS_PER_FACE } from '../bridge/shaderCubeBridge'
-import { WORD0 } from '../../three/shaders/cubeBlockShader'
+import { SHADER_CUBES_WORDS_PER_FACE } from '../../mesher-shared/shaderCubeFormat'
+import { WORD0 } from '../../mesher-shared/shaderCubeFormat'
 
 test('raycastAabb: respects maxDist', () => {
   expect(raycastAabb(0, 0, 0, 1, 0, 0, 100, 0, 0, 108, 0, 8, 10)).toBeUndefined()

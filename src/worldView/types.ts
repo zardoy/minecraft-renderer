@@ -3,6 +3,7 @@
  */
 
 import { Vec3 } from 'vec3'
+import type { LandChunks } from '../world-mesher/messages'
 
 /** Chunk position key format: "x,z" e.g. "16,16" */
 export type ChunkPosKey = string
@@ -26,94 +27,15 @@ export interface BlockUpdateData {
 export interface LoadChunkData {
   x: number
   z: number
-  chunk: string
-  blockEntities: any
+  /** The whole chunk with its light, see `packColumn`. */
+  chunk: Uint32Array
   worldConfig: WorldSizeParams
-  isLightUpdate: boolean
 }
 
 /** Chunk unload event data */
 export interface UnloadChunkData {
   x: number
   z: number
-  preserveClientLight?: boolean
-}
-
-/**
- * Raw `map_chunk` packet payload forwarded to the WASM mesher worker.
- * Stage 3 of issue-15-wasm — lets the worker call `parseMapChunkV18Plus`
- * directly on the bytes mineflayer received, bypassing the JS hot loop
- * `convertChunkToWasm` for protocol >= 757 (1.18+).
- */
-export interface RawMapChunkData {
-  x: number
-  z: number
-  rawPacket: Uint8Array
-  protocol: number
-  numSections: number
-}
-
-/**
- * Pre-parsed `map_chunk` payload for protocol 756 (1.17/1.17.1).
- * The 1.17 wire format is split across two packets (`map_chunk` for
- * blocks/biomes/heightmaps and `update_light` for lighting), so we feed the
- * WASM parser only the section bytes plus the bit-mask. Mineflayer already
- * does the cheap top-level parsing for us; we just hand the
- * already-extracted `chunkData` and `bitMap` to the worker.
- */
-export interface ParsedMapChunkV17Data {
-  x: number
-  z: number
-  protocol: number
-  numSections: number
-  maxBitsPerBlock: number
-  chunkData: Uint8Array
-  /** Section bit mask flattened as [lo0, hi0, lo1, hi1, ...] u32 pairs. */
-  bitMapLoHi: Uint32Array
-  /** Optional flat biomes (1024 entries, 4×4×4 cells per column). */
-  biomes?: Int32Array
-}
-
-/**
- * Raw `update_light` payload for protocol 755/756 (1.17/1.17.1). The
- * worker decodes (chunkX, chunkZ) out of the varints in `rawPacket` via
- * `parseUpdateLightV17` — JS doesn't peek at coords, so the packet bytes
- * are forwarded verbatim (with the leading packet-id varint included).
- */
-export interface UpdateLightV17Data {
-  protocol: number
-  numSections: number
-  rawPacket: Uint8Array
-}
-
-/**
- * Pre-parsed `map_chunk` payload for the 1.16.x family (protocols
- * 735, 736, 751, 753, 754). Wire format for chunk sections is identical
- * to 1.17, so the worker reuses `parseChunkSectionsV16V17`. The bit mask
- * is a single varint in 1.16 (only 16 sections), forwarded as a plain
- * number; the worker widens it to a [lo,hi] u32 pair.
- */
-export interface ParsedMapChunkV16Data {
-  x: number
-  z: number
-  protocol: number
-  chunkData: Uint8Array
-  bitMap: number
-  /** Flat 1024-entry biome cells (4×4×4 per column). */
-  biomes: Int32Array
-}
-
-/**
- * Raw `update_light` payload for the 1.16.x family. Same wire format as
- * 1.17, so the worker calls `parseUpdateLightV17` on the bytes; the
- * result lands in a separate v16 light cache to keep the two protocol
- * families isolated.
- */
-export interface UpdateLightV16Data {
-  x: number
-  z: number
-  protocol: number
-  rawPacket: Uint8Array
 }
 
 /** Biome update event data */
@@ -121,18 +43,21 @@ export interface BiomeUpdateData {
   biome: any
 }
 
-/**
- * Discriminated union forwarded to the WASM mesher workers via the
- * `feedChunkPacket` backend method. `kind` matches the worker message
- * `type` so the backend method can forward the payload verbatim to
- * `worker.postMessage`.
- */
-export type FeedChunkPacketPayload =
-  | ({ kind: 'setRawMapChunk' } & RawMapChunkData)
-  | ({ kind: 'setParsedMapChunkV17' } & ParsedMapChunkV17Data)
-  | ({ kind: 'setUpdateLightV17' } & UpdateLightV17Data)
-  | ({ kind: 'setParsedMapChunkV16' } & ParsedMapChunkV16Data)
-  | ({ kind: 'setUpdateLightV16' } & UpdateLightV16Data)
+/** Answer to the request `generateLand`. */
+export interface GeneratedLandData {
+  /** Number of chunks that were asked for. */
+  requested: number
+  /** Missing: this world has no generator that could tell. The arrays move over to the renderer. */
+  land?: LandChunks
+}
+
+/** What a renderer asks its world view for. One in a worker posts it to the page. */
+export type WorldViewRequest =
+  | { type: 'reloadLoadedChunks' }
+  /** Answered with a `blockEntities` event. */
+  | { type: 'blockEntities'; positions: string[] }
+  /** What chunks (cx, cz, cx, ...) look like from far away that were never loaded. Every request gets a `generatedLand` event. */
+  | { type: 'generateLand'; chunks: Int32Array }
 
 /**
  * WorldView events emitted to the renderer.
@@ -147,11 +72,12 @@ export type WorldViewEvents = {
   /** 0 = full moon … 7 (vanilla order). Hosts should re-emit on day change (`bot.time.moonPhase`). */
   moonPhase: (phase: number) => void
   renderDistance: (viewDistance: number) => void
-  blockEntities: (data: Record<string, any> | { blockEntities: Record<string, any> }) => void
+  /** Data (NBT) of signs, heads and banners by "x,y,z", `undefined` for none: asked for, or because it changed. */
+  blockEntities: (data: Record<string, unknown>) => void
   markAsLoaded: (data: ChunkPos) => void
   unloadChunk: (data: UnloadChunkData) => void
+  generatedLand: (data: GeneratedLandData) => void
   loadChunk: (data: LoadChunkData) => void
-  updateLight: (data: { pos: Vec3 }) => void
   onWorldSwitch: () => void
   end: () => void
   biomeUpdate: (data: BiomeUpdateData) => void

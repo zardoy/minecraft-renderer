@@ -15,10 +15,9 @@ export const defaultWorldRendererConfig = {
 
   // Debug settings
   showChunkBorders: false,
-  /** Per-section meshing trace and remesh counters from the first mesh on (`getSectionsDebugState`); costs a checksum per mesh. */
-  debugSectionTrace: false,
+  /** Keeps a checksum of the mesh every section shows (`getSectionsDebugState`), to find sections that show something old. */
+  debugMeshSignatures: false,
   enableDebugOverlay: false,
-  debugWasmPerf: false,
   debugModelVariant: undefined as undefined | number[],
   /** new sections appear with edges first, then fill in (instead of the plain fade) */
   futuristicReveal: false,
@@ -32,13 +31,18 @@ export const defaultWorldRendererConfig = {
    * is the same; `auto` does it while that saves more than it costs. Off by default until it is tested in Safari and on phones.
    */
   depthCulling: 'off' as 'auto' | 'on' | 'off',
+  /**
+   * WebGPU: chunks up to which land beyond the render distance is drawn as coloured columns (at most 62), 0 = off. Needs a source of
+   * that land, see `FarLandLayer`; not in the Nether.
+   */
+  farLandDistance: 32,
 
   // Performance settings
-  wasmMesher: true,
   /** Render full 1×1 cubes through the instanced shader path (requires WebGL2). */
   shaderCubeBlocks: false,
   /** 0=off, 1=holes red, 2=tileIndex, 3=faceId colors, 4=atlas alpha */
   shaderCubeDebugMode: 0,
+  /** Workers that turn sections into geometry. One more has the world and its light and gives them their work. */
   mesherWorkers: 1,
   /**
    * Animated block textures (water, lava, fire, portals...). `basic` switches frames,
@@ -47,35 +51,17 @@ export const defaultWorldRendererConfig = {
   animatedTextures: 'smooth' as 'off' | 'basic' | 'smooth',
   /** Smaller versions of block textures for far blocks, against flicker: 0 = off, 4 = down to one colour per block (WebGPU only). */
   mipmapLevels: 4,
-  addChunksBatchWaitTime: 200,
-  _experimentalSmoothChunkLoading: true,
-  _renderByChunks: false,
   autoLowerRenderDistance: false,
-  /** Disable WASM mesher worker-side conversion cache (memory hotfix for
-   * iOS Safari and other low-RAM environments). Trades performance for
-   * lower per-worker RAM. */
-  disableMesherConversionCache: false,
-  /** Whether to dedicate the last worker exclusively to block-update
-   * remeshing (change worker). When true, initial chunk meshing is
-   * distributed only across workers[0 .. n-2]. */
-  dedicatedChangeWorker: false,
   /**
-   * Client light: a dedicated WASM worker computes block and sky light in the browser (Minecraft 1.17+; older versions keep the
-   * server's light). Follows the `clientLighting` option, `?clientLight=0|1` in the page URL overrides it.
+   * Client light: the world worker computes block and sky light in the browser (Minecraft 1.17+; older versions keep the server's light).
+   * Follows the `clientLighting` option, `?clientLight=0|1` in the page URL overrides it.
    */
   enableClientLight: true,
   /**
-   * Trust the light a column arrives with (server light) and give it to client light as-is, like the vanilla client: new columns are then
-   * not relit (no recompute, no publication waves, no remesh); client light only works on edits. 1.18+ only (older versions send light
-   * in update_light packets). On by default for performance. Known gap: the singleplayer generator's light is fake (block light 15
-   * everywhere), so singleplayer looks fullbright with this on until the generator computes real light.
+   * Take the light a chunk arrives with as it is, like the vanilla client: only chunks that come without light and changed blocks are
+   * calculated. Off: the light of every chunk is calculated here.
    */
   trustColumnLight: true,
-  /**
-   * The mesher answers `unchanged` (no arrays) when a remesh comes out identical to the mesh the section shows, so the renderer skips the
-   * transfer, the buffer rebuild and the GPU upload. About 45% of remeshes while walking are identical. Off = every remesh is sent in full.
-   */
-  mesherUnchangedReplies: true,
 
   // Rendering engine settings
   /** Face shading: vanilla Minecraft vs higher-contrast client look */
@@ -191,6 +177,7 @@ export const getDefaultRendererState = (): {
         intersectMedia: null
       },
       renderer: '...',
+      graphicsLost: '',
       preventEscapeMenu: false,
       inVrSession: false
     }),

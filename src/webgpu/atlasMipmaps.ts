@@ -66,7 +66,7 @@ function hasHoles(data: Uint8Array, width: number, tx: number, ty: number): bool
   return false
 }
 
-const readPixels = (image: ImageBitmap): Pixels | undefined => {
+export const readPixels = (image: ImageBitmap): Pixels | undefined => {
   const context = new OffscreenCanvas(image.width, image.height).getContext('2d', { willReadFrequently: true })
   if (!context) return undefined
   context.drawImage(image, 0, 0)

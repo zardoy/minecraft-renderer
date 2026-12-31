@@ -4,21 +4,23 @@ import { blockEntityBrightness, DEFAULT_LIGHTMAP_PARAMS } from '../../lib/blockE
 import { EntityLightController, entityProbeBlock, resolveEntityLightOverride } from './entityLightController'
 
 const nightSky = 4 / 15
+/** Block light in the low half, sky light in the high half. */
+const [DARK, OUTSIDE, BRIGHT] = [0x00, 0xf0, 0xff]
+/** What no light looks like: everything is drawn 2 levels brighter. */
+const inTheDark = blockEntityBrightness(2 / 15, 2 / 15, 1)
 
 function makeController(
-  getLight: (x: number, y: number, z: number) => { block: number; sky: number } = () => ({ block: 0, sky: 1 }),
+  getLight: (x: number, y: number, z: number) => number | undefined = () => OUTSIDE,
   extras: Partial<ConstructorParameters<typeof EntityLightController>[0]> = {}
 ) {
   let skyLevel = 1
   let lightingEnabled = true
-  let globalRevision = 1
-  const columnRevisions = new Map<string, number>([['0,0', 1]])
+  let [revision, revisionFarAway] = [1, 1]
   const controller = new EntityLightController({
     getLight,
     getSkyLevel: () => skyLevel,
     getLightmapParams: () => DEFAULT_LIGHTMAP_PARAMS,
-    getColumnRevision: (cx, cz) => columnRevisions.get(`${cx},${cz}`),
-    getGlobalRevision: () => globalRevision,
+    getLightRevision: x => (x < 16 ? revision : revisionFarAway),
     lightingEnabled: () => lightingEnabled,
     ...extras
   })
@@ -31,11 +33,11 @@ function makeController(
     setLightingEnabled: (value: boolean) => {
       lightingEnabled = value
     },
-    bumpColumn: () => {
-      columnRevisions.set('0,0', (columnRevisions.get('0,0') ?? 0) + 1)
+    lightChanged: () => {
+      revision++
     },
-    bumpFarColumn: () => {
-      columnRevisions.set('16,0', (columnRevisions.get('16,0') ?? 0) + 1)
+    lightChangedFarAway: () => {
+      revisionFarAway++
     }
   }
 }
@@ -57,7 +59,7 @@ describe('resolveEntityLightOverride', () => {
 
 describe('EntityLightController', () => {
   it('multiplies immutable base tint and is idempotent', () => {
-    const { controller } = makeController(() => ({ block: 0, sky: 1 }))
+    const { controller } = makeController(() => OUTSIDE)
     const material = new THREE.MeshLambertMaterial({ color: 0xb5_6d_51 })
     const mesh = new THREE.Mesh(new THREE.BoxGeometry(), material)
     const root = new THREE.Group()
@@ -65,7 +67,7 @@ describe('EntityLightController', () => {
     const base = material.color.clone()
     controller.register(root, { eyeHeight: 1.62 })
     controller.update(root, { x: 8, y: 64, z: 8 })
-    const brightness = blockEntityBrightness(0, 1, 1)
+    const brightness = blockEntityBrightness(2 / 15, 1, 1)
     expect(material.color.r).toBeCloseTo(base.r * brightness, 5)
     expect(material.color.g).toBeCloseTo(base.g * brightness, 5)
     expect(material.color.b).toBeCloseTo(base.b * brightness, 5)
@@ -75,7 +77,7 @@ describe('EntityLightController', () => {
 
   it('clones a shared material and leaves the original fullbright', () => {
     const shared = new THREE.MeshBasicMaterial({ color: 0xff_00_00 })
-    const { controller } = makeController(() => ({ block: 0, sky: 0 }))
+    const { controller } = makeController(() => DARK)
     const mesh = new THREE.Mesh(new THREE.BoxGeometry(), shared)
     const root = new THREE.Group()
     root.add(mesh)
@@ -83,12 +85,12 @@ describe('EntityLightController', () => {
     controller.update(root, { x: 1, y: 64, z: 1 })
     expect(shared.color.getHex()).toBe(0xff_00_00)
     expect(mesh.material).not.toBe(shared)
-    const brightness = blockEntityBrightness(0, 0, 1)
+    const brightness = inTheDark
     expect((mesh.material as THREE.MeshBasicMaterial).color.r).toBeCloseTo(1 * brightness, 5)
   })
 
   it('keeps two roots independent and skips debug helpers', () => {
-    let sample = { block: 1, sky: 1 }
+    let sample: number | undefined = BRIGHT
     const { controller } = makeController(() => sample)
     const brightMat = new THREE.MeshBasicMaterial({ color: 0xff_ff_ff })
     const darkMat = new THREE.MeshBasicMaterial({ color: 0xff_ff_ff })
@@ -103,15 +105,15 @@ describe('EntityLightController', () => {
     controller.register(bright, { eyeHeight: 0 })
     controller.register(dark, { eyeHeight: 0 })
     controller.update(bright, { x: 1, y: 64, z: 1 })
-    sample = { block: 0, sky: 0 }
+    sample = DARK
     controller.update(dark, { x: 20, y: 64, z: 20 })
     expect(brightMat.color.r).toBeCloseTo(1, 5)
-    expect(darkMat.color.r).toBeCloseTo(blockEntityBrightness(0, 0, 1), 5)
+    expect(darkMat.color.r).toBeCloseTo(inTheDark, 5)
     expect(debugMat.color.getHex()).toBe(0x00_ff_00)
   })
 
   it('updates existing entities across entity/world lighting toggles without tint accumulation', () => {
-    const { controller, setLightingEnabled } = makeController(() => ({ block: 0, sky: 0 }))
+    const { controller, setLightingEnabled } = makeController(() => DARK)
     const material = new THREE.MeshBasicMaterial({ color: 0xb5_6d_51 })
     const base = material.color.clone()
     const root = new THREE.Group()
@@ -126,7 +128,7 @@ describe('EntityLightController', () => {
 
     setLightingEnabled(true)
     controller.update(root, { x: 8, y: 64, z: 8 })
-    const dim = blockEntityBrightness(0, 0, 1)
+    const dim = inTheDark
     expect(material.color.r).toBeCloseTo(base.r * dim, 5)
     expect(material.color.g).toBeCloseTo(base.g * dim, 5)
     expect(material.color.b).toBeCloseTo(base.b * dim, 5)
@@ -139,60 +141,95 @@ describe('EntityLightController', () => {
   })
 
   it('refreshes on sky change and stays fullbright when lighting is disabled', () => {
-    const { controller, setSkyLevel, setLightingEnabled } = makeController(() => ({ block: 0, sky: 1 }))
+    const { controller, setSkyLevel, setLightingEnabled } = makeController(() => OUTSIDE)
     const material = new THREE.MeshBasicMaterial({ color: 0xff_ff_ff })
     const root = new THREE.Group()
     root.add(new THREE.Mesh(new THREE.BoxGeometry(), material))
     controller.register(root, { eyeHeight: 0 })
     controller.update(root, { x: 8, y: 64, z: 8 })
     setSkyLevel(nightSky)
-    expect(material.color.r).toBeCloseTo(blockEntityBrightness(0, 1, nightSky), 5)
+    expect(material.color.r).toBeCloseTo(blockEntityBrightness(2 / 15, 1, nightSky), 5)
     setLightingEnabled(false)
     controller.update(root, { x: 8, y: 64, z: 8 })
     expect(material.color.r).toBeCloseTo(1, 5)
   })
 
-  it('resamples a stationary root when the column revision changes', () => {
-    let sample = { block: 1, sky: 1 }
-    const { controller, bumpColumn } = makeController(() => sample)
+  it('resamples a stationary root when the light around it changes', () => {
+    let sample: number | undefined = BRIGHT
+    const { controller, lightChanged } = makeController(() => sample)
     const material = new THREE.MeshBasicMaterial({ color: 0xff_ff_ff })
     const root = new THREE.Group()
     root.add(new THREE.Mesh(new THREE.BoxGeometry(), material))
     controller.register(root, { eyeHeight: 0 })
     controller.update(root, { x: 8, y: 64, z: 8 })
     expect(material.color.r).toBeCloseTo(1, 5)
-    sample = { block: 0, sky: 0 }
+    sample = DARK
     controller.update(root, { x: 8, y: 64, z: 8 })
     expect(material.color.r).toBeCloseTo(1, 5)
-    bumpColumn()
+    lightChanged()
     controller.update(root, { x: 8, y: 64, z: 8 })
-    expect(material.color.r).toBeCloseTo(blockEntityBrightness(0, 0, 1), 5)
+    expect(material.color.r).toBeCloseTo(inTheDark, 5)
   })
 
-  it('does not resample when only a distant column revision changes', () => {
-    let sample = { block: 1, sky: 1 }
-    const { controller, bumpFarColumn } = makeController(() => sample)
+  it('does not resample when the light changes somewhere else', () => {
+    let sample: number | undefined = BRIGHT
+    const { controller, lightChangedFarAway } = makeController(() => sample)
     const material = new THREE.MeshBasicMaterial({ color: 0xff_ff_ff })
     const root = new THREE.Group()
     root.add(new THREE.Mesh(new THREE.BoxGeometry(), material))
     controller.register(root, { eyeHeight: 0 })
     controller.update(root, { x: 8, y: 64, z: 8 })
     expect(material.color.r).toBeCloseTo(1, 5)
-    sample = { block: 0, sky: 0 }
-    bumpFarColumn()
+    sample = DARK
+    lightChangedFarAway()
     controller.update(root, { x: 8, y: 64, z: 8 })
     expect(material.color.r).toBeCloseTo(1, 5)
+  })
+
+  it.each([
+    [0x07, 9 / 15],
+    [0x70, 9 / 15],
+    [0x94, 11 / 15],
+    [0x49, 11 / 15],
+    [0xe0, 1]
+  ])('is as bright as the blocks around it, light %i', (light, brightest) => {
+    const { controller } = makeController(() => light)
+    const material = new THREE.MeshBasicMaterial({ color: 0xff_ff_ff })
+    const root = new THREE.Group()
+    root.add(new THREE.Mesh(new THREE.BoxGeometry(), material))
+    controller.register(root, { eyeHeight: 0 })
+    controller.update(root, { x: 8, y: 64, z: 8 })
+    expect(material.color.r).toBeCloseTo(blockEntityBrightness(0, brightest, 1), 5)
+  })
+
+  it('stays as it is where the light is not known yet, and starts as bright as outside', () => {
+    let light: number | undefined
+    const { controller, lightChanged } = makeController(() => light)
+    const material = new THREE.MeshBasicMaterial({ color: 0xff_ff_ff })
+    const root = new THREE.Group()
+    root.add(new THREE.Mesh(new THREE.BoxGeometry(), material))
+    controller.register(root, { eyeHeight: 0 })
+    const brightnessAt = (x: number) => {
+      controller.update(root, { x, y: 64, z: 8 })
+      return material.color.r
+    }
+    expect(brightnessAt(8)).toBeCloseTo(1, 5)
+    light = DARK
+    lightChanged()
+    expect(brightnessAt(8)).toBeCloseTo(inTheDark, 5)
+    light = undefined
+    expect(brightnessAt(9)).toBeCloseTo(inTheDark, 5)
   })
 
   it('adopts an authored material retint after invalidation', () => {
-    const { controller } = makeController(() => ({ block: 0, sky: 0 }))
+    const { controller } = makeController(() => DARK)
     const material = new THREE.MeshBasicMaterial({ color: 0xb5_6d_51 })
     const mesh = new THREE.Mesh(new THREE.BoxGeometry(), material)
     const root = new THREE.Group()
     root.add(mesh)
     controller.register(root, { eyeHeight: 0 })
     controller.update(root, { x: 8, y: 64, z: 8 })
-    const brightness = blockEntityBrightness(0, 0, 1)
+    const brightness = inTheDark
     const brown = new THREE.Color(0xb5_6d_51)
     expect(material.color.r).toBeCloseTo(brown.r * brightness, 5)
     material.color.setHex(0x00_ff_00)
@@ -204,7 +241,7 @@ describe('EntityLightController', () => {
   })
 
   it('keeps glow item frames fullbright and recovers after a damage flash', () => {
-    const { controller } = makeController(() => ({ block: 0, sky: 0 }))
+    const { controller } = makeController(() => DARK)
     const material = new THREE.MeshBasicMaterial({ color: 0xaa_aa_aa })
     const baseR = material.color.r
     const mesh = new THREE.Mesh(new THREE.BoxGeometry(), material)
@@ -227,7 +264,7 @@ describe('EntityLightController', () => {
   })
 
   it('unregisters so later updates do not keep mutating materials', () => {
-    const { controller } = makeController(() => ({ block: 0, sky: 0 }))
+    const { controller } = makeController(() => DARK)
     const material = new THREE.MeshBasicMaterial({ color: 0xff_ff_ff })
     const root = new THREE.Group()
     root.add(new THREE.Mesh(new THREE.BoxGeometry(), material))

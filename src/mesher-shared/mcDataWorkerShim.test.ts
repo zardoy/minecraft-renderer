@@ -9,7 +9,7 @@ const loadShim = () => {
   return require('./mcDataWorkerShim.cjs') as (version: string) => any
 }
 
-/** What `meshersSendMcData` sends to the workers */
+/** What `mcDataForWorkers` makes to the workers */
 const supplyFor = (version: string) => {
   const full = MinecraftData(version)
   return {

@@ -64,8 +64,9 @@ export abstract class SectionFadeTimes {
     this.timeChanged(index)
   }
 
-  /** The section became visible without a fade (a block change gave it its first mesh): drawn fully, a remesh keeps it that way. */
+  /** The section is visible without a fade (a block change gave it its first mesh). One that is shown already goes on as it is, fading or not. */
   sectionShownWithoutFade(sectionKey: string): void {
+    if (this.shown.has(sectionKey)) return
     this.shown.add(sectionKey)
     const index = this.componentIndex(sectionKey)
     if (index === undefined || this.data[index] === 0) return

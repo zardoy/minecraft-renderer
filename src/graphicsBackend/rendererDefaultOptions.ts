@@ -42,8 +42,6 @@ export type RendererOptionMeta = {
   requiresChunksReload?: boolean
 }
 
-export type RendererMesherPipeline = 'wasm' | 'legacy-js'
-
 export type RendererShaderCubeDebugMode = 'off' | 'holes' | 'texIndex' | 'faces' | 'atlasAlpha'
 
 const SHADER_CUBE_DEBUG_MODE_TO_VALUE: Record<RendererShaderCubeDebugMode, number> = {
@@ -93,10 +91,11 @@ export const RENDERER_DEFAULT_OPTIONS = {
   rendererFuturisticReveal: false as boolean,
   /** vanilla Chunk Fade: new chunks dissolve in (ms, 0 = off) */
   chunkFadeMs: 750,
+  /** WebGPU: land beyond the render distance, up to this many chunks (0 = off) */
+  farLandDistance: 32,
   rendererSmartCull: true as boolean,
   rendererPerfDebugOverlay: false as boolean,
   disableBlockEntityTextures: false as boolean,
-  rendererMesher: 'wasm' as RendererMesherPipeline,
   rendererShaderCubeDebugMode: 'off' as RendererShaderCubeDebugMode,
   showChunkBorders: false as boolean,
   renderEntities: true as boolean,
@@ -238,13 +237,8 @@ export function migrateRendererOptions(saved: Record<string, unknown>): void {
     saved.gpuPreference = 'high-performance'
     delete saved.highPerformanceGpu
   }
-  if (saved.rendererMesher !== 'wasm' && saved.rendererMesher !== 'legacy-js') {
-    if (typeof saved.rendererWasmMesher === 'boolean') {
-      saved.rendererMesher = saved.rendererWasmMesher ? 'wasm' : 'legacy-js'
-    } else if (typeof saved.wasmExperimentalMesher === 'boolean') {
-      saved.rendererMesher = saved.wasmExperimentalMesher ? 'wasm' : 'legacy-js'
-    }
-  }
+  // there is only one mesher now
+  delete saved.rendererMesher
   delete saved.wasmExperimentalMesher
   delete saved.rendererWasmMesher
   delete saved.rendererShaderCubeBlocks
@@ -322,8 +316,7 @@ export const RENDERER_OPTIONS_META: Partial<Record<RendererDefaultOptionKey, Ren
   rendererWorldPerformance: {
     text: 'World performance',
     tooltip:
-      'World meshers: background workers that build chunk geometry (Low Energy 1, Normal 2, Maximum up to 8). More meshers load chunks faster, but cause more FPS drops when big chunks arrive. Recreates the workers and reloads chunks.',
-    requiresChunksReload: true,
+      'World meshers: background workers that build chunk geometry (Low Energy 1, Normal 2, Maximum up to 8). More meshers load chunks faster, but cause more FPS drops when big chunks arrive.',
     possibleValues: [
       ['low-energy', 'Low Energy'],
       ['normal', 'Normal'],
@@ -440,6 +433,14 @@ export const RENDERER_OPTIONS_META: Partial<Record<RendererDefaultOptionKey, Ren
     max: 2000,
     unit: ' ms'
   },
+  farLandDistance: {
+    text: 'Far land',
+    tooltip:
+      'Draws simple land beyond the render distance, up to this many chunks away. 0 is off. In singleplayer all of it is there at once, on servers the places you have been to. WebGPU only, not in the Nether.',
+    min: 0,
+    max: 62,
+    unit: ' chunks'
+  },
   rendererSmartCull: {
     text: 'Smart Cull',
     tooltip: 'Skip drawing blocks and entities in sections the camera cannot see into. Big GPU saving underground and in dense worlds.'
@@ -450,16 +451,6 @@ export const RENDERER_OPTIONS_META: Partial<Record<RendererDefaultOptionKey, Ren
   disableBlockEntityTextures: {
     text: 'Disable block entity textures',
     tooltip: 'Skips signs, banners, heads, maps, etc.'
-  },
-  rendererMesher: {
-    possibleValues: [
-      ['wasm', 'WASM'],
-      ['legacy-js', 'Legacy JS']
-    ],
-    text: 'Mesher pipeline',
-    tooltip:
-      'Browser technology for processing world geometry before render. WASM is the fastest; if you see a dead tab icon, reloads, or other errors, switch to Legacy JS.',
-    requiresChunksReload: true
   },
   rendererShaderCubeDebugMode: {
     text: 'Shader cube debug',
@@ -599,6 +590,7 @@ export const RENDERER_RENDER_GUI_SECTIONS: ReadonlyArray<{
       'cloudsRendering',
       'wavingGrass',
       'chunkFadeMs',
+      'farLandDistance',
       'animatedTextures',
       'mipmapLevels',
       'sunShadows',
@@ -649,10 +641,6 @@ export const RENDERER_RENDER_GUI_SECTIONS: ReadonlyArray<{
       'menuBackgroundV2CameraSpeed',
       'menuBackgroundV2BlockSpeed'
     ]
-  },
-  {
-    title: 'Mesher',
-    keys: ['rendererMesher']
   },
   {
     title: 'Renderer debug',

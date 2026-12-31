@@ -4,12 +4,10 @@ import path from 'node:path'
 
 /** Worker-related basenames inside `minecraft-renderer`/`dist`; skipped if missing. */
 export const MESHER_DIST_FILES = [
-  'mesher.js',
-  'mesher.js.map',
   'mesherWasm.js',
   'mesherWasm.js.map',
-  'lightOwnerWorker.js',
-  'lightOwnerWorker.js.map',
+  'worldWorker.js',
+  'worldWorker.js.map',
   // the WebGPU renderer in a worker (`createGraphicsBackendWebGPUOffThread`)
   'webgpuWorker.js',
   'webgpuWorker.js.map'

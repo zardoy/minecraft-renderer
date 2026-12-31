@@ -1,34 +1,19 @@
-import { describe, expect, it } from 'vitest'
-import { Vec3 } from 'vec3'
-import { collectBlockEntityMetadata } from './blockEntityMetadata'
+import { expect, it } from 'vitest'
+import { blockEntityOf } from './blockEntityMetadata'
 
-describe('collectBlockEntityMetadata', () => {
-  it('stores channel light norms on banner metadata', () => {
-    const target = { signs: {}, heads: {}, banners: {} }
-    const block = {
-      name: 'pink_banner',
-      getProperties: () => ({ rotation: 0 })
-    }
-    collectBlockEntityMetadata(
-      block,
-      1,
-      2,
-      3,
-      target,
-      {},
-      {
-        getChannelLightNorm: (pos: Vec3) => {
-          expect(pos).toBeInstanceOf(Vec3)
-          return { block: 0.4, sky: 0.8 }
-        }
-      }
-    )
-    expect(target.banners['1,2,3']).toEqual({
-      isWall: false,
-      blockName: 'pink_banner',
-      rotation: 0,
-      blockLightNorm: 0.4,
-      skyLightNorm: 0.8
-    })
-  })
+it.each([
+  ['oak_sign', { rotation: 5 }, { kind: 'signs', meta: { isWall: false, isHanging: false, rotation: 5 } }],
+  ['oak_wall_sign', { facing: 'north' }, { kind: 'signs', meta: { isWall: true, isHanging: false, rotation: 2 } }],
+  ['cherry_hanging_sign', { rotation: '9' }, { kind: 'signs', meta: { isWall: false, isHanging: true, rotation: 9 } }],
+  ['cherry_wall_hanging_sign', { facing: 'east' }, { kind: 'signs', meta: { isWall: true, isHanging: true, rotation: 3 } }],
+  ['player_head', { rotation: 7 }, { kind: 'heads', meta: { isWall: false, rotation: 7 } }],
+  ['player_wall_head', { facing: 'east' }, { kind: 'heads', meta: { isWall: true, rotation: 1 } }],
+  ['pink_banner', { rotation: 3 }, { kind: 'banners', meta: { isWall: false, blockName: 'pink_banner', rotation: 3 } }],
+  ['red_wall_banner', { facing: 'west' }, { kind: 'banners', meta: { isWall: true, blockName: 'red_wall_banner', rotation: 1 } }]
+])('%s', (name, properties, blockEntity) => {
+  expect(blockEntityOf(name, properties)).toEqual(blockEntity)
+})
+
+it('is nothing for other blocks', () => {
+  for (const name of ['stone', 'chest', 'zombie_head', 'skeleton_skull']) expect(blockEntityOf(name, {})).toBeUndefined()
 })

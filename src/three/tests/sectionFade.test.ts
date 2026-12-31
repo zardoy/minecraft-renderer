@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SectionFade } from '../sectionFade'
 import { BlockEffects } from '../blockEffects'
 import { SECTION_FADE_RING, SECTION_FADE_Y } from '../shaders/sectionFadeGlsl'
@@ -7,6 +7,14 @@ const startOf = (fade: SectionFade, key: string) => {
   const index = fade.componentIndex(key)
   return index === undefined ? undefined : (fade.texture.image.data as Float32Array)[index]
 }
+
+// the fade clock starts when the fade is created: at 0 here, however long the process has been running
+beforeEach(() => {
+  vi.spyOn(performance, 'now').mockReturnValue(0)
+})
+afterEach(() => {
+  vi.restoreAllMocks()
+})
 
 describe('section fade start times', () => {
   it('addresses sections like the shader: x / z modulo the ring (negative too), y from the world bottom, 4 per texel', () => {

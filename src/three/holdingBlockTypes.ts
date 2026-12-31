@@ -1,6 +1,6 @@
 import type * as THREE from 'three'
 import type { WorldRendererConfig } from '../graphicsBackend'
-import type { WorldRendererThree } from './worldRendererThree'
+import type { WorldRendererThree } from '../webgl/worldRendererThree'
 
 /** What the hand is drawn with: the WebGLRenderer, or the WebGPURenderer of the WebGPU backend. */
 export type HandRenderer = {

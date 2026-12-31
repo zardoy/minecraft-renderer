@@ -3,7 +3,7 @@
 // The real package would bake its version tables (data.js, protocolVersions.json, features.json) into the bundle at build
 // time, so a worker could only ever load versions that the renderer's devDependency knew about. Nothing version-specific is
 // bundled here: everything is read lazily from `globalThis.mcData`, which the main thread supplies with the `mcData`
-// message (see `meshersSendMcData`):
+// message (see `mcDataForWorkers`):
 //   - `version`          IndexedData['version'] of the current version
 //   - `protocolVersions` pc protocolVersions list (used for version comparisons)
 //   - `features`         `supportFeature(name)` already resolved for the current version

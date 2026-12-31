@@ -71,7 +71,7 @@ export const VISIBLE_SENTINEL = 0xff_ff_ff_ff
  */
 export const ARGS_LENGTH = 8
 const ARG_INSTANCE_COUNT = 1
-const ARG_COUNTER = 5
+export const ARG_COUNTER = 5
 export const ARG_LAST_VISIBLE = 6
 export const ARG_HIDDEN = 7
 
@@ -222,7 +222,7 @@ export const createSeenSections = (sections: number): THREE.StorageBufferAttribu
 const PYRAMID_SPAN = 8
 
 /** 1 if nothing in the box can be in front of what the pyramid saw. */
-function behindPyramid(pyramid: DepthPyramid, toClip: any, boxMin: any, boxMax: any): any {
+export function behindPyramid(pyramid: DepthPyramid, toClip: any, boxMin: any, boxMax: any): any {
   const values = storageTyped(pyramid.values, 'float', PYRAMID_LENGTH).toReadOnly()
   const lo = vec2(2).toVar()
   const hi = vec2(-2).toVar()

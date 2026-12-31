@@ -33,7 +33,7 @@ export interface SoundSystem {
 
 import type { MenuBackgroundOptions } from '../three/menuBackground/types'
 import type { RendererStorageOptions } from './rendererDefaultOptions'
-import type { MenuBackgroundRenderer } from '../three/menuBackground/renderer'
+import type { MenuBackgroundRenderer } from '../webgl/menuBackground/renderer'
 import type { PerformanceInstabilityFactors } from '../performanceMonitor'
 
 /** Graphics backend configuration */
@@ -103,6 +103,8 @@ export interface RendererReactiveState {
     intersectMedia: any | null
   }
   renderer: string
+  /** Set when the graphics device is gone (the driver crashed or was reset) and this renderer cannot draw any more: why. */
+  graphicsLost: string
   preventEscapeMenu: boolean
   /** An immersive VR session is presenting (the page HUD is on the VR panel, the crosshair has no meaning there). */
   inVrSession: boolean

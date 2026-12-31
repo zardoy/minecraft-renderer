@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import { Vec3 } from 'vec3'
-import type { WorldRendererThree } from '../worldRendererThree'
+import type { WorldRendererThree } from '../../webgl/worldRendererThree'
 import { loadThreeJsTextureFromUrl } from '../threeJsUtils'
 import destroyStage0 from '../../assets/destroy_stage_0.png'
 import destroyStage1 from '../../assets/destroy_stage_1.png'

@@ -13,8 +13,6 @@ import * as tween from '@tweenjs/tween.js'
 
 import type { GraphicsBackend, GraphicsBackendLoader, GraphicsInitOptions, DisplayWorldOptions } from '../graphicsBackend'
 import type { UpdateCameraOptions } from '../graphicsBackend/types'
-import type { FeedChunkPacketPayload } from '../worldView/types'
-import { setSectionTraceEnabled } from '../lib/sectionTrace'
 import { getEffectMethods } from '../three/effectMethods'
 import { FrameTuning, startWorldTuning } from '../three/frameTuning'
 import { detectGpuRenderer, detectGpuRendererInWorker, isWeakMobileGpu } from '../graphicsBackend/gpuTier'
@@ -26,7 +24,7 @@ import { detectWebGpuSupport } from './capabilities'
 import { cutoutTilesOfAtlas } from './cutoutTiles'
 import { WorldRendererWebGPU } from './worldRendererWebGPU'
 import { createPageHost, type FrameStatsPanel, type WebGPUBackendHost } from './backendHost'
-import { getShaderCubeResources } from '../wasm-mesher/bridge/shaderCubeBridge'
+import { getTintPaletteTexture } from '../three/shaders/tintPalette'
 import { WebGpuVr } from './xr/webGpuVr'
 
 /** Nearest-filtered, non-flipped atlas texture, like the WebGL path's. */
@@ -40,15 +38,6 @@ function textureFromBitmap(bitmap: ImageBitmap): THREE.Texture {
   return texture
 }
 
-/** Fallback palette (index 0 = white) for worlds whose resources carry no tint data. */
-function whiteTintPalette(): THREE.DataTexture {
-  const texture = new THREE.DataTexture(new Uint8Array(256 * 4).fill(255), 256, 1)
-  texture.magFilter = THREE.NearestFilter
-  texture.minFilter = THREE.NearestFilter
-  texture.needsUpdate = true
-  return texture
-}
-
 /** Faces to reserve up front: about 6000 per loaded column, so a normal world rarely grows the buffer. */
 function estimateFaces(viewDistance: number): number {
   const side = viewDistance * 2 + 1
@@ -58,13 +47,8 @@ function estimateFaces(viewDistance: number): number {
 /** World methods the client calls through `backend.backendMethods`; the rest are no-ops for now. */
 function createBackendMethods(world: WorldRendererWebGPU) {
   const methods: Record<string, (...args: any[]) => any> = {
-    feedChunkPacket(payload: FeedChunkPacketPayload) {
-      world.feedChunkPacket(payload)
-    },
-    getHighestBlocks: world.getHighestBlocks.bind(world),
     getBlockInfo: world.getBlockInfo.bind(world),
     updateCustomBlock: world.updateCustomBlock.bind(world),
-    downloadMesherLog: world.downloadMesherLog.bind(world),
     // entities are the three.js Entities module running in the WebGPU scene
     updateMap: world.entities.updateMap.bind(world.entities),
     playEntityAnimation: world.entities.playAnimation.bind(world.entities),
@@ -91,14 +75,8 @@ function createBackendMethods(world: WorldRendererWebGPU) {
     onPageInteraction: world.media.onPageInteraction.bind(world.media),
     ...getEffectMethods(world),
     reloadWorld() {},
-    setSectionTrace(enabled: boolean) {
-      setSectionTraceEnabled(enabled)
-    },
-    remeshAllSectionsForDebug() {
-      const keys = Object.keys(world.finishedSections)
-      for (const key of keys) world.requestFullGeometry(key)
-      return keys.length
-    },
+    remeshAllSectionsForDebug: world.remeshAll.bind(world),
+    getSectionsDebugState: world.getSectionsDebugState.bind(world),
     getChunksDebugState() {
       return {
         loadedSectionsChunks: { ...world.finishedChunks },
@@ -262,10 +240,6 @@ class WebGPUBackend implements GraphicsBackend {
     if (!resources?.blocksAtlasImage) throw new Error('WebGPU backend: resourcesManager has no blocksAtlasImage')
 
     const atlas = textureFromBitmap(resources.blocksAtlasImage)
-    // the tint palette is built by the shader-cube bridge, like on the WebGL path
-    const palette = getShaderCubeResources()?.tintPalette
-    if (palette && !palette.isReady()) palette.createTexture()
-    const tintPalette = (palette?.getTexture() as unknown as THREE.Texture | null) ?? whiteTintPalette()
 
     const canvas = this.host.openCanvas()
     this.stats = this.host.createStats(this.initOptions.config.statsVisible)
@@ -275,12 +249,17 @@ class WebGPUBackend implements GraphicsBackend {
       canvas,
       atlas,
       atlasJson: resources.blocksAtlasJson,
-      tintPalette,
+      tintPalette: getTintPaletteTexture() as unknown as THREE.Texture,
       cutoutTiles: cutoutTilesOfAtlas(resources.blocksAtlasImage),
       initialCapacityFaces: estimateFaces(viewDistance)
     })
     if (isWeakMobileGpu(typeof document === 'undefined' ? detectGpuRendererInWorker() : detectGpuRenderer())) this.tuning.startBelowFullResolution()
-    const { gpuTimer } = this.documentRenderer
+    const { gpuTimer, renderer } = this.documentRenderer
+    const { onDeviceLost } = renderer
+    renderer.onDeviceLost = info => {
+      onDeviceLost.call(renderer, info)
+      options.rendererState.graphicsLost = info.message || 'unknown reason'
+    }
     this.tuning.gpuMs = () => gpuTimer.frameMs()
     this.applySize()
     this.host.onResize = () => {

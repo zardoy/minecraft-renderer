@@ -38,7 +38,7 @@ import {
 } from 'three/tsl'
 
 import { ivec2n, node, storageTyped } from './tslCompat'
-import { fogDistanceTsl } from './fogNode'
+import { createFogDirections, fogDistanceTsl } from './fogNode'
 import { colorGrade, emissionAlpha, plantSway, quadSkyLight, shadowCoord } from './blockEffectsNode'
 import type { BlockEffectsGPU } from '../blockEffectsGPU'
 import { SECTION_INDEX_MASK, SECTION_INDEX_SHIFT, SWAY_LEVEL_SHIFT, type GlobalLegacyBufferGPU } from '../globalLegacyBufferGPU'
@@ -52,7 +52,7 @@ import { DEFAULT_LIGHTMAP_PARAMS } from '../../lib/blockEntityLighting'
 
 export type LegacyBlockUniforms = ReturnType<typeof createLegacyBlockUniforms>
 
-export function createLegacyBlockUniforms() {
+export function createLegacyBlockUniforms(fogDirections = createFogDirections()) {
   return {
     sectionOriginRel: uniform(new THREE.Vector3(0, 0, 0)),
     originDelta: uniform(new THREE.Vector3(0, 0, 0)),
@@ -65,7 +65,8 @@ export function createLegacyBlockUniforms() {
     fogColor: uniform(new THREE.Color(0xff_ff_ff)),
     fogNear: uniform(1),
     fogFar: uniform(1000),
-    fogEnabled: uniform(0)
+    fogEnabled: uniform(0),
+    fogDirections
   }
 }
 
@@ -158,7 +159,7 @@ export function createLegacyBlockNodeMaterial(
       vRelativePos.assign(relativePos)
     }
 
-    vFogDepth.assign(fogDistanceTsl(relativePos, u.fogNear))
+    vFogDepth.assign(fogDistanceTsl(relativePos, u.fogNear, u.fogDirections))
     if (opts.fade && vFade) {
       const section = { x: sectionMetaBuf.element(s), y: sectionMetaBuf.element(s.add(int(1))), z: sectionMetaBuf.element(s.add(int(2))) }
       const columnCenter = sectionBase.add(u.originDelta).sub(u.cameraOriginFrac).xz.add(8)
