@@ -72,12 +72,11 @@ export function weakGpuDefaults(weak: boolean) {
     sunShadows: (weak ? 'off' : 'normal') as 'off' | 'normal' | 'soft',
     waterEffects: !weak,
     /**
-     * Off: on a Mali-G52 phone 12 chunks of it take 1.8 ms more GPU time per frame (13 ms without), and a server sends longer rows of chunks
-     * for it at every border: walking on play.mcraft.fun had 4 to 8 frames over 50 ms in 6 s with it, 0 or 1 without.
+     * Shorter on weak phones: every chunk packet of a server takes the main thread 3 to 4 ms. Walking on play.mcraft.fun with a Mali-G52 and
+     * two real chunks: 6 chunks of land cost 2 FPS and no additional long frames, 12 chunks up to 10 FPS and a few frames over 50 ms.
      */
-    farLand: !weak,
-    /** For players who turn it on: servers rarely send more than that. */
-    farLandDistance: weak ? 12 : 32,
+    farLand: true,
+    farLandDistance: weak ? 6 : 32,
     colorGrading: (weak ? 'off' : 'warm') as 'off' | 'warm' | 'cinematic' | 'vivid',
     /**
      * One mesher worker instead of two: on a Mali-G57 phone (8 cores) the second worker competed with the main thread, a 20 s walk over
