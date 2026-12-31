@@ -1,6 +1,6 @@
 // eslint-disable-next-line import/no-named-as-default
 import GUI from 'lil-gui'
-import { isWebWorker } from '../three/documentRenderer'
+import { isWebWorker } from './simpleUtils'
 
 export interface ParamMeta {
   min?: number

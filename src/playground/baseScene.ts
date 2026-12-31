@@ -16,9 +16,9 @@ import { WorldRendererConfig } from '../graphicsBackend/config'
 import { getSyncWorld } from './shared'
 import { AppViewer, getInitialPlayerState } from '../graphicsBackend'
 import { WorldView } from '../worldView'
-import { createGraphicsBackendOffThread } from '../three/graphicsBackendOffThread'
-import { WorldRendererThree } from '../three/worldRendererThree'
-import createGraphicsBackendSingleThread from '../three/graphicsBackendSingleThread'
+import { createGraphicsBackendOffThread } from '../webgl/graphicsBackendOffThread'
+import { WorldRendererThree } from '../webgl/worldRendererThree'
+import createGraphicsBackendSingleThread from '../webgl/graphicsBackendSingleThread'
 
 globalThis.THREE = THREE
 

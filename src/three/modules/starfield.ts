@@ -1,45 +1,14 @@
 import * as THREE from 'three'
-import type { WorldRendererThree } from '../worldRendererThree'
-import type { RendererModuleController, RendererModuleManifest } from '../rendererModuleSystem'
-
-// Get Three.js revision as integer
-const threeVersion = parseInt(THREE.REVISION.replaceAll(/\D+/g, ''), 10)
-
-class StarfieldMaterial extends THREE.ShaderMaterial {
-  constructor() {
-    super({
-      uniforms: { time: { value: 0 } },
-      vertexShader: /* glsl */ `
-        uniform float time;
-        attribute float size;
-        varying vec3 vColor;
-        attribute vec3 color;
-        void main() {
-          vColor = color;
-          vec4 mvPosition = modelViewMatrix * vec4(position, 0.5);
-          gl_PointSize = 0.7 * size * (30.0 / -mvPosition.z) * (3.0 + sin(time + 100.0));
-          gl_Position = projectionMatrix * mvPosition;
-        }`,
-      fragmentShader: /* glsl */ `
-        uniform sampler2D pointTexture;
-        varying vec3 vColor;
-        void main() {
-          gl_FragColor = vec4(vColor, 1.0);
-
-          #include <tonemapping_fragment>
-          #include <${threeVersion >= 154 ? 'colorspace_fragment' : 'encodings_fragment'}>
-        }`
-    })
-  }
-}
+import type { ModuleHost, RendererModuleController, RendererModuleManifest } from '../rendererModuleSystem'
+import { skyMaterialsWebGL, type Stars } from './skyMaterials'
 
 export class StarfieldModule implements RendererModuleController {
-  private points?: THREE.Points
+  private stars?: Stars
   private timer = new THREE.Timer()
   private enabled = false
   private currentTime?: number
 
-  constructor(private readonly worldRenderer: WorldRendererThree) {}
+  constructor(private readonly worldRenderer: ModuleHost) {}
 
   enable(): void {
     if (this.enabled) return
@@ -70,12 +39,9 @@ export class StarfieldModule implements RendererModuleController {
   }
 
   render?: (deltaTime: number) => void = () => {
-    if (!this.points) return
-    this.points.position.set(0, 0, 0)
-
-    const material = this.points.material as StarfieldMaterial
+    if (!this.stars) return
     this.timer.update(performance.now())
-    material.uniforms.time.value = this.timer.getElapsed() * 0.2
+    this.stars.setTime(this.timer.getElapsed() * 0.2)
   }
 
   /**
@@ -91,23 +57,21 @@ export class StarfieldModule implements RendererModuleController {
   private updateVisibility(): void {
     if (!this.enabled) return
     const shouldShow = this.enablementCheck?.() ?? false
-    if (shouldShow && !this.points) {
+    if (shouldShow && !this.stars) {
       this.createStars()
-    } else if (!shouldShow && this.points) {
+    } else if (!shouldShow && this.stars) {
       this.removeStars()
     }
   }
 
   private createStars(): void {
-    if (this.points) return
+    if (this.stars) return
 
     const radius = 80
     const depth = 50
     const count = 7000
     const factor = 7
     const saturation = 10
-
-    const geometry = new THREE.BufferGeometry()
 
     const genStar = (r: number): THREE.Vector3 =>
       new THREE.Vector3().setFromSpherical(new THREE.Spherical(r, Math.acos(1 - Math.random() * 2), Math.random() * 2 * Math.PI))
@@ -126,26 +90,17 @@ export class StarfieldModule implements RendererModuleController {
       colors.push(color.r, color.g, color.b)
     }
 
-    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
-    geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3))
-    geometry.setAttribute('size', new THREE.Float32BufferAttribute(sizes, 1))
-
-    const material = new StarfieldMaterial()
-    material.blending = THREE.AdditiveBlending
-    // depthTest=true so opaque blocks in front correctly occlude stars (was false, which
-    // made them additively visible THROUGH every opaque mesh — most visible against the
-    // new shader-cube path which renders in the opaque queue). depthWrite=false keeps
-    // stars from clobbering the depth buffer for any transparent meshes drawn after
-    // them in the same pass (clouds, foliage cutouts, particles…).
-    material.depthTest = true
-    material.depthWrite = false
-    material.transparent = true
-
-    this.points = new THREE.Points(geometry, material)
+    // The stars are depth tested (opaque blocks hide them) but do not write depth, so whatever transparent is drawn later
+    // (clouds, leaves, particles) is not cut by them.
+    this.stars = (this.worldRenderer.skyMaterials ?? skyMaterialsWebGL).createStars({
+      positions: new Float32Array(positions),
+      colors: new Float32Array(colors),
+      sizes: new Float32Array(sizes)
+    })
     // renderOrder=-1 keeps stars at the FRONT of the transparent queue, so any
     // transparent foreground (leaves, glass, water) still composites on top of them.
-    this.points.renderOrder = -1
-    this.worldRenderer.scene.add(this.points)
+    this.stars.object.renderOrder = -1
+    this.worldRenderer.scene.add(this.stars.object)
   }
 
   dispose(): void {
@@ -153,16 +108,14 @@ export class StarfieldModule implements RendererModuleController {
   }
 
   private removeStars(): void {
-    if (!this.points) return
-
-    this.points.geometry.dispose()
-    ;(this.points.material as THREE.Material).dispose()
-    this.worldRenderer.scene.remove(this.points)
-    this.points = undefined
+    if (!this.stars) return
+    this.worldRenderer.scene.remove(this.stars.object)
+    this.stars.dispose()
+    this.stars = undefined
   }
 }
 
-export const starfieldManifest: RendererModuleManifest = {
+export const starfieldManifest: RendererModuleManifest<ModuleHost> = {
   id: 'starfield',
   controller: StarfieldModule,
   enabledDefault: true,

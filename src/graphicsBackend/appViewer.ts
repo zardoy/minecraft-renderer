@@ -10,7 +10,7 @@
  */
 
 import { Vec3 } from 'vec3'
-import { proxy } from 'valtio'
+import { proxy, ref } from 'valtio'
 import { subscribeKey } from 'valtio/utils'
 import type {
   GraphicsBackend,
@@ -25,10 +25,11 @@ import type {
 import { WorldView, WorldProvider, WorldViewWorker } from '../worldView'
 import { getInitialPlayerState } from './playerState'
 import { defaultWorldRendererConfig, defaultGraphicsBackendConfig, getDefaultRendererState, WorldRendererConfig } from './config'
-import { maybeEnableClientLightTraceFromLocation } from '../lighting/debug/clientLightTrace'
 import { clientLightUrlOverride } from './rendererOptionsSync'
+import { isMobile } from '../lib/simpleUtils'
 import { PlayerStateReactive } from '../playerState/playerState'
 import { ResourcesManager, ResourcesManagerTransferred } from '../resourcesManager'
+import { MESH_WORKER_SCRIPT, WORLD_WORKER_SCRIPT } from '../world-mesher/messages'
 import { preloadMesherWorkerScript } from './preloadWorkers'
 import type { MenuBackgroundOptions } from '../three/menuBackground/types'
 import type { RendererStorageOptions } from './rendererDefaultOptions'
@@ -61,6 +62,8 @@ export class AppViewer {
   // Backend
   backend?: GraphicsBackend
   backendLoader?: GraphicsBackendLoader
+  /** Changes with every load and disconnect: a load that is no longer the current one must not set `backend`. */
+  private backendLoadId = 0
   private currentState?: {
     method: string
     args: any[]
@@ -77,6 +80,9 @@ export class AppViewer {
   // Renderer state
   rendererState: RendererReactiveState
   private unsubscribeViewDistanceLimit: (() => void) | undefined
+  private unsubscribeGraphicsLost: (() => void) | undefined
+  /** The renderer of the running world cannot draw any more, the app has to start one again. WebGL gets its context back by itself. */
+  onGraphicsLost?: (reason: string) => void
   nonReactiveState: NonReactiveState
 
   // World ready promise
@@ -93,16 +99,21 @@ export class AppViewer {
     options: AppViewerOptions = {},
     public resourcesManager: ResourcesManager = new ResourcesManager()
   ) {
-    this.config = {
+    const { menuBackground } = options.config ?? {}
+    // reactive: this is how later changes (frame limit, resolution, ...) reach a renderer in a worker
+    this.config = proxy({
       ...defaultGraphicsBackendConfig,
-      ...options.config
-    }
+      ...options.config,
+      // may hold a resources manager
+      menuBackground: menuBackground && ref(menuBackground)
+    })
     this.menuBackgroundOptions = {
       ...options.config?.menuBackground,
       ...options.menuBackground
     }
     this.inWorldRenderingConfig = proxy({
       ...defaultWorldRendererConfig,
+      ...(typeof window !== 'undefined' && isMobile() && { depthCulling: 'off' as const, farLandCellPixels: 8 }),
       ...options.rendererConfig
     })
     // `?clientLight=0|1` forces client light off / on (live testing). An explicit code override wins; without a browser
@@ -116,7 +127,6 @@ export class AppViewer {
         // ignore malformed URL in non-browser runtimes
       }
     }
-    maybeEnableClientLightTraceFromLocation()
 
     const defaultState = getDefaultRendererState()
     this.rendererState = defaultState.reactive
@@ -131,13 +141,9 @@ export class AppViewer {
     this.resolveWorldReady = resolve
   }
 
-  /**
-   * Preload mesher worker script (HTTP validate + ephemeral Worker + `mc-web-ping` / `mc-web-pong`).
-   * Chooses `/mesherWasm.js` vs `/mesher.js` from `inWorldRenderingConfig.wasmMesher`.
-   */
-  preloadWorkers(): Promise<void> {
-    const script = this.inWorldRenderingConfig.wasmMesher ? 'mesherWasm.js' : 'mesher.js'
-    return preloadMesherWorkerScript({ script })
+  /** Preload the scripts of the world and mesh workers (HTTP validate + ephemeral Worker + `mc-web-ping` / `mc-web-pong`). */
+  async preloadWorkers(): Promise<void> {
+    await Promise.all([WORLD_WORKER_SCRIPT, MESH_WORKER_SCRIPT].map(async script => preloadMesherWorkerScript({ script })))
   }
 
   /** Wire app options storage (valtio proxy) for backend init (WebGL gpuPreference, etc.). */
@@ -146,17 +152,19 @@ export class AppViewer {
   }
 
   /**
-   * Load a graphics backend.
+   * Load a graphics backend. Loaders can take a while (one that starts a worker does): if another load or a disconnect comes in the
+   * meantime, this one is dropped and what it created is disconnected.
    */
   async loadBackend(loader: GraphicsBackendLoader): Promise<void> {
     if (this.backend) {
       this.disconnectBackend()
     }
 
-    await Promise.all(this.waitBackendLoadPromises)
-    this.waitBackendLoadPromises = []
-
+    const loadId = ++this.backendLoadId
     this.backendLoader = loader
+    await Promise.all(this.waitBackendLoadPromises)
+    if (loadId !== this.backendLoadId) return
+    this.waitBackendLoadPromises = []
 
     const loaderOptions: GraphicsInitOptions = {
       config: this.config,
@@ -175,8 +183,12 @@ export class AppViewer {
       rendererSpecificSettings: {}
     }
 
-    const backendResult = loader(loaderOptions)
-    this.backend = await Promise.resolve(backendResult)
+    const backend = await loader(loaderOptions)
+    if (loadId !== this.backendLoadId) {
+      backend.disconnect()
+      return
+    }
+    this.backend = backend
 
     // Execute queued action if exists
     if (this.currentState) {
@@ -237,6 +249,10 @@ export class AppViewer {
     this.unsubscribeViewDistanceLimit = subscribeKey(rendererState.world, 'viewDistanceLimit', limit => {
       if (this.worldView === worldView) worldView.setViewDistanceLimit(limit)
     })
+    this.unsubscribeGraphicsLost?.()
+    this.unsubscribeGraphicsLost = subscribeKey(rendererState, 'graphicsLost', reason => {
+      if (reason && this.worldView === worldView) this.onGraphicsLost?.(reason)
+    })
     this.resolveWorldReady()
     this.onWorldStart?.()
     return !!promise
@@ -249,6 +265,7 @@ export class AppViewer {
     if (this.currentDisplay === 'menu') return
 
     const merged: MenuBackgroundOptions = {
+      reducedMotion: globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches,
       ...this.menuBackgroundOptions,
       ...menuBackgroundOptions,
       resourcesManager: menuBackgroundOptions?.resourcesManager ?? this.resourcesManager
@@ -276,6 +293,7 @@ export class AppViewer {
    * Disconnect the backend.
    */
   disconnectBackend(cleanState = false): void {
+    this.backendLoadId++
     if (cleanState) {
       this.currentState = undefined
       this.currentDisplay = null

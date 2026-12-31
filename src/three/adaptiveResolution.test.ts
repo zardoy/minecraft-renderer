@@ -30,6 +30,17 @@ describe('AdaptiveResolution', () => {
     expect(ar.scale).toBe(1)
   })
 
+  it('keeps the scale when the measured GPU time would fit 60 FPS (iOS Low Power Mode: 30 FPS whatever the resolution)', () => {
+    const frames = (gpuMs: number | null) => {
+      const ar = new AdaptiveResolution()
+      for (let i = 0; i < 600; i++) ar.onFrame(i * 33.3, 33.3, 4, 3, gpuMs)
+      return ar.scale
+    }
+    expect(frames(8)).toBe(1)
+    expect(frames(null)).toBe(1)
+    expect(frames(25)).toBeLessThan(1)
+  })
+
   it('ignores windows with stalls (chunk loading, GC)', () => {
     const ar = new AdaptiveResolution({ windowFrames: 10 })
     let now = 0
@@ -39,6 +50,26 @@ describe('AdaptiveResolution', () => {
       ar.onFrame(now, interval, 3, 3)
     }
     expect(ar.scale).toBe(1)
+  })
+
+  it('sees a slow GPU behind the bursts of frames in a worker', () => {
+    // WebGPU Offscreen in Chrome with everything on at 8160x8000
+    const bursts = [4.7, 70.1, 3, 32, 61.3, 6.5, 132, 6.5, 8, 34, 8, 118.5, 10.1, 26.5, 6.7, 59.6, 6.3, 60.4, 3.8, 15.6, 50.8, 7.6, 128.5, 5.3]
+    const scaleAt = (gpuMs: number | null | undefined) => {
+      const ar = new AdaptiveResolution()
+      let now = 0
+      for (let i = 0; i < 400; i++) {
+        const interval = bursts[i % bursts.length]!
+        now += interval
+        ar.onFrame(now, interval, 1.3, 2, gpuMs)
+      }
+      return ar.scale
+    }
+    expect(scaleAt(55)).toBeLessThan(1)
+    // the same frames for another reason (loading), or an unknown one
+    expect(scaleAt(6)).toBe(1)
+    expect(scaleAt(null)).toBe(1)
+    expect(scaleAt(undefined)).toBe(1)
   })
 
   it('raises back when there is headroom and stops bouncing after a failed raise', () => {

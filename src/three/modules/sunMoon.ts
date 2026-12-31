@@ -1,8 +1,7 @@
 import * as THREE from 'three'
 import sunPng from 'mc-assets/dist/other-textures/latest/environment/sun.png'
 import moonPhasesPng from 'mc-assets/dist/other-textures/latest/environment/moon_phases.png'
-import type { WorldRendererThree } from '../worldRendererThree'
-import type { RendererModuleController, RendererModuleManifest } from '../rendererModuleSystem'
+import type { ModuleHost, RendererModuleController, RendererModuleManifest } from '../rendererModuleSystem'
 import { vanillaCelestialAngle } from '../../lib/skyLight'
 import { loadThreeJsTextureFromUrlSync } from '../threeJsUtils'
 
@@ -39,6 +38,18 @@ const createBodyMaterial = (map: THREE.Texture) =>
     forceSinglePass: true
   })
 
+/** The sun hides the sky behind it: added to blue like the moon, its yellow would turn white. Its glow only covers a little, `alphaMap`. */
+const createSunMaterial = (map: THREE.Texture) => {
+  const material = createBodyMaterial(map)
+  // its colours as they are in the file, else the rim is orange
+  map.colorSpace = THREE.NoColorSpace
+  material.alphaMap = map
+  material.blending = THREE.CustomBlending
+  material.blendSrc = THREE.OneFactor
+  material.blendDst = THREE.OneMinusSrcAlphaFactor
+  return material
+}
+
 export class SunMoonModule implements RendererModuleController {
   private pivot?: THREE.Group
   private sun?: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>
@@ -48,7 +59,7 @@ export class SunMoonModule implements RendererModuleController {
   private timeOfDay: number
   private moonPhase = 0
 
-  constructor(private readonly worldRenderer: WorldRendererThree) {
+  constructor(private readonly worldRenderer: ModuleHost) {
     this.timeOfDay = worldRenderer.timeOfTheDay
   }
 
@@ -99,10 +110,11 @@ export class SunMoonModule implements RendererModuleController {
   private create(): void {
     this.pivot = new THREE.Group()
     this.pivot.name = 'sun-moon'
+    this.pivot.scale.setScalar(this.worldRenderer.skyBodyScale ?? 1)
 
     const sunGeometry = new THREE.PlaneGeometry(SUN_SIZE, SUN_SIZE)
     sunGeometry.rotateX(Math.PI / 2)
-    this.sun = new THREE.Mesh(sunGeometry, createBodyMaterial(loadPixelTexture(sunPng)))
+    this.sun = new THREE.Mesh(sunGeometry, createSunMaterial(loadPixelTexture(sunPng)))
     this.sun.position.set(0, DISTANCE, 0)
 
     this.moonTexture = loadPixelTexture(moonPhasesPng)
@@ -141,12 +153,14 @@ export class SunMoonModule implements RendererModuleController {
     // There is no horizon occluder on the flat sky planes, so fade bodies out as they sink
     // below it instead of letting them shine through the void colour.
     const sunHeight = Math.cos(theta)
-    this.sun.material.opacity = THREE.MathUtils.smoothstep(sunHeight, -0.15, 0.02)
+    const sunOpacity = THREE.MathUtils.smoothstep(sunHeight, -0.15, 0.02)
+    this.sun.material.opacity = sunOpacity
+    this.sun.material.color.setScalar(sunOpacity)
     this.moon.material.opacity = THREE.MathUtils.smoothstep(-sunHeight, -0.15, 0.02)
   }
 }
 
-export const sunMoonManifest: RendererModuleManifest = {
+export const sunMoonManifest: RendererModuleManifest<ModuleHost> = {
   id: 'sunMoon',
   controller: SunMoonModule,
   enabledDefault: true

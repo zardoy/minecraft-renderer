@@ -15,8 +15,6 @@ export {
   MINECRAFT_BLOCK_GROUP_IDS,
   MINECRAFT_BLOCK_GROUP_LABELS
 } from './v2'
-export { WorldBlocksMenuBackground } from './worldBlocks'
-export { MenuBackgroundRenderer } from './renderer'
 export { MENU_BACKGROUND_OPTION_DEFAULTS, MENU_BACKGROUND_MOTION_DEFAULTS, menuBackgroundSpeedToMultiplier } from './config'
 export {
   RENDERER_DEFAULT_OPTIONS,
@@ -38,7 +36,6 @@ export type {
   RendererOptionPerformance,
   RendererPerformanceLevel,
   RendererVisualProfileId,
-  RendererMesherPipeline,
   RendererShaderCubeDebugMode,
   RendererOptionMeta,
   RendererStorageOptions

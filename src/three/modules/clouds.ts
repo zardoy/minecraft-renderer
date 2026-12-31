@@ -1,9 +1,9 @@
 import * as THREE from 'three'
 import cloudsPng from 'mc-assets/dist/other-textures/latest/environment/clouds.png'
-import type { WorldRendererThree } from '../worldRendererThree'
-import type { RendererModuleController, RendererModuleManifest } from '../rendererModuleSystem'
+import type { ModuleHost, RendererModuleController, RendererModuleManifest } from '../rendererModuleSystem'
 import { vanillaCelestialAngle, vanillaDayBrightness } from '../../lib/skyLight'
 import { loadCloudCover } from '../cloudCover'
+import { skyMaterialsWebGL, type CloudMaterials } from './skyMaterials'
 import { buildCloudGeometry, CLOUD_CELL_SIZE, type CloudCover } from '../cloudGeometry'
 
 /** Vanilla drifts the pattern 0.03 blocks per tick (20 TPS) toward -X. */
@@ -13,41 +13,6 @@ const HEIGHT_BIAS = 0.33
 const MIN_RADIUS = 256
 const MAX_RADIUS = 576
 const OPACITY = 0.8
-
-const threeVersion = parseInt(THREE.REVISION.replaceAll(/\D+/g, ''), 10)
-
-const vertexShader = /* glsl */ `
-  #include <common>
-  #include <logdepthbuf_pars_vertex>
-  attribute float shade;
-  varying vec2 vLocal;
-  varying float vShade;
-  void main() {
-    vLocal = (modelMatrix * vec4(position, 1.0)).xz;
-    vShade = shade;
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-    #include <logdepthbuf_vertex>
-  }
-`
-
-const fragmentShader = /* glsl */ `
-  #include <common>
-  #include <logdepthbuf_pars_fragment>
-  uniform vec3 color;
-  uniform float opacity;
-  uniform float fadeStart;
-  uniform float fadeEnd;
-  varying vec2 vLocal;
-  varying float vShade;
-  void main() {
-    #include <logdepthbuf_fragment>
-    float alpha = opacity * (1.0 - smoothstep(fadeStart, fadeEnd, length(vLocal)));
-    if (alpha <= 0.0) discard;
-    gl_FragColor = vec4(color * vShade, alpha);
-    #include <tonemapping_fragment>
-    #include <${threeVersion >= 154 ? 'colorspace_fragment' : 'encodings_fragment'}>
-  }
-`
 
 /**
  * Vanilla "fancy" clouds: a 4-block-thick slab of 12×12 cells taken from clouds.png, with real top,
@@ -62,13 +27,8 @@ const fragmentShader = /* glsl */ `
  */
 export class CloudsModule implements RendererModuleController {
   private readonly group = new THREE.Group()
-  private readonly uniforms = {
-    color: { value: new THREE.Color(1, 1, 1) },
-    opacity: { value: OPACITY },
-    fadeStart: { value: MIN_RADIUS * 0.55 },
-    fadeEnd: { value: MIN_RADIUS }
-  }
-  private meshes?: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>[]
+  private uniforms!: CloudMaterials['uniforms']
+  private meshes?: THREE.Mesh<THREE.BufferGeometry, THREE.Material>[]
   private cover?: CloudCover
   private builtKey = ''
   /** Cell the installed geometry is centred on (its vertices are relative to it). */
@@ -79,7 +39,7 @@ export class CloudsModule implements RendererModuleController {
   private timeOfDay: number
   private readonly linearColor = new THREE.Color()
 
-  constructor(private readonly worldRenderer: WorldRendererThree) {
+  constructor(private readonly worldRenderer: ModuleHost) {
     this.timeOfDay = worldRenderer.timeOfTheDay
     this.group.name = 'clouds'
   }
@@ -126,23 +86,15 @@ export class CloudsModule implements RendererModuleController {
   }
 
   private create(): void {
-    const shared = {
-      uniforms: this.uniforms,
-      vertexShader,
-      fragmentShader,
-      side: THREE.DoubleSide,
-      transparent: true,
-      forceSinglePass: true
-    }
-    const main = new THREE.ShaderMaterial({ ...shared, depthWrite: false })
-    // Same program, so its depth matches the main pass exactly.
-    const depthOnly = new THREE.ShaderMaterial({ ...shared, depthWrite: true, colorWrite: false })
+    const { uniforms, depthOnly, main } = (this.worldRenderer.skyMaterials ?? skyMaterialsWebGL).createClouds()
+    this.uniforms = uniforms
+    uniforms.opacity.value = OPACITY
 
     const geometry = new THREE.BufferGeometry()
     geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3))
 
     // After sun/moon (-2) and stars (-1), before other transparents so water/glass composite on top.
-    const passes: [THREE.ShaderMaterial, number][] = [
+    const passes: [THREE.Material, number][] = [
       [depthOnly, -0.6],
       [main, -0.5]
     ]
@@ -150,6 +102,7 @@ export class CloudsModule implements RendererModuleController {
       const mesh = new THREE.Mesh(geometry, material)
       mesh.frustumCulled = false
       mesh.renderOrder = renderOrder
+      mesh.visible = false // until there is a geometry
       this.group.add(mesh)
       return mesh
     })
@@ -174,7 +127,10 @@ export class CloudsModule implements RendererModuleController {
 
     const meshes = this.meshes!
     const old = meshes[0].geometry
-    for (const mesh of meshes) mesh.geometry = geometry
+    for (const mesh of meshes) {
+      mesh.geometry = geometry
+      mesh.visible = true
+    }
     old.dispose()
   }
 
@@ -233,7 +189,7 @@ export class CloudsModule implements RendererModuleController {
   }
 }
 
-export const cloudsManifest: RendererModuleManifest = {
+export const cloudsManifest: RendererModuleManifest<ModuleHost> = {
   id: 'clouds',
   controller: CloudsModule,
   enabledDefault: true

@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { Vec3 } from 'vec3'
 import { WorldView } from './worldView'
 
+vi.mock('../world-mesher/packColumn', () => ({ packColumn: () => new Uint32Array(1) }))
+
 /** Player in chunk 0,0, view distance 8, one ring kept beyond it. */
 const createView = (keepChunksDistance = 1) => {
   const world = { getColumnAt: () => null, setBlockStateId: vi.fn() }
@@ -40,11 +42,11 @@ describe('WorldView.columnUnloadedByServer', () => {
 
   it('a column sent again is no longer pending removal', async () => {
     const { view, unloads } = createView()
-    view.world.getColumnAt = (() => ({ toJson: () => '{}', minY: 0, worldHeight: 256 })) as never
+    view.world.getColumnAt = (() => ({ minY: 0, worldHeight: 256 })) as never
     view.loadedChunks['128,0'] = true
     view.columnUnloadedByServer({ x: 128, z: 0 })
     // the client's chunkColumnLoad for a column still drawn
-    await view.loadChunk({ x: 128, z: 0 }, false, 'sent again')
+    await view.loadChunk({ x: 128, z: 0 }, 'sent again')
 
     await view.updatePosition(new Vec3(-8, 64, 8))
 

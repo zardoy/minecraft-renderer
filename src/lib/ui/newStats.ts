@@ -1,5 +1,5 @@
 /* eslint-disable unicorn/prefer-dom-node-text-content */
-import { isWebWorker } from '../../three/documentRenderer'
+import { isWebWorker } from '../simpleUtils'
 
 const rightOffset = 0
 

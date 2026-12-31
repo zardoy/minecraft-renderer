@@ -52,10 +52,36 @@ export { ResourcesManager, LoadedResourcesTransferrable } from './resourcesManag
 // ============================================================================
 // Three.js Backend (re-exported for convenience)
 // ============================================================================
-export { createGraphicsBackendSingleThread } from './three/graphicsBackendSingleThread'
-export { createGraphicsBackendOffThread } from './three/graphicsBackendOffThread'
+export { createGraphicsBackendSingleThread } from './webgl/graphicsBackendSingleThread'
+export { createGraphicsBackendOffThread } from './webgl/graphicsBackendOffThread'
 
-export { DocumentRenderer, addCanvasForWorker, isWebWorker } from './three/documentRenderer'
+// ============================================================================
+// WebGPU Backend (GPU-driven: compute culling + indirect draws)
+// ============================================================================
+// `createGraphicsBackendAuto` is the recommended default: it uses WebGPU where available
+// and falls back to three.js/WebGL otherwise.
+//
+//   import { AppViewer, createGraphicsBackendAuto } from 'minecraft-renderer'
+//   await viewer.loadBackend(createGraphicsBackendAuto)
+//
+// Opt-in geometry beyond full blocks, via `rendererSpecificSettings`:
+//   { enableLegacyGeometry: true }  // stairs, slabs, fences, models
+//   { enableTransparency: true }    // water, glass, ice
+export { createGraphicsBackendAuto, resolveAutoBackend, getAutoBackendChoice } from './webgpu/graphicsBackendAuto'
+export type { AutoBackendChoice } from './webgpu/graphicsBackendAuto'
+export { createGraphicsBackendWebGPU, WebGPUBackend } from './webgpu/graphicsBackendWebGPU'
+export { createGraphicsBackendWebGPUOffThread } from './webgpu/graphicsBackendWebGPUOffThread'
+export { detectWebGpuSupport, maxFacesForLimits } from './webgpu/capabilities'
+export type { WebGpuSupport, WebGpuLimitsReport } from './webgpu/capabilities'
+export { DocumentRendererGPU } from './webgpu/documentRendererGPU'
+export type { FrameStats as WebGpuFrameStats } from './webgpu/documentRendererGPU'
+export { WorldRendererWebGPU } from './webgpu/worldRendererWebGPU'
+export { GlobalBlockBufferGPU } from './webgpu/globalBlockBufferGPU'
+export { GlobalLegacyBufferGPU } from './webgpu/globalLegacyBufferGPU'
+
+export { DocumentRenderer } from './webgl/documentRenderer'
+export { addCanvasForWorker } from './three/pageCanvas'
+export { isWebWorker } from './lib/simpleUtils'
 export { MC_RENDERER_DEBUG_OVERLAY_CLASS } from './lib/ui/newStats'
 
 // Main-menu background (title screen backdrop)
@@ -68,11 +94,11 @@ export type {
   V2MenuBackgroundOptions,
   MinecraftBlockGroupId
 } from './three/menuBackground'
+export { MenuBackgroundRenderer } from './webgl/menuBackground/renderer'
+export { WorldBlocksMenuBackground } from './webgl/menuBackground/worldBlocks'
 export {
-  MenuBackgroundRenderer,
   ClassicMenuBackground,
   V2MenuBackground,
-  WorldBlocksMenuBackground,
   MENU_BACKGROUND_MC_VERSION,
   V2_SCENE_IDS,
   V2_CAMERA_IDS,

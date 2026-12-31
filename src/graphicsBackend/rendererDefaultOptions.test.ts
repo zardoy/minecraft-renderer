@@ -22,6 +22,15 @@ describe('migrateRendererOptions', () => {
     expect(saved.newVersionsLighting).toBe(false)
     expect(saved).not.toHaveProperty('migratedNewVersionsLightingDefault')
   })
+
+  it('turns a far land distance of 0 into the switch being off', () => {
+    const off: Record<string, unknown> = { farLandDistance: 0 }
+    migrateRendererOptions(off)
+    expect(off).toEqual({ farLand: false })
+    const on: Record<string, unknown> = { farLandDistance: 20 }
+    migrateRendererOptions(on)
+    expect(on).toEqual({ farLandDistance: 20 })
+  })
 })
 
 describe('newer-version lighting defaults', () => {
@@ -112,7 +121,6 @@ describe('visual profiles', () => {
     expect(rendererOptionPerformanceLevel('bloom', false)).toBe('moderate')
     expect(rendererOptionPerformanceLevel('bloom', true)).toBe('moderate')
     expect(rendererOptionPerformanceLevel('antialiasing', 'off')).toBe('light')
-    expect(rendererOptionPerformanceLevel('rendererMesher', 'wasm')).toBeUndefined()
   })
 
   it('detects the active profile and reports custom settings as undefined', () => {

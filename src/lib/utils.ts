@@ -55,10 +55,22 @@ export const createCanvas = (width: number, height: number): OffscreenCanvas => 
   return canvas as unknown as OffscreenCanvas // todo-low
 }
 
+/** A picture kept in normal memory. One made from the canvas itself can live on the graphics card and is empty after the graphics process crashed. */
+export const bitmapInMemory = async (canvas: HTMLCanvasElement | OffscreenCanvas): Promise<ImageBitmap> => {
+  const context = canvas.getContext('2d') as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D
+  return createImageBitmap(context.getImageData(0, 0, canvas.width, canvas.height))
+}
+
 export async function loadImageFromUrl(imageUrl: string): Promise<ImageBitmap> {
   const response = await fetch(imageUrl)
   const blob = await response.blob()
-  return createImageBitmap(blob)
+  try {
+    return await createImageBitmap(blob)
+  } catch (err) {
+    // the browser's own message ("Cannot create an ImageBitmap from an empty buffer") does not say which image. data: urls are long
+    const shortUrl = imageUrl.length > 200 ? `${imageUrl.slice(0, 200)}...` : imageUrl
+    throw new Error(`Could not load image ${shortUrl} (HTTP ${response.status}, ${blob.size} bytes)`, { cause: err })
+  }
 }
 
 export const versionToNumber = (ver: string) => {

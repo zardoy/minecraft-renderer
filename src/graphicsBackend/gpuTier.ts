@@ -24,6 +24,21 @@ export function detectGpuRenderer(): string | undefined {
   return cachedRenderer ?? undefined
 }
 
+/** The same in a worker, from an OffscreenCanvas; undefined where workers have no WebGL. Not cached: ask once. */
+export function detectGpuRendererInWorker(): string | undefined {
+  if (typeof OffscreenCanvas === 'undefined') return undefined
+  try {
+    const canvas = new OffscreenCanvas(1, 1)
+    const gl = (canvas.getContext('webgl2') ?? canvas.getContext('webgl')) as WebGLRenderingContext | null
+    if (!gl) return undefined
+    const renderer = readGpuRenderer(gl)
+    gl.getExtension('WEBGL_lose_context')?.loseContext()
+    return renderer
+  } catch {
+    return undefined
+  }
+}
+
 /** Renderer string of an existing context (unmasked when the browser allows it): works in a worker too. */
 export function readGpuRenderer(gl: WebGLRenderingContext | WebGL2RenderingContext): string | undefined {
   try {
@@ -55,6 +70,13 @@ export function isWeakMobileGpu(renderer: string | undefined): boolean {
 export function weakGpuDefaults(weak: boolean) {
   return {
     sunShadows: (weak ? 'off' : 'normal') as 'off' | 'normal' | 'soft',
+    waterEffects: !weak,
+    /**
+     * Shorter on weak phones: every chunk packet of a server takes the main thread 3 to 4 ms. Walking on play.mcraft.fun with a Mali-G52 and
+     * two real chunks: 6 chunks of land cost 2 FPS and no additional long frames, 12 chunks up to 10 FPS and a few frames over 50 ms.
+     */
+    farLand: true,
+    farLandDistance: weak ? 6 : 32,
     colorGrading: (weak ? 'off' : 'warm') as 'off' | 'warm' | 'cinematic' | 'vivid',
     /**
      * One mesher worker instead of two: on a Mali-G57 phone (8 cores) the second worker competed with the main thread, a 20 s walk over

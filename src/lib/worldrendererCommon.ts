@@ -2,80 +2,73 @@
 import { EventEmitter } from 'events'
 import { Vec3 } from 'vec3'
 import TypedEmitter from 'typed-emitter'
-import { WorldBlockProvider } from 'mc-assets/dist/worldBlockProvider'
 import { subscribeKey } from 'valtio/utils'
 import { proxy, subscribe } from 'valtio'
+import type { IndexedData } from 'minecraft-data'
 import type { ResourcesManagerTransferred } from '../resourcesManager/resourcesManager'
-import { dynamicMcDataFiles } from './buildSharedConfig.mjs'
-import { getMesherVersionTables } from './mesherMcDataSupply'
-import { MesherResultQueue } from './mesherResultQueue'
 import { DisplayWorldOptions, GraphicsInitOptions, RendererReactiveState, SoundSystem, UpdateCameraOptions } from '../graphicsBackend/types'
 import {
-  HighestBlockInfo,
   CustomBlockModels,
   BlockStateModelInfo,
   getBlockAssetsCacheKey,
   MesherConfig,
-  MesherMainEvent,
-  SECTION_HEIGHT
+  SECTION_HEIGHT,
+  type MesherGeometryOutput
 } from '../mesher-shared/shared'
-import { classifyRemesh, classifyUnchangedRemesh, noteDirtyReason, sectionTrace, setSectionTraceEnabled, traceSection } from './sectionTrace'
-import { RangeSkippedSections } from './rangeSkippedSections'
-import { chunkPos } from './simpleUtils'
-import { addNewStat, MC_RENDERER_DEBUG_OVERLAY_CLASS, removeAllStats, updatePanesVisibility, updateStatText } from './ui/newStats'
 import { getPlayerStateUtils } from '../graphicsBackend/playerState'
-// TODO: Fix PlayerStateRenderer and PlayerStateUtils imports
-type PlayerStateUtils = ReturnType<typeof getPlayerStateUtils>
-import { MesherLogReader } from './mesherlogReader'
-import { setSkinsConfig } from './utils/skins'
-import { calculateSkyLightSimple } from './skyLight'
-import { WorldViewWorker } from '../worldView'
-import { bindAbortableEmitterListener, bindAbortableListener } from './bindAbortableListener'
-import { generateSpiralMatrix } from './spiral'
-import { PlayerStateReactive } from '../playerState/playerState'
-import { IndexedData } from 'minecraft-data'
-import { WorldRendererConfig } from '../graphicsBackend/config'
-import { CameraCollisionBlockCache } from '../three/cameraCollisionBlockCache'
-import { RendererLightCache } from '../lighting/cache/rendererLightCache'
+import type { WorldRendererConfig } from '../graphicsBackend/config'
+import type { PlayerStateReactive } from '../playerState/playerState'
+import type { WorldView, WorldViewWorker, LoadChunkData, WorldViewRequest } from '../worldView'
+import { getCameraCollisionSolidityTable, isStateIdSolidForCameraCollision } from '../three/cameraCollisionSolidity'
+import { THIRD_PERSON_DISTANCE } from '../three/thirdPersonCamera'
 import { resolveLightingMode, type LightingDebugInfo } from '../lighting/lightingDebugInfo'
-import { ClientLightCoordinator, type ClientLightHost } from '../lighting/coordinator/clientLightCoordinator'
-import {
-  bumpClientLightTraceSessionEpoch,
-  ingestRemoteClientLightTraceMessage,
-  isClientLightTraceEnabled,
-  isClientLightTraceMessage,
-  maybeEnableClientLightTraceFromLocation,
-  recordClientLightTrace,
-  setClientLightTraceConfigListener
-} from '../lighting/debug/clientLightTrace'
-import {
-  LIGHT_OWNER_WORKER_SCRIPT,
-  shouldAcceptMeshGeometry,
-  shouldSpawnClientLightOwner,
-  skyLightEnabledFromRendererState
-} from '../lighting/owner/clientLightOwner'
-import { shouldDispatchCoveringRemesh, validateMeshResultVersions } from '../lighting/versioning/clientLightVersions'
-import type { FeedChunkPacketPayload } from '../worldView/types'
-import { versionToNumber } from './utils'
-import { parseColumn } from './columnSectionStates'
+import { getBlockTraits } from '../mesher-shared/blockTraits'
+import { calculatedLightBlockReason, worldLightOptions } from '../world-mesher/lightOptions'
+import type { WorldOptions } from '../world-mesher/messages'
+import { meshSignature } from '../world-mesher/meshSignature'
+import type { SectionResult } from '../world-mesher/sectionResults'
+import { WorldClient } from '../world-mesher/worldClient'
+import { bindAbortableEmitterListener, bindAbortableListener } from './bindAbortableListener'
+import { dynamicMcDataFiles } from './buildSharedConfig.mjs'
+import { startWorker } from './inlinedWorkers'
+import { getMesherVersionTables } from './mesherMcDataSupply'
+import { chunkPos } from './simpleUtils'
+import { calculateSkyLightSimple } from './skyLight'
+import { generateSpiralMatrix } from './spiral'
+import { addNewStat, MC_RENDERER_DEBUG_OVERLAY_CLASS, removeAllStats, updatePanesVisibility, updateStatText } from './ui/newStats'
+import { setSkinsConfig } from './utils/skins'
 
-function mod(x, n) {
-  return ((x % n) + n) % n
-}
+type PlayerStateUtils = ReturnType<typeof getPlayerStateUtils>
 
-/** Main-thread time one task may spend adding queued columns before it yields (the rest continues in the next task). */
-const ADD_COLUMNS_SLICE_MS = 6
+/** Settings that are part of every mesh: when one changes, everything is meshed again. */
+const MESHER_CONFIG_KEYS = [
+  'enableLighting',
+  'smoothLighting',
+  'shadingTheme',
+  'cardinalLight',
+  'debugModelVariant',
+  'clipWorldBelowY',
+  'extraBlockRenderers',
+  'shaderCubeBlocks'
+] as const
+/** Settings the world worker was started with: when one changes, the chunks have to go through it again. */
+const WORLD_CONFIG_KEYS = ['enableLighting', 'enableClientLight', 'trustColumnLight', 'clipWorldBelowY'] as const
 
-export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any> {
+const blockColumnKey = (x: number, z: number) => `${Math.floor(x / 16) * 16},${Math.floor(z / 16) * 16}`
+
+/**
+ * What both renderers share: the connection to the world (`WorldView`), the workers that turn it into geometry (`WorldClient`), and which
+ * chunks and sections are shown. A renderer only puts finished sections on the screen (`showSection`) and draws.
+ *
+ * Keys: chunks are "x,z" and sections "x,y,z", in blocks.
+ */
+export abstract class WorldRendererCommon {
   worldReadyResolvers = Promise.withResolvers<void>()
   worldReadyPromise = this.worldReadyResolvers.promise
   timeOfTheDay = 0
-  lastMesherSkyLight = 15
   worldSizeParams = { minY: 0, worldHeight: 256 }
-  /** Block columns for third-person voxel DDA (renderer thread). */
-  cameraCollisionBlockCache: CameraCollisionBlockCache
-  /** Packed block/sky light for entity sampling (renderer thread). */
-  rendererLightCache: RendererLightCache
+  /** All heights (world Y) sections were shown at. Chunks of a dimension that was higher may still be there when the new one starts. */
+  protected readonly shownRange = { minY: 0, maxY: 256 }
   reactiveDebugParams = proxy({
     stopRendering: false,
     chunksRenderAboveOverride: undefined as number | undefined,
@@ -91,157 +84,81 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
   })
 
   active = false
+  /** Has the world's blocks and light in a worker and turns them into geometry. */
+  readonly mesher = new WorldClient({
+    createWorker: startWorker,
+    isLoaded: (sx, sz) => !!this.loadedChunks[`${sx * 16},${sz * 16}`],
+    show: results => this.showSections(results),
+    onHeightmap: (cx, cz, heightmap) => {
+      this.reactiveState.world.heightmaps[`${cx},${cz}`] = heightmap
+    },
+    onModelInfo: info => {
+      for (const [cacheKey, modelInfo] of Object.entries(info)) this.blockStateModelInfo.set(cacheKey, modelInfo)
+    },
+    onStats: ({ waiting, running }) => {
+      this.reactiveState.world.mesherWork = waiting > 0 || running > 0
+    },
+    onLand: (cx, cz, cells) => this.showLand?.(cx, cz, cells),
+    onLandOutdated: () => this.landOutdated?.(),
+    onUnknownLand: chunks => this.askForLand(chunks),
+    reloadChunks: () => void this.requestLoadedChunksReload()
+  })
 
-  // #region CHUNK & SECTIONS TRACKING
-  loadedChunks = {} as Record<string, boolean> // data is added for these chunks and they might be still processing
-
-  finishedChunks = {} as Record<string, boolean> // these chunks are fully loaded into the world (scene)
-
-  finishedSections = {} as Record<string, boolean> // these sections are fully loaded into the world (scene)
-
-  // loading sections (chunks)
-  sectionsWaiting = new Map<string, number>()
-  /** Columns handed to the light engine so far (compare with the engine's fallback relights in `getSectionsDebugState`) */
-  columnsIngestedForLight = 0
-  /** Why the remesh requests made right now are made (for the section trace only) */
-  private dirtyReason = 'other'
-  /** Remesh requests dropped for being out of the camera chunk's range, sent again when the camera chunk changes (see `RangeSkippedSections`) */
-  private readonly rangeSkipped = new RangeSkippedSections()
-  /** Diagnostics: last few `addColumn` calls per chunk key (time + whether it was a light update). */
-  columnLoadLog = new Map<string, Array<{ time: number; light: boolean }>>()
-
-  queuedChunks = new Set<string>()
-  queuedFunctions = [] as Array<() => void>
-  // #endregion
+  /** Chunks the workers have, they may still be processing them. */
+  loadedChunks = {} as Record<string, boolean>
+  /** Chunks that are completely on the screen. */
+  finishedChunks = {} as Record<string, boolean>
+  /** Sections that are on the screen, those without anything to draw included. */
+  finishedSections = {} as Record<string, boolean>
+  /** What happened before the workers were started. */
+  private beforeInit: Array<() => void> = []
+  /** Those of them that have a mesh, for debugging. */
+  private readonly meshedSections = new Set<string>()
+  /** With `debugMeshSignatures`: checksum of the mesh each section shows. */
+  readonly shownSignatures = new Map<string, string>()
 
   renderUpdateEmitter = new EventEmitter() as unknown as TypedEmitter<{
-    dirty(pos: Vec3, value: boolean): void
-    update(/* pos: Vec3, value: boolean */): void
+    update(): void
     chunkFinished(key: string): void
-    heightmap(key: string, heightmap: Int16Array): void
   }>
-  customTexturesDataUrl = undefined as string | undefined
-  workers: any[] = []
-  /** Client light owner session and the version bookkeeping that keeps owner-lit meshes consistent. */
-  readonly lightCoordinator = new ClientLightCoordinator(this.createLightHost())
   viewerChunkPosition?: Vec3
-  // Last viewer chunk-grid coords for which `onViewerChunkPositionChanged`
-  // fired — throttles the hook to chunk-grid changes.
-  private lastViewerChunkGridX?: number
-  private lastViewerChunkGridZ?: number
-  lastCamUpdate = 0
-  droppedFpsPercentage = 0
+  private viewerSection = ''
   initialChunkLoadWasStartedIn: number | undefined
-  initialChunksLoad = true
-  enableChunksLoadDelay = false
-  texturesVersion?: string
   viewDistance = -1
   onRenderDistanceChanged?: (viewDistance: number) => void
   chunksLength = 0
   allChunksFinished = false
-  messageQueue = new MesherResultQueue()
-  isProcessingQueue = false
-  ONMESSAGE_TIME_LIMIT = 30 // ms
 
-  handleResize = () => {}
-  highestBlocksByChunks = new Map<string, { [chunkKey: string]: HighestBlockInfo }>()
-  blockEntities = {}
-
-  workersProcessAverageTime = 0
-  workersProcessAverageTimeCount = 0
-  maxWorkersProcessTime = 0
-  workersPreAverageTime = 0
-  workersWasmAverageTime = 0
-  workersPostAverageTime = 0
-  workersPhaseSampleCount = 0
-  // Pre-stage substage averages (column-mode perf instrumentation).
-  workersPreTargetConvertAverageTime = 0
-  workersPreNeighborConvertAverageTime = 0
-  workersPreNeighborCountAverage = 0
-  workersPreTypedArrayBuildAverageTime = 0
-  workersPreOtherAverageTime = 0
-  // Cumulative cache hit/miss counters (column-mode conversion cache).
-  workersPreCacheHitsTotal = 0
-  workersPreCacheMissesTotal = 0
-  workersPreWasmParseHitsTotal = 0
-  workersPreWasmParseMissesTotal = 0
-  private static readonly PHASE_PERF_LOG_INTERVAL = 64
-  geometryReceiveCount = {} as Record<number, number>
+  private shownSinceStats = 0
+  geometryReceiveCountPerSec = 0
+  /** Time the renderer spent on putting sections on the screen (`getSectionsDebugState`). */
+  showTimeMs = 0
   allLoadedIn: undefined | number
   onWorldSwitched = [] as Array<() => void>
   renderTimeMax = 0
   renderTimeAvg = 0
   renderTimeAvgCount = 0
-  edgeChunks = {} as Record<string, boolean>
-  lastAddChunk = null as null | {
-    timeout: any
-    x: number
-    z: number
-  }
-  neighborChunkUpdates = true
-  lastChunkDistance = 0
-  debugStopGeometryUpdate = false
+  private lastChunkDistance = 0
 
+  /** By chunk, then by block "x,y,z". */
   protocolCustomBlocks = new Map<string, CustomBlockModels>()
-  private mesherPoolSnapshot = {
-    mesherWorkers: -1,
-    wasmMesher: false,
-    dedicatedChangeWorker: false
-  }
-  private mesherReconfigureQueue: Promise<void> = Promise.resolve()
-  private heightmapDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>()
-
-  // Geometry throttle: first dirty per section is instant, subsequent within window are grouped
-  private sectionDirtyCount = new Map<string, number>()
-  /**
-   * End of each section's throttle window (Date.now() ms). Every window is GEOMETRY_THROTTLE_DELAY long, so insertion order is deadline
-   * order and one timer serves them all: a timer per section cost a large part of each column load (5 sections dirty per section loaded).
-   */
-  private sectionDirtyDeadlines = new Map<string, number>()
-  private sectionDirtyFlushTimer: ReturnType<typeof setTimeout> | undefined
-  private sectionDirtyPendingArgs = new Map<string, { pos: Vec3; value: boolean; useChangeWorker: boolean; urgent?: boolean }>()
-  private sectionDirtyLightMeta = new Map<string, { lightPublicationVersion: number; worldGeneration?: number }>()
-  /**
-   * Sections made dirty by a block change since their last mesh. A section that gets its first mesh this way (e.g. the solid stone behind
-   * a broken block) shows at once: fading it in like newly loaded terrain showed the sky through the hole for the fade time.
-   */
-  readonly blockChangedSections = new Set<string>()
-  /**
-   * Id of the mesher geometry each section shows. Sent with every remesh request, so the mesher can answer `unchanged` instead of the same
-   * mesh again (`mesherUnchangedReplies`).
-   */
-  readonly installedGeometryIds = new Map<string, number>()
-  /** sections whose next mesh must come in full (an `unchanged` reply did not match what is shown) */
-  private readonly forceGeometrySections = new Set<string>()
-  /**
-   * State last applied per block position, for recent changes only (bounded). The server confirming a block the client already placed or
-   * broke sets the same state again a few ms later; re-meshing for it doubled the work of every placement. Cleared for a column when its
-   * data is replaced or unloaded.
-   */
-  private readonly recentBlockStates = new Map<string, number>()
-  private static readonly GEOMETRY_THROTTLE_THRESHOLD = 1
-  private static readonly GEOMETRY_THROTTLE_DELAY = 100 // ms
-
   blockStateModelInfo = new Map<string, BlockStateModelInfo>()
+  private setupTimer?: ReturnType<typeof setTimeout>
+  private readonly cameraSolidity: Uint8Array
 
-  abstract outputFormat: 'threeJs' | 'webgpu'
-  worldBlockProvider!: WorldBlockProvider
   soundSystem: SoundSystem | undefined
 
   abstract changeBackgroundColor(color: [number, number, number]): void
   abstract changeCardinalLight(cardinalLight: string): void
 
-  /** Override in subclass to check if any enabled module requires heightmap data */
-  protected anyModuleRequiresHeightmap(): boolean {
-    return false
-  }
-
-  /**
-   * Effective instanced cube-shader path (config + runtime caps).
-   * WorldRendererThree adds WebGL2; worker uses {@link getMesherConfig}.shaderCubeBlocks.
-   */
+  /** Full blocks through the instanced cube shader (config + what the GPU can do). */
   protected isShaderCubeBlocksEnabled(): boolean {
     return this.worldRendererConfig.shaderCubeBlocks === true
+  }
+
+  /** Leaves and grass blocks on the shader cube path; WebGPU only so far. */
+  protected isShaderCubeCutoutEnabled(): boolean {
+    return false
   }
 
   shaderCubeBlocksEnabled(): boolean {
@@ -252,19 +169,11 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
   playerStateReactive: PlayerStateReactive
   playerStateUtils: PlayerStateUtils
   reactiveState: RendererReactiveState
-  mesherLogReader: MesherLogReader | undefined
-  forceCallFromMesherReplayer = false
-  stopMesherMessagesProcessing = false
 
   abortController = new AbortController()
-  private valtioUnsubs: Array<() => void> = []
+  protected valtioUnsubs: Array<() => void> = []
   lastRendered = 0
   renderingActive = true
-  geometryReceiveCountPerSec = 0
-  mesherLogger = {
-    contents: [] as string[],
-    active: new URL(location.href).searchParams.get('mesherlog') === 'true'
-  }
   currentRenderedFrames = 0
   fpsAverage = 0
   lastFps = 0
@@ -272,9 +181,6 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
   fpsSamples = 0
   backendInfoReport = '-'
   chunksFullInfo = '-'
-  workerCustomHandleTime = 0
-  /** geometry array bytes received from the mesher, and not sent because the mesh was unchanged (debug stat) */
-  readonly geometryBytes = { received: 0, skipped: 0 }
 
   get version() {
     return this.displayOptions.version
@@ -284,25 +190,29 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     return (this.initOptions.config.statsVisible ?? 0) > 1
   }
 
+  // for the client's benchmark
+  get workersProcessAverageTime() {
+    return this.mesher.jobTime.average
+  }
+
+  get workersProcessAverageTimeCount() {
+    return this.mesher.jobTime.count
+  }
+
+  get maxWorkersProcessTime() {
+    return this.mesher.jobTime.max
+  }
+
   constructor(
     public readonly resourcesManager: ResourcesManagerTransferred,
     public displayOptions: DisplayWorldOptions,
     public initOptions: GraphicsInitOptions
   ) {
-    this.cameraCollisionBlockCache = new CameraCollisionBlockCache(this.displayOptions.version)
-    this.rendererLightCache = new RendererLightCache(this.displayOptions.version)
-    this.snapshotInitialValues()
+    this.cameraSolidity = getCameraCollisionSolidityTable(this.displayOptions.version)
     this.worldRendererConfig = displayOptions.inWorldRenderingConfig
     this.playerStateReactive = displayOptions.playerStateReactive!
     this.playerStateUtils = getPlayerStateUtils(this.playerStateReactive)
     this.reactiveState = displayOptions.rendererState!
-    if (this.worldRendererConfig.debugSectionTrace) setSectionTraceEnabled(true)
-    maybeEnableClientLightTraceFromLocation()
-    if (isClientLightTraceEnabled()) bumpClientLightTraceSessionEpoch()
-    setClientLightTraceConfigListener(() => {
-      this.lightCoordinator.syncTraceConfig()
-    })
-    // this.mesherLogReader = new MesherLogReader(this)
     this.renderUpdateEmitter.on('update', () => {
       const loadedChunks = Object.keys(this.finishedChunks).length
       updateStatText('loaded-chunks', `${loadedChunks}/${this.chunksLength} chunks (${this.lastChunkDistance}/${this.viewDistance})`)
@@ -313,8 +223,8 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     this.connect(this.displayOptions.worldView as any)
 
     const chunksUpdateInterval = setInterval(() => {
-      this.geometryReceiveCountPerSec = Object.values(this.geometryReceiveCount).reduce((acc, curr) => acc + curr, 0)
-      this.geometryReceiveCount = {}
+      this.geometryReceiveCountPerSec = this.shownSinceStats * 2
+      this.shownSinceStats = 0
       updatePanesVisibility(this.displayAdvancedStats)
       this.updateChunksStats()
     }, 500)
@@ -342,22 +252,19 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     this.currentRenderedFrames = 0
   }
 
-  logWorkerWork(message: string | (() => string)) {
-    if (!this.mesherLogger.active) return
-    this.mesherLogger.contents.push(typeof message === 'function' ? message() : message)
-  }
-
   async init() {
     if (this.active) throw new Error('WorldRendererCommon is already initialized')
 
-    await Promise.all([
-      this.resetWorkers(),
-      (async () => {
-        if (this.resourcesManager.currentResources?.allReady) {
-          await this.updateAssetsData()
-        }
-      })()
-    ])
+    // the scripts of the workers are part of the page in single file builds
+    if (typeof document !== 'undefined' && document?.readyState === 'loading') {
+      await new Promise(resolve => {
+        document.addEventListener('DOMContentLoaded', resolve)
+      })
+    }
+    if (this.abortController.signal.aborted) return
+    this.active = true
+    this.mesher.setWorkerCount(this.worldRendererConfig.mesherWorkers)
+    if (this.resourcesManager.currentResources?.allReady) await this.updateAssetsData()
 
     const onAssetsTexturesUpdated = async () => {
       if (!this.active) return
@@ -367,261 +274,112 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
 
     this.watchReactivePlayerState()
     this.watchReactiveConfig()
-    this.watchMesherPoolConfig()
+    for (const happened of this.beforeInit.splice(0)) happened()
     this.worldReadyResolvers.resolve()
   }
 
-  snapshotInitialValues() {}
-
-  wasChunkSentToWorker(chunkKey: string) {
-    return this.loadedChunks[chunkKey]
-  }
-
-  async getHighestBlocks(chunkKey: string) {
-    return this.highestBlocksByChunks.get(chunkKey)
+  /** The world does not wait for the renderer: what comes before `init` is done is kept, in order. */
+  private onceActive(action: () => void) {
+    if (this.active && this.beforeInit.length === 0) action()
+    else this.beforeInit.push(action)
   }
 
   updateCustomBlock(chunkKey: string, blockPos: string, model: string) {
-    this.protocolCustomBlocks.set(chunkKey, {
-      ...this.protocolCustomBlocks.get(chunkKey),
-      [blockPos]: model
+    const models = { ...this.protocolCustomBlocks.get(chunkKey), [blockPos]: model }
+    this.protocolCustomBlocks.set(chunkKey, models)
+    this.onceActive(() => {
+      if (!this.loadedChunks[chunkKey]) return
+      const [x, y, z] = blockPos.split(',').map(Number) as [number, number, number]
+      this.mesher.setCustomModels(x >> 4, z >> 4, y >> 4, models)
     })
-    this.logWorkerWork(() => `-> updateCustomBlock ${chunkKey} ${blockPos} ${model} ${this.wasChunkSentToWorker(chunkKey)}`)
-    if (this.wasChunkSentToWorker(chunkKey)) {
-      const [x, y, z] = blockPos.split(',').map(Number)
-      this.setBlockStateId(new Vec3(x, y, z), undefined)
-    }
   }
 
   async getBlockInfo(blockPos: { x: number; y: number; z: number }, stateId: number) {
-    const CHUNK_SIZE = 16
-    const chunkKey = `${Math.floor(blockPos.x / CHUNK_SIZE) * CHUNK_SIZE},${Math.floor(blockPos.z / CHUNK_SIZE) * CHUNK_SIZE}`
-    const customBlockName = this.protocolCustomBlocks.get(chunkKey)?.[`${blockPos.x},${blockPos.y},${blockPos.z}`]
-    const cacheKey = getBlockAssetsCacheKey(stateId, customBlockName)
-    const modelInfo = this.blockStateModelInfo.get(cacheKey)
+    const customBlockName = this.protocolCustomBlocks.get(blockColumnKey(blockPos.x, blockPos.z))?.[`${blockPos.x},${blockPos.y},${blockPos.z}`]
+    const modelInfo = this.blockStateModelInfo.get(getBlockAssetsCacheKey(stateId, customBlockName))
     return {
       customBlockName,
       modelInfo
     }
   }
 
-  private getMesherWorkerScript(): 'wasm' | 'legacy' {
-    return this.worldRendererConfig.wasmMesher ? 'wasm' : 'legacy'
-  }
-
-  private createMesherWorker() {
-    const script = this.getMesherWorkerScript()
-    return initMesherWorker(
-      data => {
-        if (Array.isArray(data)) {
-          for (const message of data) this.messageQueue.push(message)
-        } else {
-          this.messageQueue.push(data)
-        }
-        void this.processMessageQueue('worker')
-      },
-      script === 'wasm' ? 'mesherWasm.js' : 'mesher.js'
-    )
-  }
-
-  initWorkers(numWorkers = this.worldRendererConfig.mesherWorkers) {
-    for (let i = 0; i < numWorkers; i++) {
-      this.workers.push(this.createMesherWorker())
-    }
-    this.lightCoordinator.maybeSpawn()
-    this.lightCoordinator.syncTraceConfig()
-  }
-
-  setClientLightProbe(points: Array<[number, number, number]>) {
-    this.lightCoordinator.setProbe(points)
-  }
-
-  hasClientLightOwner(): boolean {
-    return this.lightCoordinator.hasOwner()
-  }
-
-  getClientLightOwnerWorker(): Worker | null {
-    return this.lightCoordinator.getWorker()
-  }
-
-  getClientLightOwnerFailureReason(): string | null {
-    return this.lightCoordinator.getFailureReason()
-  }
-
   /** Lighting mode and the light at a world position, for the F3 debug overlay (see `formatLightingLine`). */
   getLightingDebugInfo(x: number, y: number, z: number): LightingDebugInfo {
-    const config = this.worldRendererConfig
-    const running = this.hasClientLightOwner()
-    const raw = this.rendererLightCache.getRawLight(Math.floor(x), Math.floor(y), Math.floor(z))
+    const { stats, options, failure, watched } = this.mesher
+    const light = watched.getLight(Math.floor(x), Math.floor(y), Math.floor(z))
     return {
-      mode: resolveLightingMode(config.enableLighting, running),
-      block: raw?.block,
-      sky: raw?.sky,
-      clientEngineUnavailableReason: config.enableClientLight === true && !running ? this.getClientLightOwnerFailureReason() : null
+      mode: resolveLightingMode(this.worldRendererConfig.enableLighting, !!options?.light.tables && failure === undefined),
+      block: light === undefined ? undefined : light & 15,
+      sky: light === undefined ? undefined : light >> 4,
+      clientEngineUnavailableReason: failure ?? calculatedLightBlockReason(this.version, this.worldRendererConfig),
+      chunks: stats && { fromServer: stats.litByServer, calculated: stats.calculated, waitedInVain: stats.lightGaveUp }
     }
   }
 
-  columnIncarnationFor(columnKey: string): number {
-    return this.lightCoordinator.columnIncarnationFor(columnKey)
+  /**
+   * Light for what is not part of a section, like entities: block light in the low half, sky light in the high half. Above and below the
+   * world it is that of the open sky. Unknown for a moment where nothing was read before.
+   */
+  readonly lightAt = (x: number, y: number, z: number): number | undefined => {
+    const { minY, worldHeight } = this.worldSizeParams
+    if (y < minY || y >= minY + worldHeight) return this.mesher.options?.light.hasSkyLight === false ? 0 : 0xf0
+    return this.mesher.watched.getLight(x, y, z)
   }
 
-  private createLightHost(): ClientLightHost {
-    // eslint-disable-next-line @typescript-eslint/no-this-alias
-    const renderer = this
-    return {
-      get version() {
-        return renderer.version
-      },
-      get workers() {
-        return renderer.workers
-      },
-      get rendererLightCache() {
-        return renderer.rendererLightCache
-      },
-      get worldRendererConfig() {
-        return renderer.worldRendererConfig
-      },
-      get worldSizeParams() {
-        return renderer.worldSizeParams
-      },
-      get playerStateReactive() {
-        return renderer.playerStateReactive
-      },
-      get sectionsWaiting() {
-        return renderer.sectionsWaiting
-      },
-      get loadedChunks() {
-        return renderer.loadedChunks
-      },
-      get sectionDirtyLightMeta() {
-        return renderer.sectionDirtyLightMeta
-      },
-      getSectionHeight: () => renderer.getSectionHeight(),
-      getWorkerNumber: (pos, updateAction) => renderer.getWorkerNumber(pos, updateAction),
-      setSectionDirty: (pos, value, useChangeWorker) => renderer.setSectionDirty(pos, value, useChangeWorker),
-      dispatchDirtyImmediate: (pos, value, useChangeWorker) => renderer._dispatchDirtyImmediate(pos, value, useChangeWorker),
-      createLightOwnerWorker: onMessage => initMesherWorker(onMessage, LIGHT_OWNER_WORKER_SCRIPT)
-    }
-  }
-
-  feedChunkPacket(payload: FeedChunkPacketPayload) {
-    const { kind, ...rest } = payload
-    const message = { type: kind, ...rest }
-    const isLightPacket = kind === 'setUpdateLightV17' || kind === 'setUpdateLightV16'
-    const ownerSession = this.lightCoordinator.session
-    if (ownerSession && isLightPacket) {
-      ownerSession.pushRawUpdateLight(kind, rest as Record<string, unknown>)
-      if (ownerSession.isReady) return
-    }
-    for (const worker of this.workers) {
-      worker.postMessage(message)
-    }
-  }
-
-  private syncMesherPoolSnapshot() {
-    this.mesherPoolSnapshot = {
-      mesherWorkers: this.worldRendererConfig.mesherWorkers,
-      wasmMesher: this.worldRendererConfig.wasmMesher,
-      dedicatedChangeWorker: this.worldRendererConfig.dedicatedChangeWorker
-    }
-  }
-
-  private watchMesherPoolConfig() {
-    this.syncMesherPoolSnapshot()
-
-    const tryReconfigure = () => {
-      const cfg = this.worldRendererConfig
-      const snap = this.mesherPoolSnapshot
-      if (cfg.mesherWorkers === snap.mesherWorkers && cfg.wasmMesher === snap.wasmMesher && cfg.dedicatedChangeWorker === snap.dedicatedChangeWorker) {
-        return
+  /**
+   * Every frame, in first person too: the blocks that can stop the third-person camera are known before the player changes the view or runs
+   * into the next section.
+   */
+  protected keepBlocksAroundCamera({ x, y, z }: { x: number; y: number; z: number }) {
+    const { minY, worldHeight } = this.worldSizeParams
+    // smaller than a section: its corners are in all sections it touches
+    const reach = THIRD_PERSON_DISTANCE + 1
+    for (const by of [Math.floor(y - reach), Math.floor(y + reach)]) {
+      if (by < minY || by >= minY + worldHeight) continue
+      for (const bx of [Math.floor(x - reach), Math.floor(x + reach)]) {
+        for (const bz of [Math.floor(z - reach), Math.floor(z + reach)]) this.mesher.watched.getBlockState(bx, by, bz)
       }
-      this.syncMesherPoolSnapshot()
-      this.enqueueMesherWorkersReconfigure()
-    }
-
-    for (const key of ['mesherWorkers', 'wasmMesher', 'dedicatedChangeWorker'] as const) {
-      this.valtioUnsubs.push(this.onReactiveConfigUpdated(key, tryReconfigure, false))
     }
   }
 
-  private enqueueMesherWorkersReconfigure() {
-    this.mesherReconfigureQueue = this.mesherReconfigureQueue
-      .then(() => this.reconfigureMesherWorkers())
-      .catch(err => {
-        console.error('[Mesher] Failed to reconfigure workers:', err)
-      })
-  }
-  private clearMesherPendingState() {
-    this.sectionsWaiting.clear()
-    this.rangeSkipped.clear()
-    this.columnLoadLog.clear()
-    this.toWorkerMessagesQueue = {}
-    this.queueAwaited = false
-    this.messageQueue.clear()
-    this.isProcessingQueue = false
-    this.clearSectionDirtyWindows()
-    this.sectionDirtyCount.clear()
-    this.sectionDirtyPendingArgs.clear()
-    this.sectionDirtyLightMeta.clear()
-    this.blockChangedSections.clear()
-    this.installedGeometryIds.clear()
-    this.forceGeometrySections.clear()
-    this.recentBlockStates.clear()
-    this.lightCoordinator.clearPendingMesherState()
-    this.reactiveState.world.mesherWork = false
-  }
-
-  private terminateAllMesherWorkers() {
-    for (const worker of this.workers) {
-      worker.terminate()
-    }
-    this.workers = []
-  }
-
-  private async bootstrapMesherWorkers() {
-    if (this.workers.length === 0) return
-
-    this.sendMesherMcData()
-    await this.updateAssetsData()
-    this.logWorkerWork('# mesher workers bootstrapped')
-  }
-
-  async reconfigureMesherWorkers() {
-    if (!this.active) return
-
-    this.clearMesherPendingState()
-    // Worker topology revisions belong to the previous mesher lifetime.
-    // Reloaded columns replay owner snapshots through identical ingest.
-    this.lightCoordinator.forgetRequiredTopology()
-    // the light engine runs with the WASM mesher only: stop it before legacy workers take over (initWorkers starts it for WASM ones)
-    if (!this.worldRendererConfig.wasmMesher) this.lightCoordinator.terminate()
-    this.terminateAllMesherWorkers()
-    this.initWorkers()
-    await this.bootstrapMesherWorkers()
-    if (!this.active) return
-
-    await this.requestLoadedChunksReload()
+  /** Whether a block stops the third-person camera. One that is not known yet does not: the camera would jump into the player's head. */
+  readonly isSolidForCamera = (x: number, y: number, z: number): boolean => {
+    const { minY, worldHeight } = this.worldSizeParams
+    if (y < minY || y >= minY + worldHeight || !this.loadedChunks[blockColumnKey(x, z)]) return false
+    const state = this.mesher.watched.getBlockState(x, y, z)
+    return state !== undefined && isStateIdSolidForCameraCollision(state, this.cameraSolidity)
   }
 
   private async requestLoadedChunksReload() {
     try {
-      const worldView = this.displayOptions.worldView as {
-        reloadLoadedChunks?: () => void | Promise<void>
-      }
-
-      if (typeof worldView.reloadLoadedChunks === 'function') {
-        await worldView.reloadLoadedChunks()
-        return
-      }
-
-      const workerScope = globalThis as typeof globalThis & { WorkerGlobalScope?: typeof WorkerGlobalScope }
-      if (typeof workerScope.WorkerGlobalScope !== 'undefined' && globalThis instanceof workerScope.WorkerGlobalScope) {
-        // eslint-disable-next-line no-restricted-globals
-        self.postMessage({ type: 'reloadLoadedChunks' })
-      }
+      await this.askWorldView({ type: 'reloadLoadedChunks' })
     } catch (err) {
-      console.error('[Mesher] Failed to reload chunks after worker reconfigure:', err)
+      console.error('[renderer] could not load the chunks again:', err)
     }
+  }
+
+  /** The world view is on the page; the renderer may be in a worker, where it only has a `WorldViewWorker`. */
+  private async askWorldView(request: WorldViewRequest) {
+    const worldView = this.displayOptions.worldView as WorldViewWorker | WorldView
+    if ('handleRequest' in worldView) await worldView.handleRequest(request)
+    else self.postMessage(request)
+  }
+
+  /** What is on the signs, heads and banners at these positions ("x,y,z"): comes to `showBlockEntityData`. */
+  requestBlockEntities(positions: string[]) {
+    this.askWorldView({ type: 'blockEntities', positions }).catch(err => {
+      console.error('[renderer] could not get the data of signs, heads and banners:', err)
+    })
+  }
+
+  protected showBlockEntityData?(data: Record<string, unknown>): void
+
+  /** Chunks the world view is asked about that it has not answered yet: the world generator is working on them. */
+  protected landInGenerator = 0
+
+  private askForLand(chunks: Int32Array) {
+    this.landInGenerator += chunks.length / 2
+    void this.askWorldView({ type: 'land', chunks })
   }
 
   onReactivePlayerStateUpdated<T extends keyof PlayerStateReactive>(key: T, callback: (value: PlayerStateReactive[T]) => void, initial = true) {
@@ -654,21 +412,11 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     this.valtioUnsubs.push(
       this.onReactivePlayerStateUpdated('backgroundColor', value => {
         this.changeBackgroundColor(value)
-      })
-    )
-    this.valtioUnsubs.push(
+      }),
       this.onReactivePlayerStateUpdated('cardinalLight', value => {
         this.changeCardinalLight(value)
-      })
-    )
-    this.valtioUnsubs.push(
-      this.onReactivePlayerStateUpdated(
-        'lightingDisabled',
-        value => {
-          this.lightCoordinator.session?.setSkyLightEnabled(skyLightEnabledFromRendererState({ lightingDisabled: value }))
-        },
-        false
-      )
+      }),
+      this.onReactivePlayerStateUpdated('lightingDisabled', () => this.checkWorldOptions(), false)
     )
   }
 
@@ -676,304 +424,111 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     this.valtioUnsubs.push(
       this.onReactiveConfigUpdated('fetchPlayerSkins', value => {
         setSkinsConfig({ apiEnabled: value })
-      })
+      }),
+      this.onReactiveConfigUpdated('mesherWorkers', count => this.mesher.setWorkerCount(count), false)
     )
-    this.valtioUnsubs.push(
-      this.onReactiveConfigUpdated(
-        'enableClientLight',
-        enabled => {
-          if (enabled) this.lightCoordinator.maybeSpawn()
-          else this.lightCoordinator.terminate()
-        },
-        false
-      )
-    )
+    for (const key of MESHER_CONFIG_KEYS) this.valtioUnsubs.push(this.onReactiveConfigUpdated(key, () => this.planSetup(), false))
+    for (const key of WORLD_CONFIG_KEYS) this.valtioUnsubs.push(this.onReactiveConfigUpdated(key, () => this.checkWorldOptions(), false))
   }
 
-  async processMessageQueue(source: string) {
-    if (this.isProcessingQueue || this.messageQueue.length === 0) return
-    this.logWorkerWork(`# ${source} processing queue`)
-    if (
-      // a block change result goes in now, not after waiting for a frame
-      this.messageQueue.urgentLength === 0 &&
-      this.lastRendered &&
-      performance.now() - this.lastRendered > this.ONMESSAGE_TIME_LIMIT &&
-      this.worldRendererConfig._experimentalSmoothChunkLoading &&
-      this.renderingActive
-    ) {
-      const start = performance.now()
-      await new Promise(resolve => {
-        requestAnimationFrame(resolve)
-      })
-      this.logWorkerWork(`# processing got delayed by ${performance.now() - start}ms`)
-    }
-    this.isProcessingQueue = true
+  // ── the world the workers have ──
 
-    const startTime = performance.now()
-    let processedCount = 0
-
-    while (this.messageQueue.length > 0) {
-      const processingStopped = this.stopMesherMessagesProcessing
-      if (!processingStopped) {
-        const data = this.messageQueue.shift()!
-        this.handleMessage(data)
-        processedCount++
-      }
-
-      // Check if we've exceeded the time limit
-      if (
-        processingStopped ||
-        (performance.now() - startTime > this.ONMESSAGE_TIME_LIMIT && this.renderingActive && this.worldRendererConfig._experimentalSmoothChunkLoading)
-      ) {
-        // If we have more messages and exceeded time limit, schedule next batch
-        if (this.messageQueue.length > 0) {
-          requestAnimationFrame(async () => {
-            this.isProcessingQueue = false
-            void this.processMessageQueue('queue-delay')
-          })
-          return
-        }
-        break
-      }
-    }
-
-    this.isProcessingQueue = false
-  }
-
-  handleMessage(rawData: any) {
-    const data = rawData as MesherMainEvent & {
-      worldGeneration?: number
-      lightPublicationVersion?: number
-      clientLightRequestId?: number
-      clientLightEditSeq?: number
-      clientLightSessionEpoch?: number
-    }
-    if (!this.active) return
-    if (isClientLightTraceMessage(rawData)) {
-      ingestRemoteClientLightTraceMessage(rawData)
-      return
-    }
-    this.mesherLogReader?.workerMessageReceived(data.type, data)
-    const staleOwnerGeometry = this.lightCoordinator.rejectStaleOwnerGeometry(data)
-    if (sectionTrace.enabled && data.type === 'geometry') {
-      const { change, because } = (data as { unchanged?: boolean }).unchanged
-        ? classifyUnchangedRemesh(data.key, staleOwnerGeometry)
-        : classifyRemesh(data.key, (data as { geometry?: Record<string, unknown> }).geometry, staleOwnerGeometry)
-      traceSection(data.key, {
-        e: 'geometry',
-        change,
-        because,
-        dropped: staleOwnerGeometry,
-        indices: (data as { geometry?: { indicesCount?: number } }).geometry?.indicesCount,
-        lightVersion: data.lightPublicationVersion,
-        worker: data.workerIndex
-      })
-    }
-    if (staleOwnerGeometry && data.type === 'geometry' && isClientLightTraceEnabled()) {
-      recordClientLightTrace({
-        phase: 'reject',
-        sectionKey: data.key,
-        requestId: data.clientLightRequestId,
-        editSeq: data.clientLightEditSeq,
-        sessionEpoch: data.clientLightSessionEpoch,
-        lightVersion: data.lightPublicationVersion,
-        worldGeneration: data.worldGeneration
-      })
-    }
-    if ((data.type !== 'geometry' || !this.debugStopGeometryUpdate) && !staleOwnerGeometry) {
-      const start = performance.now()
-      this.handleWorkerMessage(data as WorkerReceive)
-      this.workerCustomHandleTime += performance.now() - start
-    }
-    if (data.type === 'geometry') {
-      if (!staleOwnerGeometry && isClientLightTraceEnabled()) {
-        recordClientLightTrace({
-          phase: 'receive',
-          sectionKey: data.key,
-          requestId: data.clientLightRequestId,
-          editSeq: data.clientLightEditSeq,
-          sessionEpoch: data.clientLightSessionEpoch,
-          lightVersion: data.lightPublicationVersion,
-          worldGeneration: data.worldGeneration,
-          workerIndex: data.workerIndex
-        })
-      }
-      this.logWorkerWork(() => `-> ${data.workerIndex} geometry ${data.key} ${JSON.stringify({ dataSize: JSON.stringify(data).length })}`)
-      this.geometryReceiveCount[data.workerIndex] ??= 0
-      this.geometryReceiveCount[data.workerIndex]++
-      const { bytes, unchanged } = data as { bytes?: number; unchanged?: boolean }
-      if (typeof bytes === 'number') this.geometryBytes[unchanged ? 'skipped' : 'received'] += bytes
-      const chunkCoords = data.key.split(',').map(Number)
-      this.lastChunkDistance = Math.max(...this.getDistance(new Vec3(chunkCoords[0], 0, chunkCoords[2])))
-    }
-    if (data.type === 'sectionFinished') {
-      // on after load & unload section
-      this.logWorkerWork(() => `<- ${data.workerIndex} sectionFinished ${data.key} ${JSON.stringify({ processTime: data.processTime })}`)
-      const rejectedFinish = this.lightCoordinator.consumeRejectedFinish(data.key)
-      if (!this.sectionsWaiting.has(data.key)) {
-        console.debug(`sectionFinished for non-outstanding section ${data.key} (viewDistance=${this.viewDistance})`)
-        if (sectionTrace.enabled) traceSection(data.key, { e: 'finished-no-request', rejectedFinish, worker: data.workerIndex })
-        // The mesher meshed this section on its own (for example after update_light) and its mesh was thrown away: no request of ours is
-        // behind it, so nothing else would ask for the covering mesh and the section stayed empty until something dirtied it again
-        if (rejectedFinish) this.lightCoordinator.maybeDispatchCoveringRemesh(data.key)
-        return
-      }
-      this.sectionsWaiting.set(data.key, this.sectionsWaiting.get(data.key)! - 1)
-      if (this.sectionsWaiting.get(data.key) === 0) {
-        this.sectionsWaiting.delete(data.key)
-        // nothing in flight any more (an empty result never reaches the mesh manager, which clears it otherwise)
-        this.blockChangedSections.delete(data.key)
-        if (!rejectedFinish && !this.lightCoordinator.holdFinishForStaleMesh(data.key)) {
-          this.lightCoordinator.forgetCovering(data.key)
-          this.finishedSections[data.key] = true
-        }
-      }
-      if (sectionTrace.enabled) {
-        traceSection(data.key, {
-          e: 'finished',
-          rejectedFinish,
-          waitingAfter: this.sectionsWaiting.get(data.key) ?? 0,
-          marked: !!this.finishedSections[data.key],
-          worker: data.workerIndex
-        })
-      }
-      if (rejectedFinish) {
-        this.lightCoordinator.maybeDispatchCoveringRemesh(data.key)
-        if (!this.finishedSections[data.key]) return
-      }
-
-      const chunkCoords = data.key.split(',').map(Number)
-      const chunkKey = `${chunkCoords[0]},${chunkCoords[2]}`
-      if (this.loadedChunks[chunkKey]) {
-        // ensure chunk data was added, not a neighbor chunk update
-        let loaded = true
-        const sectionHeight = this.getSectionHeight()
-        for (let y = this.worldMinYRender; y < this.worldMaxYRender; y += sectionHeight) {
-          if (!this.finishedSections[`${chunkCoords[0]},${y},${chunkCoords[2]}`]) {
-            loaded = false
-            break
-          }
-        }
-        if (loaded) {
-          // CHUNK FINISHED
-          this.finishedChunks[chunkKey] = true
-          const CHUNK_SIZE = 16
-          const gridKey = `${Math.floor(chunkCoords[0] / CHUNK_SIZE)},${Math.floor(chunkCoords[2] / CHUNK_SIZE)}`
-          this.reactiveState.world.chunksLoaded[gridKey] = true
-          this.renderUpdateEmitter.emit(`chunkFinished`, `${chunkCoords[0]},${chunkCoords[2]}`)
-          this.checkAllFinished()
-          // merge highest blocks by sections into highest blocks by chunks
-          // for (let y = this.worldMinYRender; y < this.worldSizeParams.worldHeight; y += 16) {
-          //   const sectionKey = `${chunkCoords[0]},${y},${chunkCoords[2]}`
-          //   for (let x = 0; x < 16; x++) {
-          //     for (let z = 0; z < 16; z++) {
-          //       const posInsideKey = `${chunkCoords[0] + x},${chunkCoords[2] + z}`
-          //       let block = null as HighestBlockInfo | null
-          //       const highestBlock = this.highestBlocksBySections[sectionKey]?.[posInsideKey]
-          //       if (!highestBlock) continue
-          //       if (!block || highestBlock.y > block.y) {
-          //         block = highestBlock
-          //       }
-          //       if (block) {
-          //         this.highestBlocksByChunks[chunkKey] ??= {}
-          //         this.highestBlocksByChunks[chunkKey][posInsideKey] = block
-          //       }
-          //     }
-          //   }
-          //   delete this.highestBlocksBySections[sectionKey]
-          // }
-        }
-      }
-
-      this.renderUpdateEmitter.emit('update')
-      if (data.processTime) {
-        this.workersProcessAverageTimeCount++
-        this.workersProcessAverageTime =
-          (this.workersProcessAverageTime * (this.workersProcessAverageTimeCount - 1) + data.processTime) / this.workersProcessAverageTimeCount
-        this.maxWorkersProcessTime = Math.max(this.maxWorkersProcessTime, data.processTime)
-      }
-      if (typeof data.pre === 'number' && typeof data.wasm === 'number' && typeof data.post === 'number' && (data.pre > 0 || data.wasm > 0 || data.post > 0)) {
-        const n = ++this.workersPhaseSampleCount
-        this.workersPreAverageTime = (this.workersPreAverageTime * (n - 1) + data.pre) / n
-        this.workersWasmAverageTime = (this.workersWasmAverageTime * (n - 1) + data.wasm) / n
-        this.workersPostAverageTime = (this.workersPostAverageTime * (n - 1) + data.post) / n
-        // Pre-stage substages — additive schema; treat undefined as 0 so
-        // events from older mesher builds don't poison the running mean.
-        const ptc = typeof data.preTargetConvert === 'number' ? data.preTargetConvert : 0
-        const pnc = typeof data.preNeighborConvert === 'number' ? data.preNeighborConvert : 0
-        const pncn = typeof data.preNeighborCount === 'number' ? data.preNeighborCount : 0
-        const ptab = typeof data.preTypedArrayBuild === 'number' ? data.preTypedArrayBuild : 0
-        const po = typeof data.preOther === 'number' ? data.preOther : 0
-        const pch = typeof data.preCacheHits === 'number' ? data.preCacheHits : 0
-        const pcm = typeof data.preCacheMisses === 'number' ? data.preCacheMisses : 0
-        this.workersPreTargetConvertAverageTime = (this.workersPreTargetConvertAverageTime * (n - 1) + ptc) / n
-        this.workersPreNeighborConvertAverageTime = (this.workersPreNeighborConvertAverageTime * (n - 1) + pnc) / n
-        this.workersPreNeighborCountAverage = (this.workersPreNeighborCountAverage * (n - 1) + pncn) / n
-        this.workersPreTypedArrayBuildAverageTime = (this.workersPreTypedArrayBuildAverageTime * (n - 1) + ptab) / n
-        this.workersPreOtherAverageTime = (this.workersPreOtherAverageTime * (n - 1) + po) / n
-        this.workersPreCacheHitsTotal += pch
-        this.workersPreCacheMissesTotal += pcm
-        if (typeof data.preWasmParseHits === 'number') this.workersPreWasmParseHitsTotal += data.preWasmParseHits
-        if (typeof data.preWasmParseMisses === 'number') this.workersPreWasmParseMissesTotal += data.preWasmParseMisses
-        if (this.worldRendererConfig.debugWasmPerf && n % WorldRendererCommon.PHASE_PERF_LOG_INTERVAL === 0) {
-          const total = this.workersPreAverageTime + this.workersWasmAverageTime + this.workersPostAverageTime
-          const prePct = total > 0 ? (this.workersPreAverageTime / total) * 100 : 0
-          const wasmPct = total > 0 ? (this.workersWasmAverageTime / total) * 100 : 0
-          const postPct = total > 0 ? (this.workersPostAverageTime / total) * 100 : 0
-          const preAvg = this.workersPreAverageTime
-          const tgtPct = preAvg > 0 ? (this.workersPreTargetConvertAverageTime / preAvg) * 100 : 0
-          const nbrPct = preAvg > 0 ? (this.workersPreNeighborConvertAverageTime / preAvg) * 100 : 0
-          const tabPct = preAvg > 0 ? (this.workersPreTypedArrayBuildAverageTime / preAvg) * 100 : 0
-          const othPct = preAvg > 0 ? (this.workersPreOtherAverageTime / preAvg) * 100 : 0
-          const nbrCnt = this.workersPreNeighborCountAverage
-          const nbrPerAvg = nbrCnt > 0 ? this.workersPreNeighborConvertAverageTime / nbrCnt : 0
-          const cacheTotal = this.workersPreCacheHitsTotal + this.workersPreCacheMissesTotal
-          const cacheHitPct = cacheTotal > 0 ? (this.workersPreCacheHitsTotal / cacheTotal) * 100 : 0
-          const wasmParseTotal = this.workersPreWasmParseHitsTotal + this.workersPreWasmParseMissesTotal
-          const wasmParseHitPct = wasmParseTotal > 0 ? (this.workersPreWasmParseHitsTotal / wasmParseTotal) * 100 : 0
-          // eslint-disable-next-line no-console
-          console.log(
-            `[wasm-mesher perf] n=${n} pre=${this.workersPreAverageTime.toFixed(2)}ms (${prePct.toFixed(1)}%) wasm=${this.workersWasmAverageTime.toFixed(2)}ms (${wasmPct.toFixed(1)}%) post=${this.workersPostAverageTime.toFixed(2)}ms (${postPct.toFixed(1)}%) | pre.targetConvert=${this.workersPreTargetConvertAverageTime.toFixed(2)}ms (${tgtPct.toFixed(1)}%) pre.neighborConvert=${this.workersPreNeighborConvertAverageTime.toFixed(2)}ms (${nbrPct.toFixed(1)}%) [n̄=${nbrCnt.toFixed(2)}, per-nbr=${nbrPerAvg.toFixed(2)}ms] pre.typedArrayBuild=${this.workersPreTypedArrayBuildAverageTime.toFixed(2)}ms (${tabPct.toFixed(1)}%) pre.other=${this.workersPreOtherAverageTime.toFixed(2)}ms (${othPct.toFixed(1)}%) | pre.cache hits=${this.workersPreCacheHitsTotal} misses=${this.workersPreCacheMissesTotal} (${cacheHitPct.toFixed(1)}% hit) | pre.wasmParse hits=${this.workersPreWasmParseHitsTotal} misses=${this.workersPreWasmParseMissesTotal} (${wasmParseHitPct.toFixed(1)}% hit)`
-          )
-        }
-      }
-    }
-
-    if (data.type === 'blockStateModelInfo') {
-      for (const [cacheKey, info] of Object.entries(data.info)) {
-        this.blockStateModelInfo.set(cacheKey, info)
-      }
-    }
-
-    if (data.type === 'heightmap') {
-      const heightmap = new Int16Array(data.heightmap)
-      this.reactiveState.world.heightmaps[data.key] = heightmap
-    }
-
-    if (data.type === 'neighborDataArrived') {
-      const sectionHeight = this.getSectionHeight()
-      this.dirtyReason = 'neighbor-data-arrived'
-      for (let y = this.worldMinYRender; y < this.worldMaxYRender; y += sectionHeight) {
-        this.setSectionDirty(new Vec3(data.x, y, data.z))
-      }
-      this.dirtyReason = 'other'
+  private worldOptions(): Omit<WorldOptions, 'id'> {
+    const { minY, worldHeight } = this.worldSizeParams
+    return {
+      minY,
+      height: worldHeight,
+      lowestSection: this.worldMinYRender >> 4,
+      light: worldLightOptions(this.version, this.worldRendererConfig, !this.playerStateReactive.lightingDisabled),
+      blockTraits: getBlockTraits(this.version)
     }
   }
 
-  downloadMesherLog() {
-    const a = document.createElement('a')
-    a.href = 'data:text/plain;charset=utf-8,' + encodeURIComponent(this.mesherLogger.contents.join('\n'))
-    a.download = 'mesher.log'
-    a.click()
+  /** Starts the world anew when it has another size or light than the running one. The chunks that are there have to come again. */
+  private checkWorldOptions() {
+    const running = this.mesher.options
+    if (!running) return // starts with the first chunk
+    if (!this.startWorldIfNeeded()) return
+    // what is clipped off now does not come again
+    for (const key of Object.keys(this.finishedSections)) {
+      if (Number(key.split(',')[1]) >= this.worldMinYRender) continue
+      this.showSection(key, undefined)
+      delete this.finishedSections[key]
+    }
+    if (Object.keys(this.loadedChunks).length > 0) void this.requestLoadedChunksReload()
+  }
+
+  private startWorldIfNeeded(): boolean {
+    const running = this.mesher.options
+    const { minY, worldHeight } = this.worldSizeParams
+    const options = this.worldOptions()
+    const isSame =
+      running?.minY === minY &&
+      running.height === worldHeight &&
+      running.lowestSection === options.lowestSection &&
+      running.light.hasSkyLight === options.light.hasSkyLight &&
+      running.light.useServerLight === options.light.useServerLight &&
+      !!running.light.tables === !!options.light.tables
+    if (!isSame) this.mesher.startWorld(options)
+    return !isSame
+  }
+
+  // ── what the workers have done ──
+
+  /** Puts a finished section on the screen. `geometry` is missing when there is nothing to draw in it. */
+  abstract showSection(key: string, geometry: MesherGeometryOutput | undefined): void
+
+  /** What a chunk looks like from far away (`farLandCells.ts`), for renderers that draw land beyond the render distance. */
+  showLand?(cx: number, cz: number, cells: Uint32Array): void
+
+  /** What was given to `showLand` has the wrong colours now. */
+  protected landOutdated?(): void
+
+  /** Average colour of every tile of the blocks atlas, for `showLand`. Undefined while no land is drawn. */
+  protected getTileColors?(): Uint8Array | undefined
+
+  /** All of them go on the screen in the same frame. */
+  private showSections(results: SectionResult[]) {
+    const start = performance.now()
+    const chunks = new Set<string>()
+    for (const { sx, sy, sz, geometry } of results) {
+      const key = `${sx * 16},${sy * 16},${sz * 16}`
+      if (geometry !== 'failed') {
+        this.showSection(key, geometry)
+        if (geometry) this.meshedSections.add(key)
+        else this.meshedSections.delete(key)
+        if (this.worldRendererConfig.debugMeshSignatures) this.shownSignatures.set(key, meshSignature(geometry))
+      }
+      this.finishedSections[key] = true
+      chunks.add(`${sx * 16},${sz * 16}`)
+    }
+    this.showTimeMs += performance.now() - start
+    this.shownSinceStats += results.length
+    for (const chunkKey of chunks) {
+      if (!this.finishedChunks[chunkKey]) this.finishChunkIfComplete(chunkKey)
+    }
+    this.renderUpdateEmitter.emit('update')
+  }
+
+  private finishChunkIfComplete(chunkKey: string) {
+    const [x, z] = chunkKey.split(',').map(Number) as [number, number]
+    for (let y = this.worldMinYRender; y < this.worldMaxYRender; y += SECTION_HEIGHT) {
+      if (!this.finishedSections[`${x},${y},${z}`]) return
+    }
+    this.lastChunkDistance = Math.max(...this.getDistance(new Vec3(x, 0, z)))
+    this.finishChunkLoad(x, z)
+  }
+
+  private finishChunkLoad(x: number, z: number) {
+    this.finishedChunks[`${x},${z}`] = true
+    this.reactiveState.world.chunksLoaded[`${x >> 4},${z >> 4}`] = true
+    this.renderUpdateEmitter.emit('chunkFinished', `${x},${z}`)
+    this.checkAllFinished()
   }
 
   checkAllFinished() {
-    if (this.sectionsWaiting.size === 0) {
-      this.reactiveState.world.mesherWork = false
-    }
     // todo check exact surrounding chunks
-    const allFinished = Object.keys(this.finishedChunks).length >= this.chunksLength
-    if (allFinished) {
+    if (Object.keys(this.finishedChunks).length >= this.chunksLength) {
       this.allChunksLoaded?.()
       this.allChunksFinished = true
       this.allLoadedIn ??= Date.now() - this.initialChunkLoadWasStartedIn!
@@ -982,8 +537,6 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
   }
 
   changeHandSwingingState(isAnimationPlaying: boolean, isLeftHand: boolean): void {}
-
-  abstract handleWorkerMessage(data: WorkerReceive): void
 
   abstract updateCamera(pos: Vec3 | null, yaw: number, pitch: number, options?: UpdateCameraOptions): void
 
@@ -1000,44 +553,31 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
 
   moonPhaseUpdated?(phase: number): void
 
-  /** Called when day-cycle sky-light bucket changes; Three.js overrides to remesh. */
-  protected onDayCycleSkyLightChanged?(_skyLight: number): void
-
   biomeUpdated?(biome: any): void
 
   biomeReset?(): void
 
   updateViewerPosition(pos: Vec3) {
+    const before = this.viewerChunkPosition
     this.viewerChunkPosition = pos
     for (const [key, value] of Object.entries(this.loadedChunks)) {
       if (!value) continue
       this.updatePosDataChunk?.(key)
     }
-    const gridX = Math.floor(pos.x / 16)
-    const gridZ = Math.floor(pos.z / 16)
-    if (gridX !== this.lastViewerChunkGridX || gridZ !== this.lastViewerChunkGridZ) {
-      this.lastViewerChunkGridX = gridX
-      this.lastViewerChunkGridZ = gridZ
-      this.sendWorkers({ type: 'viewerChunkPosition', x: gridX, z: gridZ } as WorkerSend)
+    this.sendCamera()
+    if (!before || Math.floor(before.x / 16) !== Math.floor(pos.x / 16) || Math.floor(before.z / 16) !== Math.floor(pos.z / 16)) {
       this.onViewerChunkPositionChanged()
-      this.replayRangeSkippedSections()
     }
   }
 
-  /** Sends again the remesh requests that were dropped for being out of range and are in range of the camera's chunk now. */
-  private replayRangeSkippedSections() {
-    if (!this.workers.length || this.rangeSkipped.size === 0) return
-    const ready = this.rangeSkipped.takeInRange(
-      (x, z) => {
-        const [dx, dz] = this.getDistance(new Vec3(x, 0, z))
-        return dx <= this.viewDistance && dz <= this.viewDistance
-      },
-      (x, z) => !!this.loadedChunks[`${x},${z}`]
-    )
-    for (const section of ready) {
-      if (sectionTrace.enabled) traceSection(`${section.x},${section.y},${section.z}`, { e: 'dirty-replayed' })
-      this.setSectionDirty(new Vec3(section.x, section.y, section.z))
-    }
+  /** What is near is meshed first, and nothing beyond the render distance. */
+  private sendCamera() {
+    const pos = this.viewerChunkPosition
+    if (!pos || this.viewDistance === -1) return
+    const section = `${Math.floor(pos.x / 16)},${Math.floor(pos.y / 16)},${Math.floor(pos.z / 16)},${this.viewDistance}`
+    if (section === this.viewerSection) return
+    this.viewerSection = section
+    this.mesher.setCamera(pos.x, pos.y, pos.z, this.viewDistance)
   }
 
   /**
@@ -1048,99 +588,56 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     // overridden by WorldRendererThree
   }
 
-  sendWorkers(message: WorkerSend) {
-    for (const worker of this.workers) {
-      worker.postMessage(message)
-    }
-  }
-
   getDistance(posAbsolute: Vec3) {
     const [botX, botZ] = chunkPos(this.viewerChunkPosition!)
-    const CHUNK_SIZE = 16
-    const dx = Math.abs(botX - Math.floor(posAbsolute.x / CHUNK_SIZE))
-    const dz = Math.abs(botZ - Math.floor(posAbsolute.z / CHUNK_SIZE))
+    const dx = Math.abs(botX - Math.floor(posAbsolute.x / 16))
+    const dz = Math.abs(botZ - Math.floor(posAbsolute.z / 16))
     return [dx, dz] as [number, number]
   }
 
   abstract updateShowChunksBorder(value: boolean): void
 
-  resetWorld() {
-    this.lightCoordinator.interactiveSections.clear()
-    // destroy workers
-    for (const worker of this.workers) {
-      worker.terminate()
-    }
-    this.workers = []
-    this.lightCoordinator.terminate()
-  }
-
-  async resetWorkers() {
-    this.resetWorld()
-
-    // for workers in single file build
-    if (typeof document !== 'undefined' && document?.readyState === 'loading') {
-      await new Promise(resolve => {
-        document.addEventListener('DOMContentLoaded', resolve)
-      })
-    }
-
-    this.initWorkers()
-    this.active = true
-    this.syncMesherPoolSnapshot()
-
-    this.sendMesherMcData()
-  }
-
   getMesherConfig(): MesherConfig {
-    const timeOfDay = this.timeOfTheDay
-    const skyLight = timeOfDay < 0 || timeOfDay > 24_000 ? 15 : calculateSkyLightSimple(timeOfDay)
     return {
       version: this.version,
       enableLighting: this.worldRendererConfig.enableLighting,
-      skyLight,
       smoothLighting: this.worldRendererConfig.smoothLighting,
       shadingTheme: this.worldRendererConfig.shadingTheme,
       cardinalLight: this.worldRendererConfig.cardinalLight,
-      outputFormat: this.outputFormat,
-      // textureSize: this.resourcesManager.currentResources!.blocksAtlasParser.atlas.latest.width,
       debugModelVariant: this.worldRendererConfig.debugModelVariant,
       clipWorldBelowY: this.worldRendererConfig.clipWorldBelowY,
       disableBlockEntityTextures: !this.worldRendererConfig.extraBlockRenderers,
       worldMinY: this.worldMinYRender,
       worldMaxY: this.worldMaxYRender,
-      disableConversionCache: this.worldRendererConfig.disableMesherConversionCache,
-      shaderCubeBlocks: this.isShaderCubeBlocksEnabled()
+      shaderCubeBlocks: this.isShaderCubeBlocksEnabled(),
+      shaderCubeCutout: this.isShaderCubeCutoutEnabled()
     }
   }
 
-  sendMesherMcData() {
-    const allMcData = this.resourcesManager.currentResources.mcData
-    meshersSendMcData(this.workers, this.version, dynamicMcDataFiles, allMcData)
-    this.logWorkerWork('# mcData sent')
+  /** Several settings often change together. */
+  protected planSetup() {
+    if (!this.active || !this.resourcesManager.currentResources?.allReady) return
+    this.setupTimer ??= setTimeout(() => this.sendSetup(), 0)
   }
 
+  /** Models and settings for the mesh workers, everything is meshed (again) with them. */
+  private sendSetup() {
+    clearTimeout(this.setupTimer)
+    this.setupTimer = undefined
+    const { mcData, blockstatesModels, blocksAtlasJson } = this.resourcesManager.currentResources
+    this.mesher.setSetup({
+      version: this.version,
+      mcData: mcDataForWorkers(this.version, dynamicMcDataFiles, mcData),
+      blockstatesModels,
+      blocksAtlas: { latest: blocksAtlasJson },
+      config: this.getMesherConfig(),
+      tileColors: this.getTileColors?.()
+    })
+  }
+
+  /** The textures and models are there, or there are new ones. */
   async updateAssetsData() {
-    const resources = this.resourcesManager.currentResources
-
-    if (this.workers.length === 0) throw new Error('workers not initialized yet')
-    for (const [i, worker] of this.workers.entries()) {
-      const { blockstatesModels } = resources
-
-      worker.postMessage({
-        type: 'mesherData',
-        workerIndex: i,
-        blocksAtlas: {
-          latest: resources.blocksAtlasJson
-        },
-        blockstatesModels,
-        config: this.getMesherConfig()
-      })
-    }
-
-    if (this.lastViewerChunkGridX !== undefined && this.lastViewerChunkGridZ !== undefined) {
-      this.sendWorkers({ type: 'viewerChunkPosition', x: this.lastViewerChunkGridX, z: this.lastViewerChunkGridZ } as WorkerSend)
-    }
-    this.logWorkerWork('# mesherData sent')
+    this.sendSetup()
     console.log('textures loaded')
   }
 
@@ -1149,8 +646,7 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
   }
 
   get worldMinYRender() {
-    const sectionHeight = this.getSectionHeight()
-    return Math.floor(Math.max(this.worldSizeParams.minY, this.worldRendererConfig.clipWorldBelowY ?? -Infinity) / sectionHeight) * sectionHeight
+    return Math.floor(Math.max(this.worldSizeParams.minY, this.worldRendererConfig.clipWorldBelowY ?? -Infinity) / SECTION_HEIGHT) * SECTION_HEIGHT
   }
 
   /** Exclusive top of the rendered section grid (world Y, not a height). */
@@ -1159,853 +655,173 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
   }
 
   updateChunksStats() {
-    const loadedChunks = Object.keys(this.finishedChunks)
-    this.displayOptions.nonReactiveState.world.chunksLoadedCount = loadedChunks.length
-    this.displayOptions.nonReactiveState.world.chunksTotalNumber = this.chunksLength
+    const { nonReactiveState } = this.displayOptions
+    const loaded = Object.keys(this.loadedChunks).length
+    const finished = Object.keys(this.finishedChunks).length
+    nonReactiveState.world.chunksLoadedCount = finished
+    nonReactiveState.world.chunksTotalNumber = this.chunksLength
     this.reactiveState.world.allChunksLoaded = this.allChunksFinished
 
-    const text = `Q: ${this.messageQueue.length} ${Object.keys(this.loadedChunks).length}/${Object.keys(this.finishedChunks).length}/${this.chunksLength} chunks (${this.workers.length}:${this.workersProcessAverageTime.toFixed(0)}ms/${this.geometryReceiveCountPerSec}ss/${this.allLoadedIn?.toFixed(1) ?? '-'}s)`
+    const { stats, queued, workerCount, jobTime, failure } = this.mesher
+    let text = `Q: ${(stats?.waiting ?? 0) + (stats?.running ?? 0)}+${queued} ${loaded}/${finished}/${this.chunksLength} chunks (${workerCount}:${jobTime.average.toFixed(1)}ms/${this.geometryReceiveCountPerSec}ss/${this.allLoadedIn === undefined ? '-' : (this.allLoadedIn / 1000).toFixed(1)}s)`
+    if (failure) text += ` FAILED: ${failure.split('\n')[0]}`
     this.chunksFullInfo = text
-    this.displayOptions.nonReactiveState.world.chunksFullInfo = text
+    nonReactiveState.world.chunksFullInfo = text
     updateStatText('downloaded-chunks', text)
   }
 
-  addColumn(x: number, z: number, chunk: any, isLightUpdate: boolean) {
-    this.forgetRecentBlockStates(x, z)
-    if (!this.active) return
-    if (this.workers.length === 0) throw new Error('workers not initialized yet')
-    this.initialChunksLoad = false
+  /** Everything is meshed again, for checking that the screen shows what the world is (compare `shownSignatures` before and after). */
+  remeshAll(): number {
+    this.mesher.meshAllAgain()
+    return Object.keys(this.finishedSections).length
+  }
+
+  getSectionsDebugState() {
+    const { stats, jobTime, queued, failure, options } = this.mesher
+    return {
+      finished: Object.keys(this.finishedSections),
+      meshed: [...this.meshedSections],
+      signatures: Object.fromEntries(this.shownSignatures),
+      showTimeMs: Math.round(this.showTimeMs),
+      stats,
+      jobTime: { ...jobTime },
+      queued,
+      failure,
+      light: options && { ...options.light, tables: !!options.light.tables }
+    }
+  }
+
+  /** A new chunk, or one that is there already with other blocks or light. */
+  addColumn({ x, z, chunk, worldConfig }: LoadChunkData) {
+    const { minY, worldHeight } = worldConfig
+    this.worldSizeParams = { minY, worldHeight }
+    this.shownRange.minY = Math.min(this.shownRange.minY, minY)
+    this.shownRange.maxY = Math.max(this.shownRange.maxY, minY + worldHeight)
+    // a dimension with another height or sky: the chunks of the last one are unloaded by now, or they come again
+    if (this.startWorldIfNeeded() && Object.keys(this.loadedChunks).length > 0) void this.requestLoadedChunksReload()
     this.initialChunkLoadWasStartedIn ??= Date.now()
     this.loadedChunks[`${x},${z}`] = true
+    this.mesher.loadColumn(x >> 4, z >> 4, chunk, this.protocolCustomBlocks.get(`${x},${z}`))
     this.updateChunksStats()
-
-    const chunkKey = `${x},${z}`
-    const loadLog = this.columnLoadLog.get(chunkKey) ?? []
-    loadLog.push({ time: Date.now(), light: !!isLightUpdate })
-    if (loadLog.length > 6) loadLog.shift()
-    this.columnLoadLog.set(chunkKey, loadLog)
-    const customBlockModels = this.protocolCustomBlocks.get(chunkKey)
-
-    for (const worker of this.workers) {
-      worker.postMessage({
-        type: 'chunk',
-        x,
-        z,
-        chunk,
-        customBlockModels: customBlockModels || undefined,
-        isLightUpdate
-      })
-    }
-    // WASM mesher pushes heightmaps from `processColumnTick` after each
-    // column tick — the main thread no longer requests them on chunk load
-    // (would double-compute and starve the WASM hot loop). The JS mesher
-    // still needs the explicit request because it has no per-tick column
-    // pass.
-    if (!this.worldRendererConfig.wasmMesher) {
-      this.workers[0].postMessage({
-        type: 'getHeightmap',
-        x,
-        z
-      })
-    }
-    this.logWorkerWork(
-      () =>
-        `-> chunk ${JSON.stringify({ x, z, chunkLength: chunk.length, customBlockModelsLength: customBlockModels ? Object.keys(customBlockModels).length : 0 })}`
-    )
-    this.mesherLogReader?.chunkReceived(x, z, chunk.length)
-    // parsed once here for every main-thread consumer (each parsed the JSON on its own before)
-    let column: unknown = chunk
-    try {
-      column = parseColumn(this.version, chunk)
-    } catch {}
-    this.cameraCollisionBlockCache.ingestColumn(x, z, column)
-    this.rendererLightCache.ingestColumn(x, z, column)
-    this.columnsIngestedForLight++
-    this.lightCoordinator.session?.ingestColumn({
-      chunkX: x,
-      chunkZ: z,
-      chunkJson: column,
-      version: this.version,
-      worldMinY: this.worldSizeParams.minY,
-      worldHeight: this.worldSizeParams.worldHeight,
-      // light is part of the chunk packet since 1.18; older versions send it in update_light packets, which reach client light on their own
-      trustedLight:
-        this.worldRendererConfig.trustColumnLight && versionToNumber(this.version) >= versionToNumber('1.18')
-          ? this.rendererLightCache.columnLightForOwner(x, z)
-          : undefined
-    })
-    const sectionHeight = this.getSectionHeight()
-    const CHUNK_SIZE = 16
-
-    for (let y = this.worldMinYRender; y < this.worldMaxYRender; y += sectionHeight) {
-      const loc = new Vec3(x, y, z)
-      this.dirtyReason = isLightUpdate ? 'column-light-update' : 'column-own'
-      this.setSectionDirty(loc)
-      if (this.neighborChunkUpdates && (!isLightUpdate || this.worldRendererConfig.smoothLighting)) {
-        this.dirtyReason = isLightUpdate ? 'neighbor-of-light-update' : 'neighbor-of-new-column'
-        this.setSectionDirty(loc.offset(-CHUNK_SIZE, 0, 0))
-        this.setSectionDirty(loc.offset(CHUNK_SIZE, 0, 0))
-        this.setSectionDirty(loc.offset(0, 0, -CHUNK_SIZE))
-        this.setSectionDirty(loc.offset(0, 0, CHUNK_SIZE))
-      }
-    }
-    this.dirtyReason = 'other'
   }
 
-  markAsLoaded(x, z) {
+  /** There is no data for this chunk and there will not be any (playground). */
+  markAsLoaded(x: number, z: number) {
     this.loadedChunks[`${x},${z}`] = true
-    this.finishedChunks[`${x},${z}`] = true
-    this.logWorkerWork(`-> markAsLoaded ${JSON.stringify({ x, z })}`)
-    // Mirror the main meshing path so the near-first reveal gate can
-    // re-evaluate any farther chunks blocked by this column.
-    this.renderUpdateEmitter.emit('chunkFinished', `${x},${z}`)
-    this.checkAllFinished()
+    this.finishChunkLoad(x, z)
   }
 
-  removeColumn(x, z, opts?: { preserveClientLight?: boolean }) {
-    this.forgetRecentBlockStates(x, z)
-    delete this.loadedChunks[`${x},${z}`]
-    this.rangeSkipped.forgetColumn(x, z)
-    this.columnLoadLog.delete(`${x},${z}`)
-    // Cancel any pending heightmap debounce for this chunk
-    const debounceKey = `${x},${z}`
-    const pendingTimer = this.heightmapDebounceTimers.get(debounceKey)
-    if (pendingTimer) {
-      clearTimeout(pendingTimer)
-      this.heightmapDebounceTimers.delete(debounceKey)
+  removeColumn(x: number, z: number) {
+    const chunkKey = `${x},${z}`
+    delete this.loadedChunks[chunkKey]
+    delete this.finishedChunks[chunkKey]
+    this.mesher.unloadColumn(x >> 4, z >> 4)
+    for (let y = this.shownRange.minY; y < this.shownRange.maxY; y += SECTION_HEIGHT) {
+      delete this.finishedSections[`${x},${y},${z}`]
+      this.meshedSections.delete(`${x},${y},${z}`)
+      this.shownSignatures.delete(`${x},${y},${z}`)
     }
-    // Cancel any pending geometry throttle timers for sections in this chunk
-    for (const key of this.sectionDirtyDeadlines.keys()) {
-      if (key.startsWith(`${x},`) && key.endsWith(`,${z}`)) {
-        this.sectionDirtyDeadlines.delete(key)
-        this.sectionDirtyCount.delete(key)
-        this.sectionDirtyPendingArgs.delete(key)
-        this.sectionDirtyLightMeta.delete(key)
-      }
-    }
-    for (const key of this.blockChangedSections) {
-      if (key.startsWith(`${x},`) && key.endsWith(`,${z}`)) this.blockChangedSections.delete(key)
-    }
-    for (const key of this.installedGeometryIds.keys()) {
-      if (key.startsWith(`${x},`) && key.endsWith(`,${z}`)) this.installedGeometryIds.delete(key)
-    }
-    for (const key of this.forceGeometrySections) {
-      if (key.startsWith(`${x},`) && key.endsWith(`,${z}`)) this.forceGeometrySections.delete(key)
-    }
-    for (let i = 0; i < this.workers.length; i++) {
-      this.toWorkerMessagesQueue[i] ??= []
-      this.toWorkerMessagesQueue[i].push({ type: 'unloadChunk', x, z })
-    }
-    this.dispatchMessages()
-    this.logWorkerWork(`-> unloadChunk ${JSON.stringify({ x, z })}`)
-    delete this.finishedChunks[`${x},${z}`]
-    this.allChunksFinished = Object.keys(this.finishedChunks).length === this.chunksLength
-    if (Object.keys(this.finishedChunks).length === 0) {
+    delete this.reactiveState.world.heightmaps[`${x >> 4},${z >> 4}`]
+    delete this.reactiveState.world.chunksLoaded[`${x >> 4},${z >> 4}`]
+
+    const finished = Object.keys(this.finishedChunks).length
+    this.allChunksFinished = finished === this.chunksLength
+    if (finished === 0) {
       this.allLoadedIn = undefined
       this.initialChunkLoadWasStartedIn = undefined
     }
-    const sectionHeight = this.getSectionHeight()
-    for (let y = this.worldMinYRender; y < this.worldMaxYRender; y += sectionHeight) {
-      const sectionKey = `${x},${y},${z}`
-      const waitingCount = this.sectionsWaiting.get(sectionKey)
-      if (waitingCount !== undefined && waitingCount > 0) {
-        console.debug(
-          `[removeColumn] clearing non-zero sectionsWaiting for ${sectionKey}: ${waitingCount} (chunk ${x},${z}, viewDistance=${this.viewDistance})`
-        )
-      }
-      this.sectionsWaiting.delete(sectionKey)
-      this.lightCoordinator.forgetInteractiveSection(sectionKey)
-      delete this.finishedSections[sectionKey]
-    }
-    this.highestBlocksByChunks.delete(`${x},${z}`)
-    this.cameraCollisionBlockCache.removeColumn(x, z)
-    this.rendererLightCache.removeColumn(x, z)
-    this.lightCoordinator.onColumnRemoved(x, z, opts)
-    const heightmapKey = `${Math.floor(x / 16)},${Math.floor(z / 16)}`
-    delete this.reactiveState.world.heightmaps[heightmapKey]
-
     this.updateChunksStats()
-
-    if (Object.keys(this.loadedChunks).length === 0) {
-      this.mesherLogger.contents = []
-      this.logWorkerWork('# all chunks unloaded. New log started')
-      void this.mesherLogReader?.maybeStartReplay()
-    }
-  }
-
-  setBlockStateId(pos: Vec3, stateId: number | undefined, needAoRecalculation = true) {
-    const set = async () => {
-      const CHUNK_SIZE = 16
-      const sectionX = Math.floor(pos.x / CHUNK_SIZE) * CHUNK_SIZE
-      const sectionZ = Math.floor(pos.z / CHUNK_SIZE) * CHUNK_SIZE
-      if (this.queuedChunks.has(`${sectionX},${sectionZ}`)) {
-        await new Promise<void>(resolve => {
-          this.queuedFunctions.push(() => {
-            resolve()
-          })
-        })
-      }
-      if (!this.loadedChunks[`${sectionX},${sectionZ}`]) {
-        // console.debug('[should be unreachable] setBlockStateId called for unloaded chunk', pos)
-      }
-      this.setBlockStateIdInner(pos, stateId, needAoRecalculation)
-    }
-    void set()
   }
 
   updateEntity(e: any, isUpdate = false) {}
 
   abstract updatePlayerEntity?(e: any): void
 
-  lightUpdate(chunkX: number, chunkZ: number) {}
-
   connect(worldView: WorldViewWorker) {
-    const worldEmitter = worldView
     const signal = this.abortController.signal
+    const on = <K extends Parameters<typeof worldView.on>[0]>(event: K, listener: Parameters<typeof worldView.on<K>>[1]) =>
+      bindAbortableListener(worldView, event, listener as any, signal)
 
-    bindAbortableListener(
-      worldEmitter,
-      'entity',
-      e => {
-        this.updateEntity(e, false)
-      },
-      signal
-    )
-    bindAbortableListener(
-      worldEmitter,
-      'entityMoved',
-      e => {
-        this.updateEntity(e, true)
-      },
-      signal
-    )
-    bindAbortableListener(
-      worldEmitter,
-      'playerEntity',
-      e => {
-        this.updatePlayerEntity?.(e)
-      },
-      signal
-    )
+    on('entity', e => this.updateEntity(e, false))
+    on('entityMoved', e => this.updateEntity(e, true))
+    on('playerEntity', e => this.updatePlayerEntity?.(e))
 
-    /**
-     * Columns waiting to be added, in arrival order. They are collected for `addChunksBatchWaitTime`, then added in slices of about
-     * ADD_COLUMNS_SLICE_MS: adding a whole batch in one task (parse, light caches, mesher messages) took 14-16 ms on an iPhone 14 Pro.
-     */
-    const pendingColumns = [] as Array<{ args: Parameters<WorldRendererCommon['addColumn']>; incarnation: number }>
-    let addColumnsTimer: ReturnType<typeof setTimeout> | undefined
-    const addPendingColumns = () => {
-      addColumnsTimer = undefined
-      const start = performance.now()
-      while (pendingColumns.length > 0) {
-        const { args, incarnation } = pendingColumns.shift()!
-        const key = `${args[0]},${args[1]}`
-        // a block update of this column waits until its last queued copy is added
-        if (!pendingColumns.some(p => p.args[0] === args[0] && p.args[1] === args[1])) this.queuedChunks.delete(key)
-        if (this.columnIncarnationFor(key) === incarnation) this.addColumn(...args)
-        if (pendingColumns.length > 0 && performance.now() - start >= ADD_COLUMNS_SLICE_MS) {
-          addColumnsTimer = setTimeout(addPendingColumns, 0)
-          return
-        }
-      }
-      for (const fn of this.queuedFunctions) {
-        fn()
-      }
-      this.queuedFunctions = []
-    }
-    signal.addEventListener('abort', () => clearTimeout(addColumnsTimer))
-    bindAbortableListener(
-      worldEmitter,
-      'loadChunk',
-      ({ x, z, chunk, worldConfig, isLightUpdate }) => {
-        this.worldSizeParams = worldConfig
-        this.cameraCollisionBlockCache.setWorldBounds(worldConfig.minY, worldConfig.worldHeight)
-        this.rendererLightCache.setWorldBounds(worldConfig.minY, worldConfig.worldHeight)
-        this.queuedChunks.add(`${x},${z}`)
-        pendingColumns.push({ args: [x, z, chunk, isLightUpdate], incarnation: this.columnIncarnationFor(`${x},${z}`) })
-        addColumnsTimer ??= setTimeout(addPendingColumns, this.worldRendererConfig.addChunksBatchWaitTime)
-      },
-      signal
-    )
+    on('loadChunk', data => this.onceActive(() => this.addColumn(data)))
+    on('unloadChunk', ({ x, z }) => this.onceActive(() => this.removeColumn(x, z)))
+    on('blockUpdate', ({ pos, stateId }) => this.onceActive(() => this.mesher.setBlock(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z), stateId)))
+    on('markAsLoaded', ({ x, z }) => this.onceActive(() => this.markAsLoaded(x, z)))
     // todo remove and use other architecture instead so data flow is clear
-    bindAbortableListener(
-      worldEmitter,
-      'blockEntities',
-      blockEntities => {
-        this.blockEntities = blockEntities
-      },
-      signal
-    )
+    on('blockEntities', data => this.showBlockEntityData?.(data))
 
-    bindAbortableListener(
-      worldEmitter,
-      'unloadChunk',
-      ({ x, z, preserveClientLight }) => {
-        this.removeColumn(x, z, { preserveClientLight })
-      },
-      signal
-    )
+    on('farChunk', ({ x, z, chunk, worldConfig: { minY, worldHeight } }) => {
+      // of the next dimension already, whose world starts with its first real chunk: it is asked for again then
+      if (minY !== this.worldSizeParams.minY || worldHeight !== this.worldSizeParams.worldHeight) return
+      this.mesher.addFarColumn(x >> 4, z >> 4, chunk)
+    })
+    on('generatedLand', ({ requested, land }) => {
+      this.landInGenerator = Math.max(this.landInGenerator - requested, 0)
+      if (land) this.mesher.addGeneratedLand(land)
+    })
 
-    bindAbortableListener(
-      worldEmitter,
-      'blockUpdate',
-      ({ pos, stateId }) => {
-        this.setBlockStateId(new Vec3(pos.x, pos.y, pos.z), stateId)
-      },
-      signal
-    )
+    on('chunkPosUpdate', ({ pos }) => this.updateViewerPosition(pos))
+    on('renderDistance', d => {
+      this.viewDistance = d
+      this.chunksLength = d === 0 ? 1 : generateSpiralMatrix(d).length
+      this.allChunksFinished = Object.keys(this.finishedChunks).length === this.chunksLength
+      this.sendCamera()
+      this.onRenderDistanceChanged?.(d)
+    })
 
-    bindAbortableListener(
-      worldEmitter,
-      'chunkPosUpdate',
-      ({ pos }) => {
-        this.updateViewerPosition(pos)
-      },
-      signal
-    )
-
-    bindAbortableListener(
-      worldEmitter,
-      'end',
-      () => {
-        this.worldStop?.()
-      },
-      signal
-    )
-
-    bindAbortableListener(
-      worldEmitter,
-      'renderDistance',
-      d => {
-        this.viewDistance = d
-        this.chunksLength = d === 0 ? 1 : generateSpiralMatrix(d).length
-        this.allChunksFinished = Object.keys(this.finishedChunks).length === this.chunksLength
-        this.onRenderDistanceChanged?.(d)
-      },
-      signal
-    )
-
-    bindAbortableListener(
-      worldEmitter,
-      'markAsLoaded',
-      ({ x, z }) => {
-        this.markAsLoaded(x, z)
-      },
-      signal
-    )
-
-    bindAbortableListener(
-      worldEmitter,
-      'updateLight',
-      ({ pos }) => {
-        this.lightUpdate(pos.x, pos.z)
-      },
-      signal
-    )
-
-    bindAbortableListener(
-      worldEmitter,
-      'onWorldSwitch',
-      () => {
-        this.cameraCollisionBlockCache.clear()
-        this.rendererLightCache.clear()
-        for (const fn of this.onWorldSwitched) {
-          try {
-            fn()
-          } catch (e) {
-            setTimeout(() => {
-              console.log('[Renderer Backend] Error in onWorldSwitched:')
-              throw e
-            }, 0)
-          }
-        }
-      },
-      signal
-    )
-
-    bindAbortableListener(
-      worldEmitter,
-      'time',
-      timeOfDay => {
-        if (!this.worldRendererConfig.dayCycle) {
-          return
-        }
-        this.timeUpdated?.(timeOfDay)
-
-        this.timeOfTheDay = timeOfDay
-
-        const skyLight = timeOfDay < 0 || timeOfDay > 24_000 ? 15 : calculateSkyLightSimple(timeOfDay)
-        if (this.lastMesherSkyLight === skyLight) return
-        this.lastMesherSkyLight = skyLight
-        if (this.workers.length > 0) {
-          this.sendWorkers({ config: { skyLight } } as WorkerSend)
-        }
-        this.onDayCycleSkyLightChanged?.(skyLight)
-      },
-      signal
-    )
-
-    bindAbortableListener(
-      worldEmitter,
-      'moonPhase',
-      phase => {
-        this.moonPhaseUpdated?.(phase)
-      },
-      signal
-    )
-
-    bindAbortableListener(
-      worldEmitter,
-      'biomeUpdate',
-      ({ biome }) => {
-        this.biomeUpdated?.(biome)
-      },
-      signal
-    )
-
-    bindAbortableListener(
-      worldEmitter,
-      'biomeReset',
-      () => {
-        this.biomeReset?.()
-      },
-      signal
-    )
-  }
-
-  setBlockStateIdInner(pos: Vec3, stateId: number | undefined, needAoRecalculation = true) {
-    if (stateId !== undefined) {
-      const posKey = `${pos.x},${pos.y},${pos.z}`
-      if (this.recentBlockStates.get(posKey) === stateId) return
-      this.recentBlockStates.delete(posKey)
-      this.recentBlockStates.set(posKey, stateId)
-      if (this.recentBlockStates.size > 512) this.recentBlockStates.delete(this.recentBlockStates.keys().next().value!)
-    }
-    const CHUNK_SIZE = 16
-    const chunkKey = `${Math.floor(pos.x / CHUNK_SIZE) * CHUNK_SIZE},${Math.floor(pos.z / CHUNK_SIZE) * CHUNK_SIZE}`
-    const blockPosKey = `${pos.x},${pos.y},${pos.z}`
-    const customBlockModels = this.protocolCustomBlocks.get(chunkKey) || {}
-
-    for (const worker of this.workers) {
-      worker.postMessage({
-        type: 'blockUpdate',
-        pos,
-        stateId,
-        customBlockModels
-      })
-    }
-    // Re-request heightmap for the affected chunk after block change (debounced)
-    if (this.anyModuleRequiresHeightmap()) {
-      const chunkCornerX = Math.floor(pos.x / CHUNK_SIZE) * CHUNK_SIZE
-      const chunkCornerZ = Math.floor(pos.z / CHUNK_SIZE) * CHUNK_SIZE
-      const chunkKey2 = `${chunkCornerX},${chunkCornerZ}`
-      // WASM mesher pushes heightmaps from `processColumnTick`, so the
-      // block-update path doesn't need an explicit re-request — the next
-      // column tick will repush the recomputed heightmap.
-      if (!this.worldRendererConfig.wasmMesher) {
-        const existing = this.heightmapDebounceTimers.get(chunkKey2)
-        if (existing) clearTimeout(existing)
-        this.heightmapDebounceTimers.set(
-          chunkKey2,
+    on('end', () => this.worldStop?.())
+    // Not the moment to forget the chunks: the first ones of the new world may be here already, the old ones are unloaded one by one.
+    on('onWorldSwitch', () => {
+      this.protocolCustomBlocks.clear()
+      this.landInGenerator = 0
+      // The world worker would take the next world for the same one if it has the same size and light, and show the land of the last one
+      // far away. With chunks left it is the same world (a respawn).
+      if (this.mesher.options && Object.keys(this.loadedChunks).length === 0) this.mesher.startWorld(this.worldOptions())
+      for (const fn of this.onWorldSwitched) {
+        try {
+          fn()
+        } catch (e) {
           setTimeout(() => {
-            this.heightmapDebounceTimers.delete(chunkKey2)
-            this.workers[0]?.postMessage({ type: 'getHeightmap', x: chunkCornerX, z: chunkCornerZ })
-          }, 100)
-        )
-      }
-    }
-    this.logWorkerWork(`-> blockUpdate ${JSON.stringify({ pos, stateId, customBlockModels })}`)
-    if (stateId !== undefined) {
-      this.cameraCollisionBlockCache.setBlockStateId(pos.x, pos.y, pos.z, stateId)
-    }
-    this.lightCoordinator.noteBlockChange(pos, stateId, this.neighborChunkUpdates)
-    this.lightCoordinator.nextDirtyUrgent = true
-    try {
-      this.setSectionDirty(pos, true, true)
-      if (this.neighborChunkUpdates) {
-        const CHUNK_SIZE = 16
-        const sectionHeight = this.getSectionHeight()
-        if ((pos.x & 15) === 0) this.setSectionDirty(pos.offset(-CHUNK_SIZE, 0, 0), true, true)
-        if ((pos.x & 15) === 15) this.setSectionDirty(pos.offset(CHUNK_SIZE, 0, 0), true, true)
-        if ((pos.y & (sectionHeight - 1)) === 0) this.setSectionDirty(pos.offset(0, -sectionHeight, 0), true, true)
-        if ((pos.y & (sectionHeight - 1)) === sectionHeight - 1) this.setSectionDirty(pos.offset(0, sectionHeight, 0), true, true)
-        if ((pos.z & 15) === 0) this.setSectionDirty(pos.offset(0, 0, -CHUNK_SIZE), true, true)
-        if ((pos.z & 15) === 15) this.setSectionDirty(pos.offset(0, 0, CHUNK_SIZE), true, true)
-
-        if (needAoRecalculation) {
-          // top view neighbors
-          if ((pos.x & 15) === 0 && (pos.z & 15) === 0) this.setSectionDirty(pos.offset(-CHUNK_SIZE, 0, -CHUNK_SIZE), true, true)
-          if ((pos.x & 15) === 15 && (pos.z & 15) === 0) this.setSectionDirty(pos.offset(CHUNK_SIZE, 0, -CHUNK_SIZE), true, true)
-          if ((pos.x & 15) === 0 && (pos.z & 15) === 15) this.setSectionDirty(pos.offset(-CHUNK_SIZE, 0, CHUNK_SIZE), true, true)
-          if ((pos.x & 15) === 15 && (pos.z & 15) === 15) this.setSectionDirty(pos.offset(CHUNK_SIZE, 0, CHUNK_SIZE), true, true)
-
-          // side view neighbors (but ignore updates above)
-          // z view neighbors
-          if ((pos.x & 15) === 0 && (pos.y & (sectionHeight - 1)) === 0) this.setSectionDirty(pos.offset(-CHUNK_SIZE, -sectionHeight, 0), true, true)
-          if ((pos.x & 15) === 15 && (pos.y & (sectionHeight - 1)) === 0) this.setSectionDirty(pos.offset(CHUNK_SIZE, -sectionHeight, 0), true, true)
-
-          // x view neighbors
-          if ((pos.z & 15) === 0 && (pos.y & (sectionHeight - 1)) === 0) this.setSectionDirty(pos.offset(0, -sectionHeight, -CHUNK_SIZE), true, true)
-          if ((pos.z & 15) === 15 && (pos.y & (sectionHeight - 1)) === 0) this.setSectionDirty(pos.offset(0, -sectionHeight, CHUNK_SIZE), true, true)
-
-          // x & z neighbors
-          if ((pos.y & (sectionHeight - 1)) === 0 && (pos.x & 15) === 0 && (pos.z & 15) === 0)
-            this.setSectionDirty(pos.offset(-CHUNK_SIZE, -sectionHeight, -CHUNK_SIZE), true, true)
-          if ((pos.y & (sectionHeight - 1)) === 0 && (pos.x & 15) === 15 && (pos.z & 15) === 0)
-            this.setSectionDirty(pos.offset(CHUNK_SIZE, -sectionHeight, -CHUNK_SIZE), true, true)
-          if ((pos.y & (sectionHeight - 1)) === 0 && (pos.x & 15) === 0 && (pos.z & 15) === 15)
-            this.setSectionDirty(pos.offset(-CHUNK_SIZE, -sectionHeight, CHUNK_SIZE), true, true)
-          if ((pos.y & (sectionHeight - 1)) === 0 && (pos.x & 15) === 15 && (pos.z & 15) === 15)
-            this.setSectionDirty(pos.offset(CHUNK_SIZE, -sectionHeight, CHUNK_SIZE), true, true)
+            console.log('[Renderer Backend] Error in onWorldSwitched:')
+            throw e
+          }, 0)
         }
       }
-    } finally {
-      this.lightCoordinator.nextDirtyUrgent = false
-    }
+    })
+
+    on('time', timeOfDay => {
+      if (!this.worldRendererConfig.dayCycle) return
+      this.timeUpdated?.(timeOfDay)
+      this.timeOfTheDay = timeOfDay
+    })
+    on('moonPhase', phase => this.moonPhaseUpdated?.(phase))
+    on('biomeUpdate', ({ biome }) => this.biomeUpdated?.(biome))
+    on('biomeReset', () => this.biomeReset?.())
   }
 
   abstract worldStop?()
 
-  queueAwaited = false
-  toWorkerMessagesQueue = {} as { [workerIndex: string]: any[] }
-
-  getWorkerNumber(pos: Vec3, updateAction = false) {
-    const CHUNK_SIZE = 16
-    const sectionHeight = this.getSectionHeight()
-    const dedicated = this.worldRendererConfig.dedicatedChangeWorker
-
-    if (dedicated && this.workers.length > 1) {
-      // WASM column meshing must keep all vertical sections of a chunk
-      // column on one worker — skip dedicated change worker to avoid
-      // concurrent column meshing across different workers.
-      if (this.worldRendererConfig.wasmMesher) {
-        return mod(Math.floor(pos.x / CHUNK_SIZE) + Math.floor(pos.z / CHUNK_SIZE), this.workers.length)
-      }
-      if (updateAction) {
-        const key = `${Math.floor(pos.x / CHUNK_SIZE) * CHUNK_SIZE},${Math.floor(pos.y / sectionHeight) * sectionHeight},${Math.floor(pos.z / CHUNK_SIZE) * CHUNK_SIZE}`
-        const busy = this.sectionsWaiting.get(key) && !this.finishedSections[key]
-        if (busy) {
-          // Section is already being meshed by a general worker — route
-          // the update to the same worker to avoid concurrent meshing.
-          const generalWorkers = this.workers.length - 1
-          return mod(Math.floor(pos.x / CHUNK_SIZE) + Math.floor(pos.y / sectionHeight) + Math.floor(pos.z / CHUNK_SIZE), generalWorkers)
-        }
-        return this.workers.length - 1
-      }
-      const generalWorkers = this.workers.length - 1
-      return mod(Math.floor(pos.x / CHUNK_SIZE) + Math.floor(pos.y / sectionHeight) + Math.floor(pos.z / CHUNK_SIZE), generalWorkers)
-    }
-
-    if (this.worldRendererConfig.wasmMesher) {
-      // WASM column meshing must keep all vertical sections of a chunk column
-      // on one worker. Hash by x/z only and bypass the change-worker shortcut
-      // so block edits cannot remesh the same column concurrently on worker 0.
-      return mod(Math.floor(pos.x / CHUNK_SIZE) + Math.floor(pos.z / CHUNK_SIZE), this.workers.length)
-    }
-    if (updateAction) {
-      const key = `${Math.floor(pos.x / CHUNK_SIZE) * CHUNK_SIZE},${Math.floor(pos.y / sectionHeight) * sectionHeight},${Math.floor(pos.z / CHUNK_SIZE) * CHUNK_SIZE}`
-      const cantUseChangeWorker = this.sectionsWaiting.get(key) && !this.finishedSections[key]
-      if (!cantUseChangeWorker) return 0
-    }
-
-    return mod(Math.floor(pos.x / CHUNK_SIZE) + Math.floor(pos.y / sectionHeight) + Math.floor(pos.z / CHUNK_SIZE), this.workers.length)
-  }
-
-  async debugGetWorkerCustomBlockModel(pos: Vec3) {
-    const data = [] as Array<Promise<string>>
-    for (const worker of this.workers) {
-      data.push(
-        new Promise(resolve => {
-          worker.addEventListener('message', e => {
-            if (e.data.type === 'customBlockModel') {
-              resolve(e.data.customBlockModel)
-            }
-          })
-        })
-      )
-      worker.postMessage({
-        type: 'getCustomBlockModel',
-        pos
-      })
-    }
-    return Promise.all(data)
-  }
-
-  setSectionDirty(pos: Vec3, value = true, useChangeWorker = false) {
-    // value false is used for unloading chunks
-    if (!this.forceCallFromMesherReplayer && this.mesherLogReader) return
-
-    if (this.viewDistance === -1) throw new Error('viewDistance not set')
-
-    const distance = this.getDistance(pos)
-    // todo shouldnt we check loadedChunks instead?
-    if (!this.workers.length) return
-    if (distance[0] > this.viewDistance || distance[1] > this.viewDistance) {
-      if (value) {
-        const sectionHeight = this.getSectionHeight()
-        if (sectionTrace.enabled) {
-          const x = Math.floor(pos.x / 16) * 16
-          const z = Math.floor(pos.z / 16) * 16
-          traceSection(`${x},${Math.floor(pos.y / sectionHeight) * sectionHeight},${z}`, {
-            e: 'dirty-skipped',
-            distance,
-            viewerChunk: chunkPos(this.viewerChunkPosition!),
-            viewDistance: this.viewDistance,
-            columnLoaded: !!this.loadedChunks[`${x},${z}`]
-          })
-        }
-        this.rangeSkipped.add(Math.floor(pos.x / 16) * 16, Math.floor(pos.y / sectionHeight) * sectionHeight, Math.floor(pos.z / 16) * 16)
-      }
-      return
-    }
-
-    // When unloading chunks (value=false) — always immediate, no throttle
-    if (!value) {
-      this._dispatchDirtyImmediate(pos, value, useChangeWorker)
-      return
-    }
-
-    const CHUNK_SIZE = 16
-    const sectionHeight = this.getSectionHeight()
-    const key = `${Math.floor(pos.x / CHUNK_SIZE) * CHUNK_SIZE},${Math.floor(pos.y / sectionHeight) * sectionHeight},${Math.floor(pos.z / CHUNK_SIZE) * CHUNK_SIZE}`
-    // useChangeWorker is set only for block changes
-    if (useChangeWorker) this.blockChangedSections.add(key)
-    if (sectionTrace.enabled) {
-      noteDirtyReason(
-        key,
-        this.lightCoordinator.nextDirtyLightMeta.lightPublicationVersion == null ? (useChangeWorker ? 'block-change' : this.dirtyReason) : 'light-publication'
-      )
-    }
-
-    this.sectionDirtyLightMeta ??= new Map()
-    if (this.lightCoordinator.nextDirtyLightMeta.lightPublicationVersion != null) {
-      const prev = this.sectionDirtyLightMeta.get(key)
-      const incomingVersion = this.lightCoordinator.nextDirtyLightMeta.lightPublicationVersion
-      if (!prev || incomingVersion >= prev.lightPublicationVersion) {
-        this.sectionDirtyLightMeta.set(key, {
-          lightPublicationVersion: incomingVersion,
-          worldGeneration: this.lightCoordinator.nextDirtyLightMeta.worldGeneration
-        })
-      }
-    }
-
-    if (this.lightCoordinator.nextDirtyLightMeta.lightPublicationVersion != null || this.lightCoordinator.nextDirtyUrgent) {
-      this._dispatchDirtyImmediate(pos, value, useChangeWorker)
-      this.sectionDirtyDeadlines.delete(key)
-      this.sectionDirtyCount.delete(key)
-      this.sectionDirtyPendingArgs.delete(key)
-      return
-    }
-
-    const currentCount = (this.sectionDirtyCount.get(key) ?? 0) + 1
-    this.sectionDirtyCount.set(key, currentCount)
-
-    if (currentCount <= WorldRendererCommon.GEOMETRY_THROTTLE_THRESHOLD) {
-      // First request in window — dispatch immediately for instant feedback
-      this._dispatchDirtyImmediate(pos, value, useChangeWorker)
-
-      // Schedule trailing dispatch after throttle window
-      this.openSectionDirtyWindow(key)
-    } else {
-      // Subsequent requests — throttle: store latest args, existing timer will dispatch
-      this.sectionDirtyPendingArgs.set(key, {
-        pos,
-        value,
-        useChangeWorker,
-        urgent: this.lightCoordinator.nextDirtyUrgent || this.sectionDirtyPendingArgs.get(key)?.urgent
-      })
-
-      this.openSectionDirtyWindow(key)
-    }
-  }
-
-  /**
-   * The mesher said a section's mesh is unchanged, but the mesh it compared with is not the one shown (it was replaced or dropped meanwhile):
-   * ask for the full mesh again.
-   */
-  requestFullGeometry(key: string) {
-    const [x, y, z] = key.split(',').map(Number)
-    if (!this.loadedChunks[`${x},${z}`]) return
-    this.forceGeometrySections.add(key)
-    this._dispatchDirtyImmediate(new Vec3(x!, y!, z!), true, false)
-  }
-
-  /** the column's blocks were replaced (new chunk data) or unloaded: a later change to the same state must be applied again */
-  private forgetRecentBlockStates(columnX: number, columnZ: number) {
-    if (this.recentBlockStates.size === 0) return
-    for (const key of this.recentBlockStates.keys()) {
-      const [bx, , bz] = key.split(',').map(Number)
-      if (Math.floor(bx! / 16) * 16 === columnX && Math.floor(bz! / 16) * 16 === columnZ) this.recentBlockStates.delete(key)
-    }
-  }
-
-  /**
-   * Where a section's remesh is in the pipeline, for logs about a late one: held by the main-thread dirty throttle, requested from a worker
-   * (count of requests in flight), results already back but still queued on the main thread, and the queue length.
-   */
-  describeSectionPipeline(key: string) {
-    return {
-      throttled: this.sectionDirtyPendingArgs.has(key),
-      inFlight: this.sectionsWaiting.get(key) ?? 0,
-      queuedOnMain: this.messageQueue.countKey(key),
-      mainQueueLength: this.messageQueue.length
-    }
-  }
-
-  /** Starts the section's throttle window unless one is open: when it ends, the latest throttled request is dispatched. */
-  private openSectionDirtyWindow(key: string) {
-    if (this.sectionDirtyDeadlines.has(key)) return
-    this.sectionDirtyDeadlines.set(key, Date.now() + WorldRendererCommon.GEOMETRY_THROTTLE_DELAY)
-    this.sectionDirtyFlushTimer ??= setTimeout(() => this.flushSectionDirtyWindows(), WorldRendererCommon.GEOMETRY_THROTTLE_DELAY)
-  }
-
-  private flushSectionDirtyWindows() {
-    this.sectionDirtyFlushTimer = undefined
-    const now = Date.now()
-    for (const [key, deadline] of this.sectionDirtyDeadlines) {
-      // 1 ms of slack: a timer can fire within the same millisecond tick as its deadline
-      if (deadline - now > 1) {
-        this.sectionDirtyFlushTimer = setTimeout(() => this.flushSectionDirtyWindows(), deadline - now)
-        return
-      }
-      this.sectionDirtyDeadlines.delete(key)
-      const args = this.sectionDirtyPendingArgs.get(key)
-      this.sectionDirtyCount.delete(key)
-      this.sectionDirtyPendingArgs.delete(key)
-      if (args) this.dispatchPendingDirty(args)
-    }
-  }
-
-  private clearSectionDirtyWindows() {
-    clearTimeout(this.sectionDirtyFlushTimer)
-    this.sectionDirtyFlushTimer = undefined
-    this.sectionDirtyDeadlines.clear()
-  }
-
-  private dispatchPendingDirty(args: { pos: Vec3; value: boolean; useChangeWorker: boolean; urgent?: boolean }) {
-    this.lightCoordinator.withDirtyUrgency(!!args.urgent, () => {
-      this._dispatchDirtyImmediate(args.pos, args.value, args.useChangeWorker)
-    })
-  }
-
-  /** Dispatch dirty message to worker without throttle (original logic) */
-  private _dispatchDirtyImmediate(pos: Vec3, value: boolean, useChangeWorker: boolean) {
-    this.reactiveState.world.mesherWork = true
-    const CHUNK_SIZE = 16
-    const sectionHeight = this.getSectionHeight()
-    const key = `${Math.floor(pos.x / CHUNK_SIZE) * CHUNK_SIZE},${Math.floor(pos.y / sectionHeight) * sectionHeight},${Math.floor(pos.z / CHUNK_SIZE) * CHUNK_SIZE}`
-
-    this.renderUpdateEmitter.emit('dirty', pos, value)
-    // Dispatch sections to workers based on position
-    // This guarantees uniformity accross workers and that a given section
-    // is always dispatched to the same worker
-    const hash = this.getWorkerNumber(pos, useChangeWorker && (this.mesherLogger.active || this.worldRendererConfig.dedicatedChangeWorker))
-    this.sectionsWaiting.set(key, (this.sectionsWaiting.get(key) ?? 0) + 1)
-    if (sectionTrace.enabled) traceSection(key, { e: 'dirty', waiting: this.sectionsWaiting.get(key), worker: hash, value })
-    this.sectionDirtyLightMeta ??= new Map()
-    const { lightMeta, ownerVersions, traceIds } = this.lightCoordinator.describeDirty(pos, key)
-    const dirtyMessage = {
-      type: 'dirty' as const,
-      x: pos.x,
-      y: pos.y,
-      z: pos.z,
-      value,
-      config: this.getMesherConfig(),
-      ...(lightMeta?.lightPublicationVersion != null
-        ? {
-            lightPublicationVersion: lightMeta.lightPublicationVersion,
-            worldGeneration: lightMeta.worldGeneration
-          }
-        : {}),
-      ...ownerVersions,
-      ...(value && this.worldRendererConfig.mesherUnchangedReplies
-        ? {
-            installedGeometryId: this.installedGeometryIds.get(key) ?? null,
-            ...(this.forceGeometrySections.delete(key) ? { forceGeometry: true as const } : {})
-          }
-        : {}),
-      ...(this.lightCoordinator.nextDirtyUrgent ? { urgent: true as const } : {}),
-      ...(traceIds
-        ? {
-            clientLightRequestId: traceIds.requestId,
-            clientLightEditSeq: traceIds.editSeq,
-            clientLightSessionEpoch: traceIds.sessionEpoch
-          }
-        : {})
-    }
-    if (traceIds) {
-      recordClientLightTrace({
-        phase: 'mesherEnqueue',
-        sectionKey: key,
-        requestId: traceIds.requestId,
-        editSeq: traceIds.editSeq,
-        sessionEpoch: traceIds.sessionEpoch,
-        lightVersion: lightMeta?.lightPublicationVersion,
-        worldGeneration: lightMeta?.worldGeneration
-      })
-    }
-    if (this.forceCallFromMesherReplayer) {
-      this.workers[hash].postMessage(dirtyMessage)
-    } else {
-      this.toWorkerMessagesQueue[hash] ??= []
-      this.toWorkerMessagesQueue[hash].push(dirtyMessage)
-      this.dispatchMessages()
-    }
-  }
-
-  dispatchMessages() {
-    if (this.queueAwaited) return
-    this.queueAwaited = true
-    setTimeout(() => {
-      // group messages and send as one
-      for (const workerIndex in this.toWorkerMessagesQueue) {
-        const worker = this.workers[Number(workerIndex)]
-        const messages = this.toWorkerMessagesQueue[workerIndex]
-        worker.postMessage(messages)
-        if (!this.mesherLogger.active) continue
-        for (const message of messages) {
-          this.logWorkerWork(
-            `-> ${workerIndex} dispatchMessages ${message.type} ${JSON.stringify({ x: message.x, y: message.y, z: message.z, value: message.value })}`
-          )
-        }
-      }
-      this.toWorkerMessagesQueue = {}
-      this.queueAwaited = false
-    })
-  }
-
-  // Listen for chunk rendering updates emitted if a worker finished a render and resolve if the number
-  // of sections not rendered are 0
+  /** Resolves when all chunks that were given to the renderer until now are on the screen. */
   async waitForChunksToRender() {
-    return new Promise<void>((resolve, reject) => {
-      if ([...this.sectionsWaiting].length === 0) {
-        resolve()
-        return
-      }
-
-      const updateHandler = () => {
-        if (this.sectionsWaiting.size === 0) {
-          this.renderUpdateEmitter.removeListener('update', updateHandler)
-          resolve()
-        }
-      }
-      this.renderUpdateEmitter.on('update', updateHandler)
-    })
+    await this.worldReadyPromise
+    const isWaiting = () =>
+      Object.keys(this.loadedChunks).some(key => {
+        const [x, z] = key.split(',').map(Number) as [number, number]
+        return !this.finishedChunks[key] && Math.max(...this.getDistance(new Vec3(x, 0, z))) <= this.viewDistance
+      })
+    await this.waitForUpdate(() => !isWaiting())
   }
 
-  async waitForChunkToLoad(pos: Vec3) {
-    return new Promise<void>((resolve, reject) => {
-      const CHUNK_SIZE = 16
-      const key = `${Math.floor(pos.x / CHUNK_SIZE) * CHUNK_SIZE},${Math.floor(pos.z / CHUNK_SIZE) * CHUNK_SIZE}`
-      if (this.loadedChunks[key]) {
-        resolve()
-        return
-      }
+  private async waitForUpdate(isDone: () => boolean) {
+    if (isDone()) return
+    await new Promise<void>(resolve => {
       const updateHandler = () => {
-        if (this.loadedChunks[key]) {
-          this.renderUpdateEmitter.removeListener('update', updateHandler)
-          resolve()
-        }
+        if (!isDone()) return
+        this.renderUpdateEmitter.removeListener('update', updateHandler)
+        resolve()
       }
       this.renderUpdateEmitter.on('update', updateHandler)
     })
@@ -2017,29 +833,9 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
     }
     this.valtioUnsubs = []
 
-    // Cancel all pending heightmap debounce timers
-    for (const timer of this.heightmapDebounceTimers.values()) {
-      clearTimeout(timer)
-    }
-    this.heightmapDebounceTimers.clear()
-
-    // Cancel all pending geometry throttle timers
-    this.clearSectionDirtyWindows()
-    this.sectionDirtyCount.clear()
-    this.sectionDirtyPendingArgs.clear()
-    this.sectionDirtyLightMeta.clear()
-    this.blockChangedSections.clear()
-    this.installedGeometryIds.clear()
-    this.forceGeometrySections.clear()
-    this.recentBlockStates.clear()
-
-    setClientLightTraceConfigListener(undefined)
-    // Stop all workers
-    for (const worker of this.workers) {
-      worker.terminate()
-    }
-    this.workers = []
-    this.lightCoordinator.terminate()
+    clearTimeout(this.setupTimer)
+    this.beforeInit = []
+    this.mesher.destroy()
 
     // Stop and destroy sound system
     if (this.soundSystem) {
@@ -2049,13 +845,11 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
 
     this.active = false
 
-    // Clear chunk and section tracking (previously handled by @worldCleanup decorator)
     this.loadedChunks = {}
     this.finishedChunks = {}
     this.finishedSections = {}
-    this.sectionsWaiting.clear()
-    this.rangeSkipped.clear()
-    this.queuedChunks.clear()
+    this.meshedSections.clear()
+    this.shownSignatures.clear()
     this.blockStateModelInfo.clear()
 
     this.renderUpdateEmitter.removeAllListeners()
@@ -2064,31 +858,10 @@ export abstract class WorldRendererCommon<WorkerSend = any, WorkerReceive = any>
   }
 }
 
-export const initMesherWorker = (onGotMessage: (data: any) => void, workerName = 'mesher.js') => {
-  // Node environment needs an absolute path, but browser needs the url of the file
+let mcDataTintsMissingWarned = false
 
-  let worker: any
-  if (process.env.SINGLE_FILE_BUILD) {
-    const workerCode = document.getElementById('mesher-worker-code')!.textContent!
-    const blob = new Blob([workerCode], { type: 'text/javascript' })
-    worker = new Worker(window.URL.createObjectURL(blob))
-  } else {
-    worker = new Worker(workerName)
-  }
-
-  worker.onmessage = ({ data }) => {
-    onGotMessage(data)
-  }
-  if (worker.on)
-    worker.on('message', data => {
-      worker.onmessage({ data })
-    })
-  return worker
-}
-
-let mesherMcDataTintsMissingWarned = false
-
-export const meshersSendMcData = (workers: Worker[], version: string, mcDataKeys = dynamicMcDataFiles, mcDataFull: IndexedData) => {
+/** What a worker needs of the block data of this version. It has no data of its own. */
+const mcDataForWorkers = (version: string, mcDataKeys: Record<string, string>, mcDataFull: IndexedData) => {
   const mcData: { version: IndexedData['version']; tints?: unknown; [key: string]: unknown } = {
     version: JSON.parse(JSON.stringify(mcDataFull.version)),
     ...getMesherVersionTables(mcDataFull)
@@ -2096,42 +869,34 @@ export const meshersSendMcData = (workers: Worker[], version: string, mcDataKeys
   for (const [finalKey, sourceKey] of Object.entries(mcDataKeys)) {
     mcData[finalKey] = mcDataFull[sourceKey]
   }
-  if ('tints' in mcDataKeys && !mcData.tints && !mesherMcDataTintsMissingWarned) {
-    mesherMcDataTintsMissingWarned = true
-    console.warn(`[meshersSendMcData] mcData.tints missing for version ${version}; shader cubes will use legacy path in worker`)
+  if ('tints' in mcDataKeys && !mcData.tints && !mcDataTintsMissingWarned) {
+    mcDataTintsMissingWarned = true
+    console.warn(`[renderer] mcData.tints missing for version ${version}: grass, leaves and water have no colour`)
   }
-
-  for (const worker of workers) {
-    worker.postMessage({ type: 'mcData', mcData })
-  }
+  return mcData
 }
 
-/** Wait for worker `mcDataApplied` after {@link meshersSendMcData}. */
-export const meshersSendMcDataAwait = (
-  workers: Worker[],
+/** Gives a render worker its block data and waits until it has it. */
+export const sendMcDataToRenderWorker = async (
+  worker: Worker,
   version: string,
-  mcDataKeys = dynamicMcDataFiles,
+  mcDataKeys: Record<string, string>,
   mcDataFull: IndexedData,
   timeoutMs = 10_000
 ): Promise<void> => {
-  return Promise.all(
-    workers.map(
-      worker =>
-        new Promise<void>((resolve, reject) => {
-          const timeout = setTimeout(() => {
-            worker.removeEventListener('message', handler as EventListener)
-            reject(new Error(`mcData transfer timeout (${timeoutMs}ms)`))
-          }, timeoutMs)
-          const handler = ({ data }: MessageEvent) => {
-            if (data?.type === 'mcDataApplied') {
-              clearTimeout(timeout)
-              worker.removeEventListener('message', handler as EventListener)
-              resolve()
-            }
-          }
-          worker.addEventListener('message', handler as EventListener)
-          meshersSendMcData([worker], version, mcDataKeys, mcDataFull)
-        })
-    )
-  ).then(() => undefined)
+  await new Promise<void>((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      worker.removeEventListener('message', handler as EventListener)
+      reject(new Error(`mcData transfer timeout (${timeoutMs}ms)`))
+    }, timeoutMs)
+    const handler = ({ data }: MessageEvent) => {
+      if (data?.type === 'mcDataApplied') {
+        clearTimeout(timeout)
+        worker.removeEventListener('message', handler as EventListener)
+        resolve()
+      }
+    }
+    worker.addEventListener('message', handler as EventListener)
+    worker.postMessage({ type: 'mcData', mcData: mcDataForWorkers(version, mcDataKeys, mcDataFull) })
+  })
 }

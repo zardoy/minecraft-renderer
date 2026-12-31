@@ -1,15 +1,14 @@
-// Finds chunk sections that stay empty ("holes") while you play, and prints what the renderer did with them.
+// Finds chunk sections that stay empty ("holes") while you play, and notes what the renderer knows about them.
 // Paste into the browser console of the web client (or inject it with CDP `Runtime.evaluate`) once you are in a world. See README.md.
 //
 // It needs the client globals `bot` and `appViewer`. Every 3 s it looks at the 3x3 chunks around the player and notes each section that has
 // terrain with an exposed surface but no mesh. A section missing for 3 checks in a row (about 9 s) is a persistent hole.
-//   window.__holeReport()  persistent holes, each with the recent events of that section
+//   window.__holeReport()  persistent holes, each with what the workers were doing at that moment
 //   window.__holes         raw log, one entry per check that found something
-//   window.__holeStop()    stop watching and turn the trace off
+//   window.__holeStop()    stop watching
 ;(() => {
   if (window.__holeTimer) clearInterval(window.__holeTimer)
   const methods = appViewer.backend.backendMethods
-  methods.setSectionTrace(true)
   const Vec3 = bot.entity.position.constructor
   const PERSISTENT_CHECKS = 3
   window.__holes = []
@@ -36,7 +35,6 @@
       const state = await methods.getSectionsDebugState()
       const meshed = new Set(state.meshed)
       const finished = new Set(state.finished)
-      const waiting = new Set(state.waiting.map(([key]) => key))
       const position = bot.entity.position
       const chunkX = Math.floor(position.x / 16)
       const chunkZ = Math.floor(position.z / 16)
@@ -59,9 +57,10 @@
                 time: new Date().toISOString().slice(11, 19),
                 section: key,
                 finished: finished.has(key),
-                waiting: waiting.has(key),
                 playerChunk: [chunkX, chunkZ],
-                trace: state.trace[key] ?? 'no events (is the trace on? was the section ever requested?)'
+                waitingSections: state.stats?.waiting,
+                runningJobs: state.stats?.running,
+                failure: state.failure
               })
             }
           }
@@ -76,9 +75,6 @@
 
   window.__holeTimer = setInterval(check, 3000)
   window.__holeReport = () => ({ checks: window.__holeRuns, persistentHoles: window.__holes.length, holes: window.__holes })
-  window.__holeStop = () => {
-    clearInterval(window.__holeTimer)
-    methods.setSectionTrace(false)
-  }
+  window.__holeStop = () => clearInterval(window.__holeTimer)
   return 'watching (window.__holeReport() for the result)'
 })()

@@ -1,19 +1,21 @@
 import * as THREE from 'three'
 import { SECTION_FADE_RING, SECTION_FADE_Y } from './shaders/sectionFadeGlsl'
 
+/** the futuristic reveal: edges first, then the blocks (longer than the plain fade) */
+export const FUTURISTIC_REVEAL_SECONDS = 1.4
+
 /** texels along x: 4 sections per RGBA texel */
 const TEX_WIDTH = SECTION_FADE_RING / 4
 const TEX_HEIGHT = SECTION_FADE_RING * SECTION_FADE_Y
 
 /**
  * When each section was first shown, for the fade-in (see shaders/sectionFadeGlsl.ts). One float per section in a ring
- * texture addressed by world section coordinates; 0 = never faded (shown fully). A section fades once per load: remeshes
+ * addressed by world section coordinates; 0 = never faded (shown fully). A section fades once per load: remeshes
  * keep it shown, unloading it forgets it (a reloaded section fades again, like vanilla's per-RenderSection uploadedTime).
- * Showing a section uploads one texel.
+ * How the times get to the GPU is up to the renderer's subclass.
  */
-export class SectionFade {
-  readonly texture: THREE.DataTexture
-  private readonly data: Float32Array
+export abstract class SectionFadeTimes {
+  protected readonly data = new Float32Array(TEX_WIDTH * TEX_HEIGHT * 4)
   /** sections whose start time is written for this load */
   private readonly shown = new Set<string>()
   /**
@@ -30,14 +32,9 @@ export class SectionFade {
   /** a section that arrives after its column finished fading fades on its own instead of popping in */
   lateSectionsFadeAlone = true
 
-  constructor() {
-    this.data = new Float32Array(TEX_WIDTH * TEX_HEIGHT * 4)
-    this.texture = new THREE.DataTexture(this.data, TEX_WIDTH, TEX_HEIGHT, THREE.RGBAFormat, THREE.FloatType)
-    this.texture.magFilter = THREE.NearestFilter
-    this.texture.minFilter = THREE.NearestFilter
-    this.texture.generateMipmaps = false
-    this.texture.needsUpdate = true
-  }
+  /** One entry of `data` changed. */
+  protected abstract timeChanged(index: number): void
+  protected abstract allTimesChanged(): void
 
   /** seconds since the epoch, +1 so a start time is never 0 (0 = not fading) */
   now(nowMs = performance.now()): number {
@@ -64,18 +61,17 @@ export class SectionFade {
     const index = this.componentIndex(sectionKey)
     if (index === undefined) return
     this.data[index] = start
-    this.texture.addUpdateRange(index, 1)
-    this.texture.needsUpdate = true
+    this.timeChanged(index)
   }
 
-  /** The section became visible without a fade (a block change gave it its first mesh): drawn fully, a remesh keeps it that way. */
+  /** The section is visible without a fade (a block change gave it its first mesh). One that is shown already goes on as it is, fading or not. */
   sectionShownWithoutFade(sectionKey: string): void {
+    if (this.shown.has(sectionKey)) return
     this.shown.add(sectionKey)
     const index = this.componentIndex(sectionKey)
     if (index === undefined || this.data[index] === 0) return
     this.data[index] = 0
-    this.texture.addUpdateRange(index, 1)
-    this.texture.needsUpdate = true
+    this.timeChanged(index)
   }
 
   /** Start time of the section (seconds, `now()` scale), 0 when it is not fading / outside the stored range. */
@@ -99,13 +95,7 @@ export class SectionFade {
     this.shown.clear()
     this.columnStart.clear()
     this.data.fill(0)
-    // whole texture: pending single-texel ranges would limit the upload to them
-    this.texture.clearUpdateRanges()
-    this.texture.needsUpdate = true
-  }
-
-  dispose(): void {
-    this.texture.dispose()
+    this.allTimesChanged()
   }
 
   /** component of the section's start time in `data`, undefined when outside the stored y range */
@@ -117,5 +107,33 @@ export class SectionFade {
     const sz = Math.floor(z / 16) & (SECTION_FADE_RING - 1)
     const texel = (sz * SECTION_FADE_Y + sy) * TEX_WIDTH + (sx >> 2)
     return texel * 4 + (sx & 3)
+  }
+}
+
+/** The times in a texture: 4 sections per texel. Showing a section uploads one texel. */
+export class SectionFade extends SectionFadeTimes {
+  readonly texture = new THREE.DataTexture(this.data, TEX_WIDTH, TEX_HEIGHT, THREE.RGBAFormat, THREE.FloatType)
+
+  constructor() {
+    super()
+    this.texture.magFilter = THREE.NearestFilter
+    this.texture.minFilter = THREE.NearestFilter
+    this.texture.generateMipmaps = false
+    this.texture.needsUpdate = true
+  }
+
+  protected timeChanged(index: number): void {
+    this.texture.addUpdateRange(index, 1)
+    this.texture.needsUpdate = true
+  }
+
+  protected allTimesChanged(): void {
+    // whole texture: pending single-texel ranges would limit the upload to them
+    this.texture.clearUpdateRanges()
+    this.texture.needsUpdate = true
+  }
+
+  dispose(): void {
+    this.texture.dispose()
   }
 }

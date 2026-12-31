@@ -1,0 +1,775 @@
+/**
+ * `WorldRendererCommon` implementation for the WebGPU backend.
+ *
+ * Extending `WorldRendererCommon` inherits chunk loading, the workers that mesh the world, view distance,
+ * player state and the whole `worldView` connection, so only the WebGPU-specific members live here:
+ * installing mesher output into the GPU buffers, the camera and the per-frame uniforms (sky level, fog).
+ *
+ * Entities and positional sound are the three.js modules (`Entities`, `ThreeJsSound`, `CameraShake`)
+ * running on this renderer: `three` and `three/webgpu` share one core, so their objects go into
+ * the WebGPU scene as they are and WebGPURenderer draws their standard materials. This class
+ * provides the few world renderer members they read (`EntitiesHost` and friends).
+ */
+
+import * as THREE from 'three/webgpu'
+import { Vec3 } from 'vec3'
+
+import { WorldRendererCommon } from '../lib/worldrendererCommon'
+import type { GraphicsInitOptions, DisplayWorldOptions } from '../graphicsBackend'
+import type { UpdateCameraOptions } from '../graphicsBackend/types'
+import { shouldRestartCameraPositionTween, type CameraMovementMode } from '../three/entity/interpolationPolicy'
+import { resolveEntityHeadPose } from '../three/entity/entityHeadPose'
+import type { MesherGeometryOutput } from '../mesher-shared/shared'
+import { calculateSkyLightSimple } from '../lib/skyLight'
+import { DEFAULT_LIGHTMAP_PARAMS } from '../lib/blockEntityLighting'
+import { VISIBILITY_SET_ALL_TRUE } from '../mesher-shared/visibilitySet'
+import type { LoadChunkData } from '../worldView'
+import { EntityLightController } from '../lighting/entity/entityLightController'
+import { collectHeldLights, type HeldLight, heldLightAt, type Holder, ItemLight } from '../lighting/heldLights'
+import { SceneOrigin } from '../three/sceneOrigin'
+import { CameraGlide } from '../three/cameraGlide'
+import { CameraShake } from '../three/cameraShake'
+import { SmoothFov } from '../three/smoothFov'
+import { createSceneFogNode } from './shaders/fogNode'
+import { placeThirdPersonCamera, resetThirdPersonCamera, thirdPersonDistance } from '../three/thirdPersonCamera'
+import { CursorBlock } from '../three/world/cursorBlock'
+import { SectionBorders } from '../three/world/sectionBorder'
+import { cursorLinesWebGPU } from './cursorLinesGPU'
+import { createFireworkLookGPU } from './fireworksGPU'
+import { FireworksManager } from '../three/fireworks'
+import { WaypointsRenderer } from '../three/waypoints'
+import { ThreeJsMedia } from '../three/threeJsMedia'
+import { Entities } from '../three/entities'
+import { DEFAULT_TEMPERATURE, SkyboxRenderer } from '../three/skyboxRenderer'
+import { RendererModules, type ModuleHost } from '../three/rendererModuleSystem'
+import { SHARED_MODULES } from '../three/modules/index'
+import { skyMaterialsWebGPU } from './shaders/skyMaterialsGPU'
+import { ThreeJsSound } from '../three/threeJsSound'
+import { createHoldingBlock } from '../three/holdingBlockFactory'
+import type { HandRenderer, IHoldingBlock } from '../three/holdingBlockTypes'
+import { getItemUv } from '../three/appShared'
+import { loadThreeJsTextureFromBitmap } from '../three/threeJsUtils'
+import { animateBlocksAtlas, type AnimatedBlockTextures } from '../three/blockAnimations'
+import { createPostFrameInfo, POST_EFFECTS_OFF, updatePostFrameInfo, type PostEffectSettings, type PostFrameInfo } from '../three/postFrame'
+import { createAtlasFrameWriter } from './atlasFrameWriter'
+import { readPixels } from './atlasMipmaps'
+import { PostProcessingGPU } from './postProcessingGPU'
+import { ScreenOverlay } from './screenOverlay'
+import type { ItemSpecificContextProperties } from '../playerState/types'
+import { DocumentRendererGPU, type FrameStats } from './documentRendererGPU'
+import { averageTiles } from '../world-mesher/landColors'
+import { BlockEntityObjects } from '../three/blockEntityObjects'
+import { FarLandLayer } from './farLand/farLandLayer'
+import { COARSE_AT_ONCE, landAtOnce } from './farLand/landPace'
+import type { GlobalLegacyBufferGPU, LegacySectionGeometry } from './globalLegacyBufferGPU'
+
+/** Section indices (world block coords / 16) from the "x,y,z" section key. */
+function sectionIndices(key: string): [number, number, number] {
+  const [x = 0, y = 0, z = 0] = key.split(',').map(Number)
+  return [Math.floor(x / 16), Math.floor(y / 16), Math.floor(z / 16)]
+}
+
+/** The worker may hand back plain arrays; the GPU buffers need typed arrays. */
+const asF32 = (value: ArrayLike<number> | Float32Array | undefined): Float32Array =>
+  value === undefined ? new Float32Array(0) : value instanceof Float32Array ? value : Float32Array.from(value)
+
+/** Opaque legacy geometry sits on the geometry itself, blended geometry under `blend`. */
+function quadGeometry(
+  geo: (Pick<MesherGeometryOutput, 'positions' | 'colors' | 'skyLights' | 'blockLights' | 'uvs' | 'indices'> & { waterDepths?: Uint8Array }) | undefined
+): LegacySectionGeometry | undefined {
+  if (!geo?.indices?.length || !geo.positions?.length) return undefined
+  return {
+    positions: asF32(geo.positions),
+    colors: asF32(geo.colors),
+    skyLights: asF32(geo.skyLights),
+    blockLights: asF32(geo.blockLights),
+    uvs: asF32(geo.uvs),
+    indices: geo.indices instanceof Uint32Array || geo.indices instanceof Uint16Array ? geo.indices : Uint32Array.from(geo.indices),
+    waterDepths: geo.waterDepths
+  }
+}
+
+function feedQuadBuffer(
+  buffer: GlobalLegacyBufferGPU | undefined,
+  key: string,
+  geo: LegacySectionGeometry | undefined,
+  sx: number,
+  sy: number,
+  sz: number
+): void {
+  if (!buffer) return
+  if (!geo) {
+    buffer.removeSection(key)
+    return
+  }
+  if (!buffer.addSection(key, geo, sx, sy, sz)) buffer.removeSection(key)
+}
+
+/** Physically based lights since three r155: the WebGL renderer scales its legacy intensities by π, same here. */
+const LEGACY_TO_PHYSICAL_LIGHT = Math.PI
+
+export class WorldRendererWebGPU extends WorldRendererCommon {
+  readonly cameraWorldPos = new Vec3(0, 0, 0)
+  private readonly _sectionOriginRel = new THREE.Vector3()
+  private readonly _originDelta = new THREE.Vector3()
+  private readonly _cameraOriginFrac = new THREE.Vector3()
+
+  // --- what the three.js entity, sound and camera modules read (see EntitiesHost) ---
+  /** The WebGPU scene: world passes, entities, the camera rig. Scene coordinates are relative to `sceneOrigin` (the camera). */
+  readonly scene: THREE.Scene
+  readonly sceneOrigin: SceneOrigin
+  /** Yaw, pitch and roll go on the container (CameraShake); view bobbing and the third-person offset on the camera inside it. */
+  readonly cameraContainer = new THREE.Object3D()
+  /** Set during a VR session: the head looks around, the game only turns the player (`CameraShake`). */
+  cameraGroupVr: THREE.Object3D | undefined = undefined
+  readonly cameraShake: CameraShake
+  /** Per-frame callbacks (CameraShake), called with the frame time in seconds. */
+  readonly onRender: Array<(deltaTime: number) => void> = []
+  /** Block models of held items and item frames: vertex colours over the blocks atlas, like the WebGL renderer's world material. */
+  readonly material = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, alphaTest: 0.1 })
+  itemsTexture!: THREE.Texture
+  readonly entityLightController: EntityLightController
+  readonly entities: Entities
+  /** First-person hand / held item, main and off hand (drawn after the world, over a cleared depth buffer). */
+  holdingBlock: IHoldingBlock
+  holdingBlockLeft: IHoldingBlock
+  /** Outline of the block looked at and the cracks on the one being dug. */
+  readonly cursorBlock: CursorBlock
+  /** Sky colours, background and fog (the fog also goes to the world passes). */
+  readonly skyboxRenderer: SkyboxRenderer
+  readonly skyMaterials = skyMaterialsWebGPU
+  /** Sun, moon, stars, clouds, rain, view bobbing, block break particles. */
+  private readonly modules: RendererModules<ModuleHost>
+  private lastChunkShown = 0
+  private readonly sectionBorders: SectionBorders
+  /** Sign texts, player heads, banners. */
+  readonly blockEntities: BlockEntityObjects
+  readonly waypoints: WaypointsRenderer
+  readonly fireworks: FireworksManager
+  /** Videos and images placed in the world. */
+  readonly media: ThreeJsMedia
+  /** Coloured columns beyond the render distance (`farLandDistance`). */
+  readonly farLand: FarLandLayer
+  /** They stay the same as long as the atlas does. */
+  private tileColors?: { image: ImageBitmap; colors: Uint8Array }
+  /** Behind the farthest land: hills in front of the sun hide it. */
+  readonly skyBodyScale = 30
+  readonly ambientLight = new THREE.AmbientLight(0xcc_cc_cc, LEGACY_TO_PHYSICAL_LIGHT)
+  readonly directionalLight = new THREE.DirectionalLight(0xff_ff_ff, 0.5 * LEGACY_TO_PHYSICAL_LIGHT)
+  private skyLevel = 1
+  private itemLight: ItemLight | undefined
+  /** Of this frame, the player's own first. */
+  private heldLights: HeldLight[] = []
+  private lastRenderTime = 0
+  private readonly smoothFov = new SmoothFov()
+  private blockAnimations: AnimatedBlockTextures | undefined
+  private readonly atlasFrames: ReturnType<typeof createAtlasFrameWriter>
+  private readonly postProcessing: PostProcessingGPU
+  private readonly screenOverlay: ScreenOverlay
+  private readonly postEffects: PostEffectSettings = { ...POST_EFFECTS_OFF }
+  private readonly postFrameInfo: PostFrameInfo
+  private readonly _cameraPos = new THREE.Vector3()
+  private readonly _cameraOffset = new THREE.Vector3()
+
+  constructor(
+    public documentRenderer: DocumentRendererGPU,
+    public initOptions: GraphicsInitOptions,
+    public displayOptions: DisplayWorldOptions
+  ) {
+    if (!displayOptions.resourcesManager) throw new Error('resourcesManager is required in displayOptions')
+    super(displayOptions.resourcesManager, displayOptions, initOptions)
+
+    displayOptions.rendererState.renderer = this.documentRenderer.support?.supported
+      ? `WebGPU (${this.documentRenderer.support.adapterInfo.vendor} ${this.documentRenderer.support.adapterInfo.architecture})`
+      : 'WebGPU'
+
+    this.scene = this.documentRenderer.scene
+    this.atlasFrames = createAtlasFrameWriter(this.documentRenderer.renderer, this.documentRenderer.effects)
+    this.postProcessing = new PostProcessingGPU(this.documentRenderer.renderer)
+    this.screenOverlay = new ScreenOverlay(this.documentRenderer.renderer)
+    this.scene.add(this.screenOverlay.mesh)
+    this.postFrameInfo = createPostFrameInfo(this.documentRenderer.camera)
+    this.scene.background = new THREE.Color(this.initOptions.config.sceneBackground)
+    this.sceneOrigin = new SceneOrigin(this.scene)
+    this.cameraContainer.add(this.documentRenderer.camera)
+    this.scene.add(this.cameraContainer)
+    this.scene.add(this.ambientLight)
+    this.directionalLight.position.set(1, 1, 0.5).normalize()
+    this.scene.add(this.directionalLight)
+
+    // before CameraShake: view bobbing has to be computed before it is applied
+    this.modules = new RendererModules<ModuleHost>(this, this.onRender, SHARED_MODULES)
+    this.skyboxRenderer = new SkyboxRenderer(this.scene, false, null)
+    this.cameraShake = new CameraShake(this, this.onRender)
+    this.cursorBlock = new CursorBlock(this, cursorLinesWebGPU)
+    this.sectionBorders = new SectionBorders(this.scene, this.sceneOrigin)
+    this.waypoints = new WaypointsRenderer(this)
+    this.farLand = new FarLandLayer(this)
+    this.farLand.setSource({
+      request: chunks => this.mesher.requestLand(chunks),
+      isBusy: () => {
+        const shown = this.allChunksFinished ? this.chunksLength : Object.keys(this.finishedChunks).length
+        const quietMs = performance.now() - this.lastChunkShown
+        return this.landInGenerator >= landAtOnce({ chunks: this.chunksLength, shown, quietMs })
+      },
+      isFull: () => this.landInGenerator >= COARSE_AT_ONCE
+    })
+    this.renderUpdateEmitter.on('chunkFinished', () => {
+      this.lastChunkShown = performance.now()
+    })
+    this.fireworks = new FireworksManager(this.scene, this.sceneOrigin, { look: createFireworkLookGPU() })
+    this.entityLightController = new EntityLightController({
+      getLight: this.lightAt,
+      getHeldLight: (x, y, z) => heldLightAt(this.heldLights, x, y, z),
+      getSkyLevel: () => this.skyLevel,
+      getLightmapParams: () => DEFAULT_LIGHTMAP_PARAMS,
+      getLightRevision: (x, y, z) => this.mesher.watched.getLightRevision(x, y, z),
+      lightingEnabled: () => this.worldRendererConfig.enableLighting !== false && this.worldRendererConfig.enableEntityLighting !== false
+    })
+    this.entities = new Entities(this, (globalThis as any).mcData)
+    this.blockEntities = new BlockEntityObjects(this)
+    this.soundSystem = new ThreeJsSound(this)
+    this.media = new ThreeJsMedia(this)
+    this.onWorldSwitched.push(() => {
+      this.waypoints.clear()
+      this.fireworks.clear()
+    })
+    this.holdingBlock = createHoldingBlock(this)
+    this.holdingBlockLeft = createHoldingBlock(this, true)
+    let currentHandRenderer = this.displayOptions.inWorldRenderingConfig.handRenderer
+    this.onReactiveConfigUpdated('handRenderer', value => {
+      if (value === currentHandRenderer) return
+      currentHandRenderer = value
+      this.replaceHands()
+    })
+
+    this.applyShading()
+    this.onReactiveConfigUpdated('shadingTheme', () => this.applyShading())
+    this.onReactiveConfigUpdated('cardinalLight', () => this.applyShading())
+    this.syncSkyLevelFromTime(this.timeOfTheDay)
+    this.modules.updateFromConfig()
+    void this.init()
+  }
+
+  override watchReactiveConfig(): void {
+    super.watchReactiveConfig()
+    this.valtioUnsubs.push(
+      this.onReactiveConfigUpdated('defaultSkybox', value => this.skyboxRenderer.updateDefaultSkybox(value)),
+      this.onReactiveConfigUpdated('showChunkBorders', value => this.updateShowChunksBorder(value)),
+      this.onReactiveConfigUpdated('farLandDistance', distance => {
+        this.mesher.setLand(distance > 0)
+        // the mesh workers get the colours with their setup
+        if (distance > 0 && !this.tileColors) this.planSetup()
+      }),
+      this.onReactiveConfigUpdated('*' as any, () => this.modules.updateFromConfig())
+    )
+  }
+
+  /** Block break and item particles; undefined modules are simply not there. */
+  getModule<T = any>(moduleId: string): T | undefined {
+    return this.modules.get<T>(moduleId)
+  }
+
+  setRain(enabled: boolean): void {
+    this.worldRendererConfig.isRaining = enabled
+    this.modules.toggle('rain', enabled)
+  }
+
+  moonPhaseUpdated(phase: number): void {
+    this.modules.updateMoonPhase(phase)
+  }
+
+  biomeUpdated(biome: { temperature?: number } | undefined): void {
+    if (biome?.temperature !== undefined) this.skyboxRenderer.updateTemperature(biome.temperature)
+  }
+
+  biomeReset(): void {
+    this.skyboxRenderer.updateTemperature(DEFAULT_TEMPERATURE)
+  }
+
+  /** 16 bytes per face instead of 168: leaves and grass blocks are most of a forest's non-cube geometry. */
+  protected override isShaderCubeCutoutEnabled(): boolean {
+    return this.isShaderCubeBlocksEnabled()
+  }
+
+  get renderer(): THREE.WebGPURenderer {
+    return this.documentRenderer.renderer
+  }
+
+  get camera(): THREE.PerspectiveCamera {
+    return this.documentRenderer.camera
+  }
+
+  get cameraObject(): THREE.Object3D {
+    return this.cameraGroupVr ?? this.cameraContainer
+  }
+
+  getCameraPosition(target?: THREE.Vector3): THREE.Vector3 {
+    return (target ?? this._cameraPos).set(this.cameraWorldPos.x, this.cameraWorldPos.y, this.cameraWorldPos.z)
+  }
+
+  getItemRenderData(item: Record<string, any>, specificProps: ItemSpecificContextProperties) {
+    return getItemUv(item, specificProps, this.resourcesManager, this.playerStateReactive)
+  }
+
+  /** Entities farther than the near ring show only over terrain that is meshed (no mobs floating over unloaded holes). */
+  shouldObjectVisible(object: THREE.Object3D): boolean {
+    const world = this.sceneOrigin.getWorldPosition(object) ?? {
+      x: this.sceneOrigin.toWorldX(object.position.x),
+      y: this.sceneOrigin.toWorldY(object.position.y),
+      z: this.sceneOrigin.toWorldZ(object.position.z)
+    }
+    return !!this.finishedChunks[`${Math.floor(world.x / 16) * 16},${Math.floor(world.z / 16) * 16}`]
+  }
+
+  /** Section occlusion ("Smart Cull"); off in spectator, like the WebGL renderer. */
+  isSmartCullEnabled(): boolean {
+    return this.worldRendererConfig.smartCull === true && this.playerStateReactive.gameMode !== 'spectator' && this.getSectionHeight() === 16
+  }
+
+  /** Entity visibility gate, same rule as the WebGL renderer: its section is meshed and the camera can see into it. */
+  isPositionOcclusionVisible(worldX: number, worldY: number, worldZ: number): boolean {
+    if (worldY < this.worldSizeParams.minY || worldY >= this.worldMaxYRender) return true
+    const [sx, sy, sz] = [Math.floor(worldX / 16), Math.floor(worldY / 16), Math.floor(worldZ / 16)]
+    const { occlusion } = this.documentRenderer
+    if (occlusion.hasColumn(sx, sz) && !this.finishedSections[`${sx * 16},${sy * 16},${sz * 16}`]) return false
+    return !this.isSmartCullEnabled() || !occlusion.usable || occlusion.isVisible(sx, sy, sz)
+  }
+
+  override addColumn(data: LoadChunkData): void {
+    super.addColumn(data)
+    const { x, z } = data
+    const { occlusion } = this.documentRenderer
+    // the whole world height, clipped bottom included: a changed clip setting must not drop the loaded columns
+    const { minY, worldHeight } = this.worldSizeParams
+    occlusion.configure(Math.floor(minY / 16), Math.ceil(worldHeight / 16))
+    occlusion.addColumn(Math.floor(x / 16), Math.floor(z / 16))
+  }
+
+  /** Atlases for entity item / block models. The world shaders keep sampling the atlas the backend started with, shared while it is the same. */
+  override async updateAssetsData(): Promise<void> {
+    const resources = this.resourcesManager.currentResources
+    if (resources?.blocksAtlasImage) {
+      const worldAtlas = this.documentRenderer.atlas
+      const previous = this.material.map
+      let blocks = worldAtlas
+      if (worldAtlas.image !== resources.blocksAtlasImage) {
+        blocks = loadThreeJsTextureFromBitmap(resources.blocksAtlasImage)
+        blocks.flipY = false
+        blocks.generateMipmaps = false
+        blocks.needsUpdate = true
+      }
+      this.material.map = blocks
+      this.material.needsUpdate = true
+      if (previous !== worldAtlas) previous?.dispose()
+      this.blockAnimations?.dispose()
+      this.blockAnimations = animateBlocksAtlas(blocks, resources)
+    }
+    if (resources?.itemsAtlasImage) {
+      const previous = this.itemsTexture as THREE.Texture | undefined
+      const items = loadThreeJsTextureFromBitmap(resources.itemsAtlasImage)
+      items.flipY = false
+      items.needsUpdate = true
+      this.itemsTexture = items
+      previous?.dispose()
+    }
+    await super.updateAssetsData()
+    // held items are cut from the atlases above
+    this.readyHand(this.holdingBlock)
+    this.readyHand(this.holdingBlockLeft)
+  }
+
+  override updateEntity(e: any, isPosUpdate = false): void {
+    const headPose = resolveEntityHeadPose(e)
+    const overrides = { rotation: { head: { x: headPose.pitch, y: headPose.headYaw, z: 0 } } }
+    if (isPosUpdate) {
+      this.entities.updateEntityPosition(e, false, overrides, e.headRotationOnly === true)
+    } else {
+      this.entities.update(e, overrides)
+    }
+  }
+
+  updatePlayerEntity(e: any): void {
+    this.entities.handlePlayerEntity(e)
+  }
+
+  changeHandSwingingState(isAnimationPlaying: boolean, isLeft = false): void {
+    const hand = isLeft ? this.holdingBlockLeft : this.holdingBlock
+    if (isAnimationPlaying) hand.startSwing()
+    else hand.stopSwing()
+  }
+
+  /** Hand renderer switched in the settings (vanilla / legacy): new hands, ready at once if the old ones were. */
+  private replaceHands(): void {
+    const wasReady = this.holdingBlock.ready
+    const wasReadyLeft = this.holdingBlockLeft.ready
+    this.holdingBlock.dispose()
+    this.holdingBlockLeft.dispose()
+    this.holdingBlock = createHoldingBlock(this)
+    this.holdingBlockLeft = createHoldingBlock(this, true)
+    if (wasReady) this.readyHand(this.holdingBlock)
+    if (wasReadyLeft) this.readyHand(this.holdingBlockLeft)
+  }
+
+  private readyHand(hand: IHoldingBlock): void {
+    hand.ready = true
+    hand.updateItem()
+  }
+
+  override watchReactivePlayerState(): void {
+    super.watchReactivePlayerState()
+    const updateWater = () => this.skyboxRenderer.updateWaterState(this.playerStateReactive.inWater, this.playerStateReactive.waterBreathing)
+    this.valtioUnsubs.push(
+      this.onReactivePlayerStateUpdated('inWater', updateWater),
+      this.onReactivePlayerStateUpdated('waterBreathing', updateWater),
+      this.onReactivePlayerStateUpdated('ambientLight', value => {
+        if (value) this.ambientLight.intensity = value * LEGACY_TO_PHYSICAL_LIGHT
+      }),
+      this.onReactivePlayerStateUpdated('directionalLight', value => {
+        if (value) this.directionalLight.intensity = value * LEGACY_TO_PHYSICAL_LIGHT
+      }),
+      this.onReactivePlayerStateUpdated('lookingAtBlock', value => {
+        this.cursorBlock.setHighlightCursorBlock(value ? new Vec3(value.x, value.y, value.z) : null, value?.shapes)
+      }),
+      this.onReactivePlayerStateUpdated('diggingBlock', value => {
+        this.cursorBlock.updateBreakAnimation(value, value?.stage ?? null, value?.mergedShape)
+      }),
+      this.onReactivePlayerStateUpdated('perspective', () => {
+        const { yaw, pitch } = this.cameraShake.getBaseRotation()
+        this.updateCamera(null, yaw, pitch)
+      })
+    )
+  }
+
+  private renderHands(renderer: HandRenderer): void {
+    const config = this.displayOptions.inWorldRenderingConfig
+    if (!config.showHand || this.playerStateReactive.gameMode === 'spectator' || this.playerStateReactive.perspective !== 'first_person') return
+    this.holdingBlock.render(this.camera, renderer, this.ambientLight, this.directionalLight)
+    this.holdingBlockLeft.render(this.camera, renderer, this.ambientLight, this.directionalLight)
+  }
+
+  private hasSectionOnScreen(key: string): boolean {
+    return this.documentRenderer.hasSection(key)
+  }
+
+  showSection(key: string, geometry: MesherGeometryOutput | undefined): void {
+    const [sx, sy, sz] = sectionIndices(key)
+    const { legacy, blend, fade } = this.documentRenderer
+    const wasOnScreen = this.hasSectionOnScreen(key)
+
+    this.documentRenderer.occlusion.setSection(sx, sy, sz, geometry?.visibilitySet ?? VISIBILITY_SET_ALL_TRUE)
+
+    const cubes = geometry?.shaderCubes
+    if (cubes && cubes.count > 0) this.documentRenderer.installCubes(key, cubes.words, cubes.count, sx, sy, sz)
+    else this.documentRenderer.removeCubes(key)
+
+    feedQuadBuffer(legacy, key, quadGeometry(geometry), sx, sy, sz)
+    feedQuadBuffer(blend, key, quadGeometry(geometry?.blend), sx, sy, sz)
+
+    const onScreen = this.hasSectionOnScreen(key)
+    if (!onScreen) fade.sectionForgotten(key)
+    // The first mesh of a section in a chunk that is complete comes from a block change: the stone behind a broken block must not fade in
+    // over the sky.
+    else if (!wasOnScreen && this.finishedChunks[`${sx * 16},${sz * 16}`]) fade.sectionShownWithoutFade(key)
+    else if (!wasOnScreen) fade.sectionShown(key)
+    if (this.worldRendererConfig.showChunkBorders) this.sectionBorders.set(key, onScreen)
+
+    const blockEntities = this.blockEntities.showSection(key, geometry)
+    if (blockEntities) this.scene.add(blockEntities)
+  }
+
+  protected override showBlockEntityData(data: Record<string, unknown>): void {
+    this.blockEntities.setData(data)
+  }
+
+  /** Like the blocks around them: with their chunk, and not where the camera cannot see into. */
+  private updateBlockEntityVisibility(): void {
+    for (const [key, { group }] of this.blockEntities.groups) {
+      const [x, y, z] = key.split(',').map(Number) as [number, number, number]
+      group.visible = !!this.finishedChunks[`${x},${z}`] && this.isPositionOcclusionVisible(x, y, z)
+    }
+  }
+
+  override showLand(cx: number, cz: number, cells: Uint32Array): void {
+    this.farLand.addColumn(cx, cz, cells)
+  }
+
+  protected override landOutdated(): void {
+    this.farLand.clear()
+  }
+
+  protected override getTileColors(): Uint8Array | undefined {
+    const { blocksAtlasImage: image, blocksAtlasJson } = this.resourcesManager.currentResources ?? {}
+    if (this.worldRendererConfig.farLandDistance === 0 || !image || !blocksAtlasJson) return undefined
+    if (this.tileColors?.image !== image) {
+      const pixels = readPixels(image)
+      this.tileColors = pixels && { image, colors: averageTiles(pixels.data, pixels.width, pixels.height, blocksAtlasJson.tileSize) }
+      const { textures, tileSize, width, height } = blocksAtlasJson
+      const colorOf = (name: string): number[] | undefined => {
+        const at = textures[name]
+        const tile = at && Math.round((at.v * height) / tileSize) * Math.floor(width / tileSize) + Math.round((at.u * width) / tileSize)
+        return tile === undefined ? undefined : this.tileColors && [...this.tileColors.colors.subarray(tile * 4, tile * 4 + 3)]
+      }
+      const [dirt, stone] = [colorOf('dirt'), colorOf('stone')]
+      if (dirt && stone) this.farLand.setWallColors({ dirt, stone })
+    }
+    return this.tileColors?.colors
+  }
+
+  removeColumn(x: number, z: number): void {
+    super.removeColumn(x, z)
+    this.documentRenderer.occlusion.removeColumn(Math.floor(x / 16), Math.floor(z / 16))
+    const sectionHeight = this.getSectionHeight()
+    for (let y = this.shownRange.minY; y < this.shownRange.maxY; y += sectionHeight) {
+      this.documentRenderer.removeSection(`${x},${y},${z}`)
+      this.documentRenderer.fade.sectionForgotten(`${x},${y},${z}`)
+      this.sectionBorders.set(`${x},${y},${z}`, false)
+      this.blockEntities.removeSection(`${x},${y},${z}`)
+    }
+    this.documentRenderer.fade.columnForgotten(x, z)
+    this.farLand.realChunkRemoved(x, z)
+  }
+
+  /** First-person camera: the player's feet position plus the eye height (sneaking lowers it). */
+  setFirstPersonCamera(pos: Vec3 | null, yaw: number, pitch: number, options?: UpdateCameraOptions): void {
+    this.updateCamera(pos?.offset(0, this.playerStateReactive.eyeHeight, 0) ?? null, yaw, pitch, options)
+  }
+
+  /**
+   * Moves the camera to `pos` (eye position). Like the WebGL renderer, the position eases from where
+   * it is to each new target over a short time (physics ticks are coarser than frames); the easing
+   * runs in `render()`.
+   */
+  updateCamera(pos: Vec3 | null, yaw: number, pitch: number, options?: UpdateCameraOptions): void {
+    if (pos) {
+      const movementMode: CameraMovementMode = this.playerStateUtils.isSpectatingEntity() ? 'spectating' : (options?.movementMode ?? 'local-player')
+      const instant = options?.instant === true || this.displayOptions.inWorldRenderingConfig.instantCameraUpdate === true
+      const target = { x: pos.x, y: pos.y, z: pos.z }
+      if (
+        shouldRestartCameraPositionTween({ target, currentTarget: this.cameraTarget, movementMode, previousMovementMode: this.cameraMovementMode, instant })
+      ) {
+        const isFirst = !this.cameraTarget
+        this.cameraTarget = target
+        this.cameraMovementMode = movementMode
+        if (instant || isFirst) {
+          this.cameraGlide.stop()
+          this.placeCamera(target.x, target.y, target.z)
+        } else {
+          this.cameraGlide.moveTo(target, movementMode, this.cameraWorldPos, performance.now())
+        }
+      }
+    }
+    // yaw / pitch (+ damage roll, bobbing) go through CameraShake onto the camera container
+    this.cameraShake.setBaseRotation(pitch, yaw)
+    const { perspective } = this.playerStateReactive
+    if (this.playerStateUtils.isThirdPerson()) {
+      const distance = thirdPersonDistance(this.cameraWorldPos, perspective, yaw, pitch, this.isSolidForCamera)
+      placeThirdPersonCamera(this.camera, perspective, distance)
+    } else {
+      resetThirdPersonCamera(this.camera)
+    }
+  }
+
+  private cameraTarget: { x: number; y: number; z: number } | null = null
+  private cameraMovementMode: CameraMovementMode | null = null
+  private readonly cameraGlide = new CameraGlide()
+
+  private advanceCamera(now: number): void {
+    const place = this.cameraGlide.update(now)
+    if (place) this.placeCamera(place.x, place.y, place.z)
+  }
+
+  private placeCamera(x: number, y: number, z: number): void {
+    this.cameraWorldPos.set(x, y, z)
+    // integer section origin + fractional remainder: float32 in the shaders never holds a raw world coordinate
+    const sxi = Math.floor(x / 16)
+    const syi = Math.floor(y / 16)
+    const szi = Math.floor(z / 16)
+    this._sectionOriginRel.set(sxi, syi, szi)
+    this._originDelta.set(0, 0, 0)
+    this._cameraOriginFrac.set(x - sxi * 16, y - syi * 16, z - szi * 16)
+    this.documentRenderer.setCameraOrigin(this._sectionOriginRel, this._originDelta, this._cameraOriginFrac)
+    // entities, sounds: scene coordinates are relative to the camera, same as the world passes
+    this.sceneOrigin.update(x, y, z)
+    this.cameraContainer.position.set(0, 0, 0)
+  }
+
+  timeUpdated(newTime: number): void {
+    this.modules.updateTimeOfDay(newTime)
+    this.skyboxRenderer.updateTime(newTime)
+    this.documentRenderer.sunShadows.updateTime(newTime)
+    this.syncSkyLevelFromTime(newTime)
+  }
+
+  private syncSkyLevelFromTime(timeOfDay: number): void {
+    const skyLevel = calculateSkyLightSimple(timeOfDay) / 15
+    this.skyLevel = skyLevel
+    this.documentRenderer.setSkyLevel(skyLevel)
+    this.blockEntities.lights.setSkyLevel(skyLevel)
+  }
+
+  /**
+   * Called by the backend once per animation frame, before the GPU frame is submitted. `draw`: to the screen, or in VR to the eyes.
+   * `frameTime`: of the animation frame. Frames start their work at uneven times, but are shown at even ones.
+   */
+  render(draw: () => void = this.drawToScreen, frameTime = performance.now()): void {
+    this.currentRenderedFrames++
+    const start = performance.now()
+    const deltaTime = this.lastRenderTime > 0 ? Math.min(Math.max((start - this.lastRenderTime) / 1000, 0), 0.1) : 1 / 60
+    this.lastRenderTime = start
+    this.advanceCamera(frameTime)
+    this.keepBlocksAroundCamera(this.cameraWorldPos)
+    this.updateHeldLights()
+    this.entities.render()
+    for (const onRender of this.onRender) onRender(deltaTime)
+    this.cursorBlock.render()
+
+    const config = this.displayOptions.inWorldRenderingConfig
+    const camera = this.documentRenderer.camera
+    const fov = this.smoothFov.update(config.fov, this.playerStateReactive.fovMultiplier, start)
+    if (camera.fov !== fov) {
+      camera.fov = fov
+      camera.updateProjectionMatrix()
+    }
+
+    this.farLand.update(start, deltaTime)
+    this.skyboxRenderer.update(this.getCameraPosition(), this.viewDistance, deltaTime)
+    const fog = this.scene.fog as THREE.Fog | null
+    const { fogDirections } = this.documentRenderer
+    if (fog) this.scene.fogNode ??= createSceneFogNode(fog, fogDirections)
+    this.documentRenderer.setFog(fog?.color ?? null, fog?.near, fog?.far)
+    this.farLand.aimFog(fogDirections, fog?.far ?? 0, this.skyboxRenderer.fogEndOfChunks)
+
+    const from = this.getCameraPosition()
+    // from where the third-person camera is, not the player: it can see sections around a corner that the player cannot
+    if (this.playerStateUtils.isThirdPerson()) from.add(camera.getWorldPosition(this._cameraOffset))
+    this.documentRenderer.updateOcclusion(this.isSmartCullEnabled(), Math.floor(from.x / 16), Math.floor(from.y / 16), Math.floor(from.z / 16))
+    this.updateBlockEntityVisibility()
+    // it would need a depth pyramid per eye
+    this.documentRenderer.depthCulling = this.cameraGroupVr ? 'off' : this.worldRendererConfig.depthCulling
+    this.blockAnimations?.update(this.atlasFrames, start, this.worldRendererConfig.animatedTextures)
+    this.syncEffects(start)
+    // only `drawToScreen` puts something there
+    this.screenOverlay.hide()
+    draw()
+    this.fireworks.update()
+    this.documentRenderer.endFrame()
+
+    const totalTime = performance.now() - start
+    this.renderTimeAvgCount++
+    this.renderTimeAvg = (this.renderTimeAvg * (this.renderTimeAvgCount - 1) + totalTime) / this.renderTimeAvgCount
+    this.renderTimeMax = Math.max(this.renderTimeMax, totalTime)
+  }
+
+  private readonly drawToScreen = (): void => {
+    const { documentRenderer, postProcessing, screenOverlay } = this
+    const post = postProcessing.begin(this.postEffects)
+    documentRenderer.renderFrame(() => {
+      documentRenderer.sunShadows.update(this.worldRendererConfig, this.lastRenderTime, this.cameraWorldPos, this._sectionOriginRel, this._cameraOriginFrac)
+      if (!post) screenOverlay.update(this.drawOverlay)
+    })
+    if (!post) return
+    // the effects are for the world alone. Their last pass is the only one to the screen
+    postProcessing.afterWorld(updatePostFrameInfo(this.postFrameInfo, this, documentRenderer.camera))
+    this.drawOverlay(documentRenderer.renderer)
+    postProcessing.end()
+  }
+
+  private readonly drawOverlay = (renderer: HandRenderer): void => {
+    this.renderHands(renderer)
+    this.waypoints.render(this.camera, renderer)
+  }
+
+  private *entitiesHoldingSomething(): Generator<Holder> {
+    for (const entity of Object.values(this.entities.entities)) {
+      const [main, off] = entity.originalEntity.equipment ?? []
+      if (main || off) yield { position: this.sceneOrigin.getWorldPosition(entity), items: [main, off] }
+    }
+  }
+
+  private updateHeldLights(): void {
+    if (this.worldRendererConfig.heldLight) {
+      const { heldItemMain, heldItemOff } = this.playerStateReactive
+      this.itemLight ??= new ItemLight(this.version)
+      const ownLevel = this.itemLight.brightestOf(heldItemMain, heldItemOff)
+      this.heldLights = collectHeldLights(this.cameraWorldPos, ownLevel, this.entitiesHoldingSomething(), this.itemLight)
+    } else if (this.heldLights.length > 0) {
+      this.heldLights = []
+    }
+    this.documentRenderer.effects.setHeldLights(this.heldLights, this.cameraWorldPos)
+  }
+
+  /** Effect settings of this frame, for the block shaders and the post effects. */
+  private syncEffects(now: number): void {
+    const config = this.worldRendererConfig
+    const { effects, sunShadows } = this.documentRenderer
+    // like on WebGL no shadow map in VR, the frame is drawn twice already
+    sunShadows.setEnabled(config.sunShadows !== 'off' && !this.cameraGroupVr)
+    effects.sync(config, now, this._sectionOriginRel)
+    if (effects.switches.water) {
+      const hasSun = config.defaultSkybox && config.cardinalLight !== 'nether' && !config.isRaining
+      effects.setReflected(this.skyboxRenderer.colors, hasSun ? sunShadows.sunAt(now) : undefined)
+    }
+    this.documentRenderer.updateFade(config, this.worldSizeParams.minY, now)
+    const post = this.postEffects
+    post.antialiasing = config.antialiasing
+    post.bloom = config.bloom
+    post.godRays = config.godRays
+    post.vignette = config.vignette
+    post.motionBlur = config.motionBlur
+  }
+
+  changeBackgroundColor(color: [number, number, number]): void {
+    this.scene.background = new THREE.Color(color[0], color[1], color[2])
+  }
+
+  changeCardinalLight(cardinalLight: string): void {
+    this.worldRendererConfig.cardinalLight = cardinalLight
+    this.applyShading()
+  }
+
+  private applyShading(): void {
+    this.documentRenderer.setShading(this.worldRendererConfig.shadingTheme, this.worldRendererConfig.cardinalLight)
+  }
+
+  updateShowChunksBorder(value: boolean): void {
+    this.sectionBorders.clear()
+    if (!value) return
+    for (const key of Object.keys(this.finishedSections)) this.sectionBorders.set(key, this.hasSectionOnScreen(key))
+  }
+
+  worldStop(): void {
+    this.media.onWorldStop()
+    this.entities.clear()
+    this.blockEntities.clear()
+    this.sectionBorders.clear()
+    this.waypoints.clear()
+    this.fireworks.clear()
+    this.farLand.realChunksCleared()
+    this.documentRenderer.clearWorld()
+  }
+
+  destroy(): void {
+    this.entities.clear()
+    this.blockEntities.dispose()
+    this.media.onWorldGone()
+    this.modules.dispose()
+    this.skyboxRenderer.dispose()
+    this.cursorBlock.dispose()
+    this.waypoints.clear()
+    this.fireworks.dispose()
+    this.sectionBorders.clear()
+    this.holdingBlock.dispose()
+    this.holdingBlockLeft.dispose()
+    this.blockAnimations?.dispose()
+    this.postProcessing.dispose()
+    this.screenOverlay.dispose()
+    this.farLand.dispose()
+    super.destroy()
+    this.documentRenderer.clearWorld()
+  }
+
+  get frameStats(): FrameStats {
+    return this.documentRenderer.stats
+  }
+}

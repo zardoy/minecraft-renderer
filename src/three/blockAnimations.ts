@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { AtlasTextureAnimation, TextureAnimationsJson, getAnimationFrameRect, getAnimationStateAt, getTextureAnimation } from 'mc-assets/dist/textureAnimations'
 import { createCanvas } from '../lib/utils'
+import type { BlockAnimationAssets } from './blockAnimationsAssets'
 
 /**
  * Animated block textures (water, lava, fire, portals, command blocks...).
@@ -97,6 +98,11 @@ export type AnimatedEntry = PlannedAnimation & {
   lastKey: number
 }
 
+/** Where the frames are copied to: the WebGL renderer, or `createAtlasFrameWriter` on WebGPU. */
+export type AtlasFrameTarget = {
+  copyTextureToTexture(source: THREE.Texture, atlas: THREE.Texture, region: THREE.Box2 | null, position: THREE.Vector2): void
+}
+
 const srcRegion = new THREE.Box2()
 const dstPosition = new THREE.Vector2()
 
@@ -117,7 +123,7 @@ export class AnimatedBlockTextures {
   }
 
   /** Call every frame before rendering, it is cheap when nothing changed */
-  update(renderer: THREE.WebGLRenderer, nowMs: number, mode: AnimatedTexturesMode) {
+  update(target: AtlasFrameTarget, nowMs: number, mode: AnimatedTexturesMode) {
     if (mode === 'off') {
       if (this.applied) this.restoreFirstFrames()
       return
@@ -141,11 +147,11 @@ export class AnimatedBlockTextures {
         const data = entry.frames.image.data as Uint8Array
         const frameSize = width * height * 4
         blendFrames(data, frameIndex * frameSize, data, nextFrameIndex * frameSize, blend, scratch.image.data as Uint8Array)
-        renderer.copyTextureToTexture(scratch, this.atlasTexture, null, dstPosition)
+        target.copyTextureToTexture(scratch, this.atlasTexture, null, dstPosition)
       } else {
         srcRegion.min.set(0, frameIndex * height)
         srcRegion.max.set(width, (frameIndex + 1) * height)
-        renderer.copyTextureToTexture(entry.frames, this.atlasTexture, srcRegion, dstPosition)
+        target.copyTextureToTexture(entry.frames, this.atlasTexture, srcRegion, dstPosition)
       }
     }
   }
@@ -188,7 +194,7 @@ const makeFramesTexture = (image: ImageBitmap, { animation, dst }: PlannedAnimat
   return new THREE.DataTexture(new Uint8Array(data.buffer, data.byteOffset, data.byteLength), canvas.width, canvas.height)
 }
 
-export const createAnimatedBlockTextures = (options: {
+const createAnimatedBlockTextures = (options: {
   atlasTexture: THREE.Texture
   atlasJson: AtlasJson
   /** textures version of the atlas */
@@ -201,4 +207,27 @@ export const createAnimatedBlockTextures = (options: {
   const planned = planBlockAnimations(options.animations, options.atlasJson, options.version, options.skip)
   const entries = planned.map((plan): AnimatedEntry => ({ ...plan, frames: makeFramesTexture(options.framesImage, plan), lastKey: 0 }))
   return new AnimatedBlockTextures(options.atlasTexture, entries)
+}
+
+/** The animations of an atlas, from the resources it was built from. Undefined when they cannot be played (logged, never thrown). */
+export const animateBlocksAtlas = (
+  atlasTexture: THREE.Texture,
+  resources: { blockAnimationAssets?: BlockAnimationAssets; replacedBlockTextures: string[]; blocksAtlasJson: AtlasJson; texturesVersion: string }
+): AnimatedBlockTextures | undefined => {
+  if (!resources.blockAnimationAssets) return undefined
+  try {
+    const { animations, framesImage } = resources.blockAnimationAssets
+    const replaced = new Set(resources.replacedBlockTextures)
+    return createAnimatedBlockTextures({
+      atlasTexture,
+      atlasJson: resources.blocksAtlasJson,
+      version: resources.texturesVersion,
+      animations,
+      framesImage,
+      skip: name => replaced.has(name)
+    })
+  } catch (err) {
+    console.warn('Animated block textures are disabled:', err)
+    return undefined
+  }
 }

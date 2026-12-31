@@ -8,9 +8,11 @@
 import { EventEmitter } from 'events'
 import { Vec3 } from 'vec3'
 import TypedEmitter from 'typed-emitter'
-import type { WorldViewEvents, ChunkPosKey, WorldSizeParams } from './types'
+import type { WorldViewEvents, WorldViewRequest, ChunkPosKey, LoadChunkData } from './types'
 import { ColumnLoadQueue, type ColumnPos } from './columnLoadQueue'
 import { sanitizeWorkerEventArgs } from '../lib/workerMessageSanitize'
+import { landBuffers, type LandChunks } from '../world-mesher/messages'
+import { packColumn } from '../world-mesher/packColumn'
 
 /**
  * Helper to calculate chunk position from absolute position.
@@ -38,6 +40,12 @@ export const delayedIterator = async <T>(arr: T[], delay: number, exec: (item: T
   }
 }
 
+/** The parts of `LoadChunkData` that come from the column. */
+const packed = (column: any): Pick<LoadChunkData, 'chunk' | 'worldConfig'> => {
+  const worldConfig = { minY: column.minY ?? 0, worldHeight: column.worldHeight ?? 256 }
+  return { chunk: packColumn(column, worldConfig.minY, worldConfig.worldHeight), worldConfig }
+}
+
 /**
  * Run `fn` on the next animation frame, or after ~one frame where
  * `requestAnimationFrame` is unavailable (workers in some browsers, Node tests).
@@ -50,6 +58,9 @@ const scheduleNextFrame = (fn: () => void): { cancel: () => void } => {
   const id = setTimeout(fn, 16)
   return { cancel: () => clearTimeout(id) }
 }
+
+/** Time for far chunks in every frame, they can wait. At least one is sent. */
+const FAR_CHUNKS_MS = 2
 
 type WorkerWorldViewBridge = {
   activeWorldView: WorldViewWorker
@@ -65,8 +76,12 @@ const workerWorldViewBridges = new WeakMap<Worker, WorkerWorldViewBridge>()
 export class WorldViewWorker extends (EventEmitter as new () => TypedEmitter<WorldViewEvents>) {
   static readonly restorerName = 'WorldViewWorker'
 
-  static restoreTransferred(_data: any, worker?: Worker): WorldViewWorker {
+  /** Render distance at the time the world started; later changes come as `renderDistance` events. */
+  viewDistance?: number
+
+  static restoreTransferred(data: any, worker?: Worker): WorldViewWorker {
     const worldView = new WorldViewWorker()
+    worldView.viewDistance = data?.viewDistance
     if (!worker) {
       return worldView
     }
@@ -179,28 +194,115 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
   ) {
     super()
     this.lastPos = new Vec3(0, 0, 0).update(position)
-    this.on('end', () => this.cancelPendingLightRemesh())
+    this.on('end', () => {
+      this.cancelPendingLightRemesh()
+      this.forgetFarChunks()
+    })
+    this.on('onWorldSwitch', () => {
+      this.worldSwitches++
+      this.forgetFarChunks()
+    })
   }
 
   /**
    * Prepare this WorldView for transfer to a worker thread.
    */
-  prepareForTransfer(worker?: Worker): { __restorer: string } {
+  prepareForTransfer(worker?: Worker): { __restorer: string; viewDistance: number } {
     if (worker) {
       const oldEmit = this.emit.bind(this) as any
       this.emit = ((eventName: keyof WorldViewEvents, ...args: any[]) => {
         oldEmit(eventName, ...args)
-        worker.postMessage({
-          class: WorldViewWorker.restorerName,
-          type: 'event',
-          eventName,
-          args: sanitizeWorkerEventArgs(args)
-        })
+        const message = { class: WorldViewWorker.restorerName, type: 'event', eventName }
+        if (eventName === 'generatedLand') {
+          const [{ requested, land }] = args as Parameters<WorldViewEvents['generatedLand']>
+          worker.postMessage({ ...message, args: [{ requested, land }] }, land ? landBuffers(land) : [])
+          return
+        }
+        if (eventName === 'loadChunk' || eventName === 'farChunk') {
+          // plain data already, and too much of it to copy: the packed chunk moves over
+          const [data] = args as Parameters<WorldViewEvents['loadChunk' | 'farChunk']>
+          worker.postMessage({ ...message, args: [data] }, [data.chunk.buffer as ArrayBuffer])
+          return
+        }
+        worker.postMessage({ ...message, args: sanitizeWorkerEventArgs(args) })
       }) as any
     }
     return {
-      __restorer: WorldViewWorker.restorerName
+      __restorer: WorldViewWorker.restorerName,
+      viewDistance: this.viewDistance
     }
+  }
+
+  /**
+   * What chunks (cx, cz, cx, ...) look like from far away that nobody has loaded yet, from the generator of the current world (singleplayer).
+   * Asked for a few dozen chunks at a time, a few times at once.
+   */
+  landGenerator?: (chunks: Int32Array) => Promise<LandChunks | undefined>
+  private worldSwitches = 0
+  /** The renderer draws land beyond the render distance. */
+  private isLandWanted = false
+  /** Chunks there that the server sent and the renderer has not seen yet. */
+  private readonly farChunks = new Set<ChunkPosKey>()
+  private farChunksFlush?: { cancel: () => void }
+
+  /** A renderer needs something, see `WorldViewRequest`. */
+  async handleRequest(request: WorldViewRequest): Promise<void> {
+    if (request.type === 'reloadLoadedChunks') await this.reloadLoadedChunks()
+    else if (request.type === 'blockEntities') this.sendBlockEntities(request.positions)
+    else await this.sendLand(request.chunks)
+  }
+
+  /** What the server sent is the truth, also where players built. The generator only knows what the rest looked like at first. */
+  private async sendLand(chunks: Int32Array): Promise<void> {
+    this.isLandWanted = true
+    const requested = chunks.length / 2
+    const notSent: number[] = []
+    for (let index = 0; index < chunks.length; index += 2) {
+      const [cx, cz] = [chunks[index]!, chunks[index + 1]!]
+      const column = { x: cx * 16, z: cz * 16, key: `${cx * 16},${cz * 16}` }
+      if (this.isColumnReceived(column)) this.queueFarChunk(column.key)
+      else notSent.push(cx, cz)
+    }
+    const { worldSwitches } = this
+    let land: LandChunks | undefined
+    try {
+      if (notSent.length > 0) land = await this.landGenerator?.(Int32Array.from(notSent))
+    } catch (err) {
+      console.error('[WorldView] the world generator could not make land for far away:', err)
+    }
+    if (worldSwitches === this.worldSwitches) this.emit('generatedLand', { requested, land })
+  }
+
+  private queueFarChunk(key: ChunkPosKey): void {
+    this.farChunks.add(key)
+    this.farChunksFlush ??= scheduleNextFrame(() => this.flushFarChunks())
+  }
+
+  private forgetFarChunks(): void {
+    this.isLandWanted = false
+    this.farChunks.clear()
+    this.farChunksFlush?.cancel()
+    this.farChunksFlush = undefined
+  }
+
+  private flushFarChunks(): void {
+    this.farChunksFlush = undefined
+    const end = performance.now() + FAR_CHUNKS_MS
+    for (const key of this.farChunks) {
+      this.farChunks.delete(key)
+      // a loaded one is known, and gone ones are not
+      if (this.loadedChunks[key]) continue
+      const [x, z] = key.split(',').map(Number) as [number, number]
+      try {
+        const column = this.world.getColumnAt(new Vec3(x, 0, z))
+        if (column?.sections) this.emit('farChunk', { x, z, ...packed(column) })
+      } catch (err) {
+        console.error(`Chunk ${key} cannot be shown far away:`, err)
+      }
+      if (performance.now() >= end) break
+    }
+    const [next] = this.farChunks
+    if (next) this.queueFarChunk(next)
   }
 
   /**
@@ -257,8 +359,7 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
       this.emit('playerEntity', bot.entity)
     }
 
-    // Emit block entities if not in offscreen/worker context
-    this.emitterGotConnected(bot)
+    if (bot) this.blockEntityAt = position => bot.world.getBlock(position)?.entity
 
     this.lastPos.update(pos)
     const [botX, botZ] = chunkPos(pos)
@@ -276,15 +377,17 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
 
   /**
    * The world has data for this column now (the server sent it). A column already shown is updated at once; a new one waits for its turn
-   * in `columnQueue`, so columns appear nearest first and never in the order the server sends them.
+   * in `columnQueue`, so columns appear nearest first and never in the order the server sends them. One beyond the view distance is only
+   * land (blocks that change there later are seen when it comes nearer).
    */
   columnArrived(pos: { x: number; z: number }): void {
     const key = `${pos.x},${pos.z}`
     this.columnQueue.arrived(key, Date.now())
     if (this.loadedChunks[key]) {
-      void this.emitColumn(pos, false, 'sent again')
+      void this.emitColumn(pos, 'sent again')
       return
     }
+    if (this.isLandWanted && this.chunkDistanceFromPlayer(pos.x, pos.z) > this.viewDistance) this.queueFarChunk(key)
     this.requestPump()
   }
 
@@ -322,7 +425,7 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
         )
         this.waitingSpiralChunksLoad = {}
         if (step.kind === 'emit') {
-          const taken = await this.emitColumn(step, false, 'in order')
+          const taken = await this.emitColumn(step, 'in order')
           if (!taken && !this.loadedChunks[step.key]) this.columnQueue.reject(step.key)
           continue
         }
@@ -359,18 +462,28 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
   }
 
   /**
-   * Send a column to the renderer again (light update, reload). A column the renderer does not have yet only joins `columnQueue` (it
+   * Send a column to the renderer again (new light, reload). A column the renderer does not have yet only joins `columnQueue` (it
    * appears in its turn, nearest first) and this resolves false.
    */
-  async loadChunk(pos: { x: number; z: number; y?: number }, isLightUpdate = false, reason = 'reload'): Promise<boolean> {
+  async loadChunk(pos: { x: number; z: number; y?: number }, reason = 'reload'): Promise<boolean> {
     if (!this.loadedChunks[`${pos.x},${pos.z}`]) {
       this.columnArrived(pos)
       return false
     }
-    return this.emitColumn(pos, isLightUpdate, reason)
+    return this.emitColumn(pos, reason)
   }
 
-  private async emitColumn(pos: { x: number; z: number; y?: number }, isLightUpdate: boolean, reason: string): Promise<boolean> {
+  /** @returns whether the renderer has it now. A chunk that cannot be read is reported and does not keep the others from being shown. */
+  private async emitColumn(pos: { x: number; z: number; y?: number }, reason: string): Promise<boolean> {
+    try {
+      return await this.tryEmitColumn(pos, reason)
+    } catch (err) {
+      console.error(`Chunk ${pos.x},${pos.z} cannot be shown (${reason}):`, err)
+      return false
+    }
+  }
+
+  private async tryEmitColumn(pos: { x: number; z: number; y?: number }, reason: string): Promise<boolean> {
     const key = `${pos.x},${pos.z}`
     const epoch = this.columnUnloadEpoch.get(key) ?? 0
     const [botX, botZ] = chunkPos(this.lastPos)
@@ -391,25 +504,16 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
       if (column) {
         // the server has it again (`chunkColumnLoad` of a column still drawn comes here through `loadChunk`)
         this.serverUnloadedColumns.delete(key)
-        const chunk = column.toJson()
-        const worldConfig: WorldSizeParams = {
-          minY: column.minY ?? 0,
-          worldHeight: column.worldHeight ?? 256
-        }
+        const { chunk, worldConfig } = packed(column)
+        const dataLength = chunk.byteLength
 
-        this.emit('loadChunk', {
-          x: pos.x,
-          z: pos.z,
-          chunk,
-          blockEntities: column.blockEntities,
-          worldConfig,
-          isLightUpdate
-        })
+        // whoever shows it takes the packed chunk away
+        this.emit('loadChunk', { x: pos.x, z: pos.z, chunk, worldConfig })
         this.loadedChunks[`${pos.x},${pos.z}`] = true
 
         this.debugChunksInfo[`${pos.x},${pos.z}`] ??= { loads: [] }
         this.debugChunksInfo[`${pos.x},${pos.z}`].loads.push({
-          dataLength: chunk.length,
+          dataLength,
           reason,
           time: Date.now()
         })
@@ -422,14 +526,11 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
   }
 
   /**
-   * Request a light-only reload of a loaded column (e.g. after `update_light`).
+   * The light of a loaded column changed (`update_light`): it is sent to the renderer again. Only the sections where something is really
+   * different are meshed again.
    *
-   * Servers often send several light packets for the same column within one
-   * frame, and every `loadChunk` re-serializes the whole column and remeshes
-   * all of its sections. Requests are therefore coalesced: each column is
-   * reloaded at most once per frame, reading its latest state at flush time.
-   * Columns that are unloaded (or still waiting for the spiral load) by then
-   * are skipped, so a queued request never resurrects an unloaded column.
+   * Servers often send several light packets for the same column at once, so a column goes at most once per frame. Columns that are
+   * unloaded (or not shown yet) by then are skipped.
    */
   queueLightRemesh(x: number, z: number): void {
     this.pendingLightRemesh.add(`${x},${z}`)
@@ -450,10 +551,11 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
     for (const key of keys) {
       if (!this.loadedChunks[key] || this.waitingSpiralChunksLoad[key]) continue
       const [x, z] = key.split(',').map(Number)
-      void this.loadChunk({ x, z }, true, 'update_light')
+      void this.loadChunk({ x, z }, 'update_light')
     }
   }
 
+  /** Everything is taken off the screen and built anew (F3 + A). */
   reloadColumnGeometry(): Promise<void> {
     this.geometryReload ??= this.runColumnGeometryReload().finally(() => {
       this.geometryReload = undefined
@@ -464,31 +566,29 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
   private async runColumnGeometryReload(): Promise<void> {
     this.dropServerUnloadedColumns()
     const coords = this.loadedColumnsNearestFirst()
-    for (const [x, z] of coords) this.emit('unloadChunk', { x, z, preserveClientLight: true })
+    for (const [x, z] of coords) this.emit('unloadChunk', { x, z })
     for (const [x, z] of coords) {
       const key = `${x},${z}`
       if (!this.loadedChunks[key]) continue
       const epoch = this.columnUnloadEpoch.get(key) ?? 0
-      let reloaded = false
-      try {
-        reloaded = await this.loadChunk({ x, z }, false, 'geometry-reload')
-      } catch (error) {
-        console.warn(`Failed to reload column geometry ${key}`, error)
-      }
-      if (!reloaded && this.loadedChunks[key] && (this.columnUnloadEpoch.get(key) ?? 0) === epoch) {
+      const isSent = await this.loadChunk({ x, z }, 'geometry-reload')
+      if (!isSent && this.loadedChunks[key] && (this.columnUnloadEpoch.get(key) ?? 0) === epoch) {
         this.unloadChunk({ x, z })
       }
     }
   }
 
   /**
-   * Re-fetch and re-emit every loaded chunk (e.g. after mesher workers are recreated).
+   * Send every loaded chunk to the renderer again, it has lost them (another light mode, a worker that broke). They stay on the screen.
    */
   async reloadLoadedChunks(): Promise<void> {
     // the world has no data for them any more, they could not be meshed again
     this.dropServerUnloadedColumns()
     for (const [x, z] of this.loadedColumnsNearestFirst()) {
-      await this.loadChunk({ x, z }, false, 'mesher-reconfigure')
+      const key = `${x},${z}`
+      if (!this.loadedChunks[key]) continue
+      const isSent = await this.loadChunk({ x, z }, 'renderer-reload')
+      if (!isSent && this.loadedChunks[key]) this.unloadChunk({ x, z })
     }
   }
 
@@ -519,6 +619,8 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
   columnUnloadedByServer(pos: { x: number; z: number }): void {
     const key = `${pos.x},${pos.z}`
     const distance = this.chunkDistanceFromPlayer(pos.x, pos.z)
+    // it was only land, which stays
+    if (!this.loadedChunks[key] && distance > this.viewDistance) return
     if (this.keepChunksDistance > 0 && this.loadedChunks[key] && distance > 0 && distance <= this.viewDistance + this.keepChunksDistance) {
       this.serverUnloadedColumns.set(key, distance)
       // its data is gone from the world: a queued light reload would find nothing
@@ -555,27 +657,19 @@ export class WorldView extends (EventEmitter as new () => TypedEmitter<WorldView
     delete this.debugChunksInfo[`${pos.x},${pos.z}`]
   }
 
-  /**
-   * Emit block entities when connected.
-   * Only works in main thread (not offscreen/worker context).
-   */
-  emitterGotConnected(bot?: any): void {
-    // Skip if in offscreen/worker context
-    const isOffscreen = typeof (globalThis as any).WorkerGlobalScope !== 'undefined' && globalThis instanceof (globalThis as any).WorkerGlobalScope
+  private blockEntityAt?: (position: Vec3) => unknown
 
-    if (isOffscreen || !bot) return
-
+  /** Call it when the data of signs, heads or banners changed ("x,y,z"): their text can come after the block. */
+  sendBlockEntities(positions: string[]): void {
+    const { blockEntityAt } = this
+    if (!blockEntityAt) return
     this.emit(
       'blockEntities',
-      new Proxy(
-        {},
-        {
-          get(_target, posKey, receiver) {
-            if (typeof posKey !== 'string') return
-            const [x, y, z] = posKey.split(',').map(Number)
-            return bot.world.getBlock(new Vec3(x, y, z))?.entity
-          }
-        }
+      Object.fromEntries(
+        positions.map(position => {
+          const [x, y, z] = position.split(',').map(Number) as [number, number, number]
+          return [position, blockEntityAt(new Vec3(x, y, z))]
+        })
       )
     )
   }

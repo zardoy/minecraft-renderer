@@ -8,9 +8,9 @@ import { FOLIAGE_TAG_MAX_TEXELS, FOLIAGE_TAG_MIN_TEXELS } from '../../mesher-sha
 export const SWAY_PERIOD = 64
 export const SWAY_TIME_PERIOD = 600
 /** Max horizontal offset in blocks per sway level (top of a tall plant moves twice as much). */
-const SWAY_AMPLITUDE = 0.06
+export const SWAY_AMPLITUDE = 0.06
 /** Leaves move as a whole block, much less than grass tips. */
-const LEAF_AMPLITUDE = 0.025
+export const LEAF_AMPLITUDE = 0.025
 
 const glslFloat = (n: number) => (Number.isInteger(n) ? `${n}.0` : `${n}`)
 

@@ -8,7 +8,7 @@ import type { AppViewer } from './appViewer'
 import type { RendererStorageOptions } from './rendererDefaultOptions'
 import { rendererShaderCubeDebugModeToValue, resolveEnableLighting } from './rendererDefaultOptions'
 import type { MenuBackgroundOptions } from '../three/menuBackground/types'
-import type { MenuBackgroundRenderer } from '../three/menuBackground/renderer'
+import type { MenuBackgroundRenderer } from '../webgl/menuBackground/renderer'
 import { menuBackgroundSpeedToMultiplier } from '../three/menuBackground/config'
 import type { V2CameraId, V2SceneId, MinecraftBlockGroupId } from '../three/menuBackground/v2'
 import { setSkinsConfig } from '../lib/utils/skins'
@@ -24,13 +24,11 @@ export function clientLightUrlOverride(search = typeof location === 'undefined' 
 }
 
 export interface ApplyRendererOptionsContext {
-  isSafari?: boolean
   isCypress?: boolean
   windowFocused?: boolean
 }
 
 export interface RendererOptionsSubscribeHooks {
-  isSafari?: boolean
   isCypress?: boolean
   getWindowFocused?: () => boolean
   onRegisterFocusHandlers?: (handlers: { onFocus: () => void; onBlur: () => void }) => void
@@ -64,7 +62,7 @@ export function menuBackgroundOptionsFromStorage(
 }
 
 export function applyMenuBackgroundLiveOptions(
-  menu: MenuBackgroundRenderer,
+  menu: Pick<MenuBackgroundRenderer, 'v2'>,
   o: Pick<
     RendererStorageOptions,
     'menuBackgroundV2Scene' | 'menuBackgroundV2Camera' | 'menuBackgroundV2BlockGroup' | 'menuBackgroundV2CameraSpeed' | 'menuBackgroundV2BlockSpeed'
@@ -79,11 +77,7 @@ export function applyMenuBackgroundLiveOptions(
   v2.setBlockSpeed?.(menuBackgroundSpeedToMultiplier(o.menuBackgroundV2BlockSpeed))
 }
 
-function resolveWasmMesherActive(o: RendererStorageOptions): boolean {
-  return o.rendererMesher !== 'legacy-js'
-}
-
-function applyMesherWorkersPreset(appViewer: AppViewer, o: RendererStorageOptions, wasmActive: boolean): void {
+function applyMesherWorkersPreset(appViewer: AppViewer, o: RendererStorageOptions): void {
   const cfg = appViewer.inWorldRenderingConfig
   const override = o.rendererMeshersCountOverride
   const applyMesherWorkers = (workers: number) => {
@@ -92,15 +86,12 @@ function applyMesherWorkersPreset(appViewer: AppViewer, o: RendererStorageOption
   switch (o.rendererWorldPerformance) {
     case 'low-energy':
       applyMesherWorkers(1)
-      cfg.dedicatedChangeWorker = false
       break
     case 'normal':
       applyMesherWorkers(2)
-      cfg.dedicatedChangeWorker = !wasmActive
       break
     case 'maximum':
       applyMesherWorkers(Math.max(3, Math.min(navigator.hardwareConcurrency ?? 0, 8)))
-      cfg.dedicatedChangeWorker = !wasmActive
       break
   }
 }
@@ -148,17 +139,18 @@ function applyStatsVisible(appViewer: AppViewer, o: RendererStorageOptions, ctx:
 // ensure no object assigns to the config
 export function applyRendererOptions(appViewer: AppViewer, o: RendererStorageOptions, ctx: ApplyRendererOptionsContext = {}): void {
   const cfg = appViewer.inWorldRenderingConfig
-  const wasmActive = resolveWasmMesherActive(o)
 
   cfg.showChunkBorders = o.showChunkBorders
   cfg.futuristicReveal = o.rendererFuturisticReveal
   cfg.chunkFadeMs = o.chunkFadeMs
+  cfg.farLandDistance = o.farLand ? o.farLandDistance : 0
   cfg.smartCull = o.rendererSmartCull
-  applyMesherWorkersPreset(appViewer, o, wasmActive)
+  applyMesherWorkersPreset(appViewer, o)
   cfg.renderEntities = o.renderEntities
   cfg.enableEntityLighting = o.entityLighting
   cfg.enableClientLight = clientLightUrlOverride() ?? o.clientLighting
   cfg.animatedTextures = o.animatedTextures
+  cfg.mipmapLevels = o.mipmapLevels
   applyStatsVisible(appViewer, o, ctx)
   applyFpsLimit(appViewer, o, ctx.windowFocused !== false)
   applyRenderResolution(appViewer, o)
@@ -172,9 +164,7 @@ export function applyRendererOptions(appViewer: AppViewer, o: RendererStorageOpt
   cfg.extraBlockRenderers = !o.disableBlockEntityTextures
   cfg.fetchPlayerSkins = o.loadPlayerSkins
   cfg.highlightBlockColor = o.highlightBlockColor
-  cfg.wasmMesher = wasmActive
-  cfg.shaderCubeBlocks = wasmActive
-  cfg.disableMesherConversionCache = !!ctx.isSafari
+  cfg.shaderCubeBlocks = true
 
   setSkinsConfig({ apiEnabled: o.loadPlayerSkins })
 
@@ -183,6 +173,8 @@ export function applyRendererOptions(appViewer: AppViewer, o: RendererStorageOpt
   cfg.starfield = o.starfieldRendering
   cfg.clouds = o.cloudsRendering
   cfg.wavingGrass = o.wavingGrass
+  cfg.waterEffects = o.waterEffects
+  cfg.heldLight = o.heldLight
   cfg.sunShadows = o.sunShadows
   cfg.sunShadowsDistance = o.sunShadowsDistance
   cfg.antialiasing = o.antialiasing
@@ -226,7 +218,6 @@ export function subscribeRendererOptions<T extends RendererStorageOptions>(
   const run = () => {
     const snapshot = optionsProxy as RendererStorageOptions
     applyRendererOptions(appViewer, snapshot, {
-      isSafari: hooks.isSafari,
       isCypress: hooks.isCypress,
       windowFocused
     })

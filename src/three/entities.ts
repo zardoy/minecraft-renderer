@@ -32,7 +32,6 @@ import { releaseVehiclePassengerPosition } from './entity/vehiclePassengerRender
 import { updateVehiclePassengerPositions as applyVehiclePassengerPositions } from './entity/vehiclePassengerUpdate'
 import { applyNetworkHeadPitch, storeNetworkHeadPitch, storeNetworkHeadYaw } from './entity/networkHeadPitchRendering'
 import { processRemoteBoatPassengerRotations, type RemoteBoatPassengerEntity } from './entity/remoteBoatPassengerRotation'
-import { isClientLightTraceEnabled, recordClientLightTrace } from '../lighting/debug/clientLightTrace'
 import {
   ENTITY_TWEEN_DURATION_MS,
   applyLocalHorseCameraYawLock,
@@ -62,7 +61,7 @@ import { WalkingGeneralSwing } from './entity/animations'
 import { LEG_ANIMATION_USER_DATA_KEY, LEG_RIG_USER_DATA_KEY, applyLegRig, createLegRig, type LegRig } from './entity/legWalkAnimation'
 import { disposeObject, loadNearestFilterTexture, loadTexture, loadThreeJsTextureFromUrl } from './threeJsUtils'
 import { armorModel, armorTextures, elytraTexture } from './entity/armorModels'
-import { WorldRendererThree } from './worldRendererThree'
+import type { WorldRendererThree } from '../webgl/worldRendererThree'
 import type { EntityLightMeta } from '../lighting/entity/entityLightController'
 import { IndexedData } from 'minecraft-data'
 import { ItemSpecificContextProperties } from '../playerState/types'
@@ -342,7 +341,7 @@ function metadataAsArray(metadata: unknown): unknown[] | undefined {
 function getEntityMesh(
   mcData: IndexedData | undefined,
   entity: import('prismarine-entity').Entity & { delete?: any; pos?: any; name?: any },
-  world: WorldRendererThree,
+  world: EntitiesHost,
   options: { fontFamily: string },
   overrides
 ) {
@@ -391,6 +390,34 @@ export type SceneEntity = THREE.Object3D & {
   originalEntity: import('prismarine-entity').Entity & { delete?; pos?; name; team?: Team; renderHints?: EntityRenderHints }
 }
 
+/**
+ * What entities read from the world renderer that hosts them: `WorldRendererThree`, or the WebGPU world renderer, which draws
+ * the same three.js entity objects in its own scene.
+ */
+export type EntitiesHost = Pick<
+  WorldRendererThree,
+  | 'sceneOrigin'
+  | 'scene'
+  | 'camera'
+  | 'cameraWorldPos'
+  | 'cameraShake'
+  | 'getCameraPosition'
+  | 'material'
+  | 'itemsTexture'
+  | 'getItemRenderData'
+  | 'entityLightController'
+  | 'shouldObjectVisible'
+  | 'isPositionOcclusionVisible'
+  | 'version'
+  | 'resourcesManager'
+  | 'playerStateReactive'
+  | 'playerStateUtils'
+  | 'worldRendererConfig'
+  | 'reactiveDebugParams'
+  | 'viewerChunkPosition'
+  | 'viewDistance'
+> & { entities: Entities }
+
 export class Entities {
   entities = {} as Record<string, SceneEntity>
   playerEntity: SceneEntity | null = null // Special entity for the player in third person
@@ -431,7 +458,7 @@ export class Entities {
   }
 
   constructor(
-    public worldRenderer: WorldRendererThree,
+    public worldRenderer: EntitiesHost,
     public mcData?: IndexedData
   ) {
     this.debugMode = 'none'
@@ -1057,7 +1084,6 @@ export class Entities {
     if (!playerObject || !playerObject.playerObject?.animation) return
     const anim = playerObject.playerObject.animation as any
     if (anim.swingArm) {
-      if (isClientLightTraceEnabled()) recordClientLightTrace({ phase: 'inputHand' })
       anim.swingArm()
     }
   }
@@ -1070,7 +1096,6 @@ export class Entities {
     if (!anim) return
 
     if (animation === 'oneSwing') {
-      if (isClientLightTraceEnabled()) recordClientLightTrace({ phase: 'inputHand' })
       anim.swingArm()
       return
     }
@@ -2057,7 +2082,7 @@ function getSpecificEntityMetadata<T extends keyof EntityMetadataVersions>(name:
   return getGeneralEntitiesMetadata(entity, mcData) as any
 }
 
-function addArmorModel(worldRenderer: WorldRendererThree, entityMesh: THREE.Object3D, slotType: string, item: EquipmentItem, layer = 1, overlay = false) {
+function addArmorModel(worldRenderer: EntitiesHost, entityMesh: THREE.Object3D, slotType: string, item: EquipmentItem, layer = 1, overlay = false) {
   if (!item) {
     removeArmorModel(entityMesh, slotType)
     return

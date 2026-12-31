@@ -2,18 +2,18 @@
 
 ![Minecraft Renderer](./logo.webp)
 
-One of the best Minecraft world rendererers implemented from scratch. Uses Three.js WebGL 2 backend. Designed for performance testing, experimentation, and integration into Minecraft clients or other use cases for game world display.
+One of the best Minecraft world rendererers implemented from scratch. Renders with WebGPU where the browser has it and with WebGL 2 everywhere else, both through Three.js. Designed for performance testing, experimentation, and integration into Minecraft clients or other use cases for game world display.
 
 Features:
 
 - 💡 Full-featured: hand, third-person view, entities, debug features and even more!
-- ⚡️ Leverages all available WebGL 2 and WASM world meshing for the maximum performance
+- ⚡️ GPU-driven WebGPU renderer, WebGL 2 renderer and WASM world meshing for the maximum performance ([how fast is WebGPU](#webgpu-renderer))
 - 📦 Implemented from scratch; small bundle size and runtime footprint
 - ⚙️ Easily customizable: modular architecture with Three.js API
 
 ## Implemented Features
 
-- WASM mesher workers (default path) with legacy JS mesher fallback
+- The world, its light and the meshing live in workers (Rust compiled to WASM), for every version from 1.8 on
 - Instanced shader-cube rendering for full blocks (`GlobalBlockBuffer`, one GPU draw)
 - Global legacy geometry buffer for models/stairs/slabs (merged indexed mesh, opaque + blend passes)
 - Block and sky lighting, smooth lighting, and vanilla vs high-contrast (default) face shading (`vanillaLook`)
@@ -22,9 +22,42 @@ Features:
 - Day cycle, skybox, starfield, rain, fireworks
 - Third-person camera, view bobbing, holding block / hand
 - Optional off-thread graphics backend (render in a worker!)
-- Smooth lighting (lighting data has to be provided)
+- Light from the server, or calculated here when the server sends none
+
+## WebGPU renderer
+
+On WebGPU the graphics card decides what to draw. The whole world sits in GPU buffers, a compute shader finds the visible sections every frame, and each kind of geometry is one indirect draw call. The main thread does almost nothing per frame, however much is in view.
+
+Measured on an Apple M5 Mac in Chrome, render distance 16 (1089 chunks), same world, same build:
+
+|                                                | WebGPU  | WebGL 2   |
+| ---------------------------------------------- | ------- | --------- |
+| Main thread time per frame, turning around     | ~0.5 ms | 6.5-10 ms |
+| FPS while turning around (120 Hz screen)       | 120     | 88-113    |
+| Frames longer than 33 ms while the world loads | 0-4     | 498       |
+| Longest frame while the world loads            | <131 ms | 451 ms    |
+| Time until all chunks are on screen            | 66 s    | 114 s     |
+| Memory of the block geometry                   | 157 MB  | 409 MB    |
+
+The WebGPU numbers include its default effects (waving plants, warm colours, sun shadows). Loading: three runs on WebGPU, one on WebGL. The first frame is left out, shaders are compiled there (up to 270 ms on WebGPU).
+
+**Which renderer is used:** `createGraphicsBackendAuto` picks WebGPU when the browser and the graphics card support it, and WebGL otherwise. Browsers on VR headsets get WebGL: VR on WebGPU is new and not tried on a headset yet. `resolveAutoBackend()` tells you the choice and the reason. To force one, use `createGraphicsBackendWebGPU` or one of the WebGL backends.
+
+**In a worker (experimental):** `createGraphicsBackendWebGPUOffThread` runs the same WebGPU renderer in a worker with an OffscreenCanvas, off the main thread. Auto never picks it. The app has to serve `dist/webgpuWorker.js` next to the mesher workers (`bundlePrepareMesherWorkers` copies it). A single file build has to inline it as `<script id="webgpuWorker-worker-code">`, like the mesher workers.
+
+**Browsers:** Chrome and Edge 113+, Safari 26+ (macOS and iOS). Tested on Chrome (macOS) and Safari (iOS 26).
+
+**Automatic settings** (both renderers): the resolution goes down while the graphics card cannot keep 50 FPS and back up when it can. On WebGPU the measured GPU time decides whether it really is the graphics card. _Auto smoothness_ (experimental, off by default) caps the frame rate at 60 and lowers the render distance while the game stutters. Effects are never switched automatically, because Safari compiles shaders while the picture stands still.
+
+**Mipmap levels** (`mipmapLevels`, 0-4, WebGPU only): far blocks read smaller versions of their textures, so surfaces do not flicker while you move. Textures with holes (leaves, plants) stay at full size.
+
+**VR on WebGPU:** needs a browser with `XRGPUBinding` (Safari 26.2 on visionOS, experimental in Chrome and the Quest browser). Without it, but with a headset, the VR button says to switch to WebGL. It shows the world, entities, waypoints, controllers and, where the browser has HTML-in-Canvas, the HUD and menus on a panel. The hand, sun shadows and post effects are left out. Tested with an emulated Quest 3 only, not on a real headset. `?vrStandIn` in the page's address shows two eyes side by side without a headset, `?vrScale=0.25..1` sets the resolution (0.75). Not in the off-thread backend.
+
+**Different on WebGPU:** the menu background has no `worldBlocks` style (a library option, not in the settings; V2 is shown instead), and only WebGPU has the `tunnel` and `tunnelCalm` styles (WebGL shows V2 for them). See-through faces are sorted per 16x16x16 section, not inside one.
 
 ### Browser support
+
+The table is for the WebGL renderer, which every browser can fall back to.
 
 **Requires WebGL 2.0.** WebGL 1 is not supported as a full-feature path (shader cubes and several block shaders need WebGL2).
 
@@ -53,7 +86,7 @@ Optional extensions (`WEBGL_multi_draw`, instanced base vertex) improve draw-cal
                                ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │                     GraphicsBackend (Three.js)                   │
-│  - WebGL rendering via Three.js                                  │
+│  - WebGPU or WebGL rendering via Three.js                        │
 │  - Scene, camera, and lighting management                        │
 │  - Mesher worker coordination                                    │
 └─────────────────────────────────────────────────────────────────┘
@@ -143,89 +176,51 @@ Sync runs on the **main thread** only; `inWorldRenderingConfig` uses existing va
 
 ## How Block Rendering Works
 
-### 1. Chunk Data Flow
-
 ```
-World Provider → WorldView → GraphicsBackend → Mesher Workers → Three.js Scene
+World Provider → WorldView → renderer (page) → world worker → mesh workers → renderer (page) → GPU
 ```
 
-1. **World Provider**: Provides chunk column data (prismarine-chunk format)
-2. **WorldView**: Emits `loadChunk` events with serialized chunk data
-3. **GraphicsBackend**: Receives events and dispatches to mesher workers
-4. **Mesher Workers**: Generate geometry (positions, normals, UVs, colors)
-5. **Three.js Scene**: Creates BufferGeometry meshes from worker output
+1. **World provider** has the chunks (`prismarine-chunk`).
+2. **WorldView** decides which chunks are needed and sends a packed copy of each one (`packColumn`), nearest first.
+3. **World worker** ([`worldWorker.ts`](src/world-mesher/worldWorker.ts), one): holds the renderer's only copy of the world, blocks and light. It
+   calculates the light that the server did not send, keeps it right when blocks change, and knows which sections have to be meshed again.
+4. **Mesh workers** ([`meshWorker.ts`](src/world-mesher/meshWorker.ts), several): get a snapshot of one section and the blocks around it and turn
+   it into geometry. They keep nothing of the world, so a worker that breaks can be replaced.
+5. **The renderer** puts the geometry into the buffers of the GPU.
 
-### 2. Mesher Worker Communication
+Rules that keep the screen right (tests: [`worldClient`](src/world-mesher/worldClient.test.ts), [`worldHost`](src/world-mesher/worldHost.test.ts),
+[`world_tests.rs`](wasm-mesher/src/world_tests.rs)):
 
-Workers receive:
+- Every section has a revision that goes up when something in it, or one block around it, changes. The newest result wins.
+- A section is meshed when the light of its chunk and of the chunks around it is there.
+- Sections that change together (a block on the border, the light of a torch) are shown in the same frame.
+- A block that the player changed comes before everything else.
 
-- Block data (chunk JSON with block state IDs)
-- Block models and textures atlas
-- Lighting configuration
+### Geometry of a section
 
-Workers produce:
-
-- Float32Array of vertex positions (x, y, z per vertex)
-- Float32Array of normals
-- Float32Array of colors (vertex colors for lighting)
-- Float32Array of UVs (texture coordinates)
-- Uint16/32Array of indices
-
-### 3. Geometry Structure
-
-Each block face is a quad with 4 vertices and 6 indices:
+Full blocks can be drawn as instances of one cube, everything else are quads with 4 vertices and 6 indices. What the mesher sends is
+`MesherGeometryOutput` in [`shared.ts`](src/mesher-shared/shared.ts):
 
 ```typescript
 interface MesherGeometryOutput {
-  positions: Float32Array // [x1,y1,z1, x2,y2,z2, ...]
-  normals: Float32Array // [nx,ny,nz, ...]
-  colors: Float32Array // [r,g,b, r,g,b, ...] (0-1 range, lighting)
-  uvs: Float32Array // [u1,v1, u2,v2, ...] (texture atlas coords)
-  indices: Uint32Array // [0,1,2, 2,3,0, ...] (triangles)
-  sx
-  sy
-  sz: number // Section position offset
-  blocksCount: number // Number of non-air blocks
-  signs: Record<string, SignData>
-  banners: Record<string, BannerData>
-  heads: Record<string, HeadData>
+  positions: Float32Array // x, y, z per vertex, relative to the middle of the section
+  normals: Float32Array
+  colors: Float32Array // tint and corner shading
+  skyLights: Float32Array
+  blockLights: Float32Array
+  uvs: Float32Array // in the texture atlas
+  indices: Uint16Array | Uint32Array
+  blend?: {} // the same for what is see-through
+  shaderCubes?: { words: Uint32Array; count: number } // full blocks, 4 words per face
+  visibilitySet?: number // which sides see each other through the section, for hiding caves
+  signs: Record<string, SignData> // and banners, heads, ...
 }
 ```
 
-### 4. Block Model Resolution
+### Light
 
-1. Block state ID → Block state properties
-2. Block state properties → Blockstate JSON
-3. Blockstate JSON → Model variants
-4. Model JSON → Faces with texture references
-5. Texture references → Atlas UV coordinates
-
-### 5. Lighting Calculation
-
-Lighting uses both block light and sky light:
-
-```typescript
-// Light level 0-15 for both block and sky light
-const blockLight = chunk.getBlockLight(pos)
-const skyLight = chunk.getSkyLight(pos)
-
-// Combined light level
-const light = Math.max(blockLight, Math.min(skyLight, skyLightCap))
-
-// Light level to color multiplier
-const brightness = lightLevelToBrightness[light]
-// Applied as vertex color: [brightness, brightness, brightness]
-```
-
-### 6. Ambient Occlusion
-
-Smooth lighting uses ambient occlusion based on neighboring blocks:
-
-```typescript
-// For each vertex, check 3 neighboring blocks
-// AO value = (side1 + side2 + corner) / 3
-// Applied as vertex color darkening
-```
+Sky light and block light (0-15 each) stay separate until the shader, so day, night and gamma do not need new meshes. With smooth lighting
+every corner gets the light of the four cells around it and is darkened by the solid blocks it touches.
 
 ## Configuration
 
@@ -234,13 +229,13 @@ Smooth lighting uses ambient occlusion based on neighboring blocks:
 ```typescript
 interface WorldRendererConfig {
   // Performance
-  mesherWorkers: number // Number of worker threads (default: 4)
-  addChunksBatchWaitTime: number // Batch delay for chunk loading (ms)
-  _experimentalSmoothChunkLoading: boolean
+  mesherWorkers: number // Number of mesh workers
 
   // Rendering
   enableLighting: boolean // Enable block/sky lighting
-  smoothLighting: boolean // Enable ambient occlusion
+  enableClientLight: boolean // Calculate light that the server did not send (1.17+)
+  trustColumnLight: boolean // Off: calculate it even when the server sent it
+  smoothLighting: boolean // Smooth light and corner shading
   dayCycle: boolean // Enable time-based sky changes
   starfield: boolean // Enable star field at night
   fov: number // Camera field of view
@@ -268,10 +263,9 @@ console.log(`GPU Memory: ${readable}`) // e.g., "45.32 MB"
 
 ## Performance Tips
 
-1. **Mesher Workers**: Increase `mesherWorkers` on multi-core systems
-2. **Smooth Loading**: Enable `_experimentalSmoothChunkLoading` to prevent frame drops
-3. **Clip World**: Use `clipWorldBelowY` to reduce geometry for surface views
-4. **Disable Lighting**: Set `enableLighting: false` for faster meshing
+1. **Mesh workers**: Increase `mesherWorkers` on multi-core systems
+2. **Clip World**: Use `clipWorldBelowY` to reduce geometry for surface views
+3. **Disable Lighting**: Set `enableLighting: false` for faster meshing
 
 ## Development
 
@@ -299,12 +293,32 @@ src/
 ├── appViewer.ts          # Main application viewer
 ├── worldView.ts          # Chunk loading/events (WorldDataEmitter)
 ├── playerState.ts        # Player state management
-├── three/                # Three.js backend
-│   ├── index.ts          # Backend exports
-│   ├── graphicsBackend.ts    # Main backend entry
-│   ├── documentRenderer.ts   # Render loop management
-│   ├── worldGeometryHandler.ts   # Chunk geometry
-│   └── starField.ts      # Night sky effect
+├── three/                # Used by both renderers: entities, hand, sky, particles, waypoints, menu background, VR panel
+│   ├── entities.ts       # Mobs, players, items on the ground
+│   ├── modules/          # Optional parts of the picture: sun and moon, clouds, rain, stars, break particles
+│   └── offThreadBackend.ts   # Page side of a renderer that runs in a worker
+├── webgl/                # WebGL backend, nothing in three/ or webgpu/ needs it (only `graphicsBackendAuto.ts` picks between them)
+│   ├── graphicsBackendSingleThread.ts    # Backend entry
+│   ├── threeWorker.ts    # The same renderer in a worker, bundled to dist/threeWorker.js
+│   ├── worldRendererThree.ts     # World, camera, hand, entities
+│   ├── documentRenderer.ts       # Canvas and render loop
+│   ├── chunkMeshManager.ts       # Chunk geometry on the GPU
+│   └── shaders/          # Block materials (GLSL)
+├── webgpu/               # WebGPU backend
+│   ├── graphicsBackendWebGPU.ts  # Backend entry
+│   ├── graphicsBackendAuto.ts    # WebGPU when supported, else WebGL
+│   ├── graphicsBackendWebGPUOffThread.ts  # The same renderer in a worker (page side)
+│   ├── webgpuWorker.ts           # Worker side, bundled to dist/webgpuWorker.js
+│   ├── worldRendererWebGPU.ts    # World, camera, hand, entities
+│   ├── documentRendererGPU.ts    # GPU buffers, passes, frame submission
+│   ├── cullCompute.ts            # Visibility on the GPU
+│   ├── blockEffectsGPU.ts        # Waving plants, colour grading and other optional looks of the block shaders
+│   ├── sunShadowsGPU.ts          # Shadow map of the sun
+│   ├── postProcessingGPU.ts      # Bloom, god rays, motion blur, vignette, FXAA
+│   └── shaders/                  # Block materials (TSL)
+├── world-mesher/         # The world and meshing in workers, see "How Block Rendering Works"
+├── mesher-shared/        # What mesh workers and renderers both need: formats, tints, block traits
+├── wasm-mesher/          # The built wasm of the Rust crate in /wasm-mesher
 └── playground/           # Development environment
     ├── playground.ts     # Main playground entry
     └── playground.html   # HTML template

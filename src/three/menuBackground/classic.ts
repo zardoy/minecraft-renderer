@@ -1,9 +1,8 @@
 import * as THREE from 'three'
 import { EntityMesh } from '../entity/EntityMesh'
 import { loadImageFromUrl } from '../../lib/utils'
-import type { DocumentRenderer } from '../documentRenderer'
 import { loadThreeJsTextureFromBitmap } from '../threeJsUtils'
-import type { MenuBackgroundView } from './activeView'
+import type { MenuBackgroundHost, MenuBackgroundView } from './activeView'
 import { resizeMenuBackgroundCamera } from './activeView'
 import { menuBackgroundAssetUrl } from './assetUrl'
 
@@ -32,7 +31,7 @@ export class ClassicMenuBackground implements MenuBackgroundView {
   private time = 0
   private panoramaGroup: THREE.Object3D | null = null
 
-  constructor(private readonly documentRenderer: DocumentRenderer) {
+  constructor(private readonly documentRenderer: MenuBackgroundHost) {
     this.scene = new THREE.Scene()
     this.scene.background = new THREE.Color(0x32_45_68)
 
@@ -66,9 +65,10 @@ export class ClassicMenuBackground implements MenuBackgroundView {
 
   private buildCubemap() {
     const panorGeo = new THREE.BoxGeometry(1000, 1000, 1000)
-    const panorMaterials: THREE.MeshBasicMaterial[] = []
+    // each face has its slot: the images arrive in any order
+    const panorMaterials = panoramaFiles.map(() => new THREE.MeshBasicMaterial({ visible: false }))
 
-    for (const file of panoramaFiles) {
+    for (const [side, file] of panoramaFiles.entries()) {
       const load = async () => {
         const url = menuBackgroundAssetUrl('background', isChristmas ? 'christmas' : '', file)
         const bitmap = await loadImageFromUrl(url)
@@ -80,6 +80,7 @@ export class ClassicMenuBackground implements MenuBackgroundView {
         texture.wrapT = THREE.ClampToEdgeWrapping
         texture.minFilter = THREE.LinearFilter
         texture.magFilter = THREE.LinearFilter
+        texture.needsUpdate = true
 
         const material = new THREE.MeshBasicMaterial({
           map: texture,
@@ -90,7 +91,7 @@ export class ClassicMenuBackground implements MenuBackgroundView {
         })
 
         this.startTimes.set(material, Date.now())
-        panorMaterials.push(material)
+        panorMaterials[side] = material
       }
 
       void load().catch(err => {

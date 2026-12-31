@@ -8,14 +8,13 @@ import { SmoothSwitcher } from '../lib/smoothSwitcher'
 import { watchProperty } from '../lib/utils/proxy'
 import { subscribeKey } from 'valtio/utils'
 import { getMyHand } from './handLegacy'
-import { WorldRendererThree } from './worldRendererThree'
 import { disposeObject } from './threeJsUtils'
 import { HandItemBlock, MovementState } from '../playerState/types'
 import { PlayerStateRenderer } from '../playerState/playerState'
 import { getThreeBlockModelGroup } from '../mesher-shared/standaloneRenderer'
 import { IndexedData } from 'minecraft-data'
 import { WorldRendererConfig } from '../graphicsBackend'
-import { IHoldingBlock } from './holdingBlockTypes'
+import type { HandRenderer, HoldingBlockHost, IHoldingBlock } from './holdingBlockTypes'
 import { getFirstPersonItemSpecificProps, getHandItemRenderKey } from './holdingBlockItemIdentity'
 
 const rotationPositionData = {
@@ -74,7 +73,7 @@ export default class HoldingBlockLegacy implements IHoldingBlock {
   unsubs: Array<() => void> = []
 
   constructor(
-    public worldRenderer: WorldRendererThree,
+    public worldRenderer: HoldingBlockHost,
     public offHand = false
   ) {
     this.initCameraGroup()
@@ -159,7 +158,7 @@ export default class HoldingBlockLegacy implements IHoldingBlock {
     this.swingAnimator?.stopSwing()
   }
 
-  render(originalCamera: THREE.PerspectiveCamera, renderer: THREE.WebGLRenderer, ambientLight: THREE.AmbientLight, directionalLight: THREE.DirectionalLight) {
+  render(originalCamera: THREE.PerspectiveCamera, renderer: HandRenderer, ambientLight: THREE.AmbientLight, directionalLight: THREE.DirectionalLight) {
     if (!this.lastHeldItem) return
     const now = performance.now()
     if (this.lastUpdate && now - this.lastUpdate > 50) {

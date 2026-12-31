@@ -53,6 +53,8 @@ export interface FireworksManagerConfig {
   maxActiveFireworks?: number
   /** Default particle size for fireworks */
   defaultParticleSize?: number
+  /** WebGL point sprites when not given */
+  look?: ParticleLook
 }
 
 // Constants
@@ -103,15 +105,57 @@ export const createFireworksTexture = () => {
   return texture
 }
 
+/** Particle values, one after another: position and velocity 3 per particle, color 4, the others 1. */
+export type ParticleAttributes = Record<'position' | 'velocity' | 'color' | 'adjustSize' | 'mass', number[]>
+export const PARTICLE_ITEM_SIZES: Record<keyof ParticleAttributes, number> = { position: 3, velocity: 3, color: 4, adjustSize: 1, mass: 1 }
+
+/** How a renderer draws the particles. The attributes stay on the mesh's geometry, the animation below changes them there. */
+export interface ParticleLook {
+  createMesh(attributes: ParticleAttributes): THREE.Points | THREE.Mesh
+  disposeMesh(mesh: THREE.Points | THREE.Mesh): void
+  dispose(): void
+}
+
+/** WebGL: point sprites. (WebGPU has no point size, see `webgpu/fireworksGPU.ts`.) */
+const createPointsLook = (): ParticleLook => {
+  const texture = createFireworksTexture()
+  return {
+    createMesh(attributes) {
+      const geometry = new THREE.BufferGeometry()
+      for (const [name, itemSize] of Object.entries(PARTICLE_ITEM_SIZES)) {
+        geometry.setAttribute(name, new THREE.Float32BufferAttribute(attributes[name as keyof ParticleAttributes], itemSize))
+      }
+      const material = new THREE.RawShaderMaterial({
+        uniforms: {
+          size: { value: FIREWORKS_CONFIG.textureSize },
+          texture: { value: texture }
+        },
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        vertexShader,
+        fragmentShader
+      })
+      return new THREE.Points(geometry, material)
+    },
+    disposeMesh(mesh) {
+      mesh.geometry.dispose()
+      ;(mesh.material as THREE.Material).dispose()
+    },
+    dispose() {
+      texture.dispose()
+    }
+  }
+}
+
 // Point mesh creation
 const getPointMesh = (
   num: number,
   vels: THREE.Vector3[],
   type: 'seed' | 'trail' | 'default',
-  texture: THREE.Texture,
+  look: ParticleLook,
   particleSize = FIREWORKS_CONFIG.defaultParticleSize
 ) => {
-  const bufferGeometry = new THREE.BufferGeometry()
   const vertices: number[] = []
   const velocities: number[] = []
   const colors: number[] = []
@@ -171,37 +215,25 @@ const getPointMesh = (
     }
   }
 
-  bufferGeometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3))
-  bufferGeometry.setAttribute('velocity', new THREE.Float32BufferAttribute(velocities, 3))
-  bufferGeometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 4))
-  bufferGeometry.setAttribute('adjustSize', new THREE.Float32BufferAttribute(adjustSizes, 1))
-  bufferGeometry.setAttribute('mass', new THREE.Float32BufferAttribute(masses, 1))
-
-  const shaderMaterial = new THREE.RawShaderMaterial({
-    uniforms: {
-      size: { value: FIREWORKS_CONFIG.textureSize },
-      texture: { value: texture }
-    },
-    transparent: true,
-    depthWrite: false,
-    blending: THREE.AdditiveBlending,
-    vertexShader,
-    fragmentShader
-  })
-
-  return new THREE.Points(bufferGeometry, shaderMaterial)
+  return look.createMesh({ position: vertices, velocity: velocities, color: colors, adjustSize: adjustSizes, mass: masses })
 }
 
 // Particle mesh classes
 export class ParticleMesh {
   particleNum: number
   timerStartFading: number
-  mesh: THREE.Points
+  mesh: THREE.Points | THREE.Mesh
 
-  constructor(num: number, vels: THREE.Vector3[], type: 'seed' | 'trail' | 'default', texture: THREE.Texture, particleSize?: number) {
+  constructor(
+    num: number,
+    vels: THREE.Vector3[],
+    type: 'seed' | 'trail' | 'default',
+    private readonly look: ParticleLook,
+    particleSize?: number
+  ) {
     this.particleNum = num
     this.timerStartFading = 10
-    this.mesh = getPointMesh(num, vels, type, texture, particleSize)
+    this.mesh = getPointMesh(num, vels, type, look, particleSize)
   }
 
   update(gravity: THREE.Vector3) {
@@ -240,14 +272,13 @@ export class ParticleMesh {
   }
 
   disposeAll() {
-    this.mesh.geometry.dispose()
-    ;(this.mesh.material as THREE.Material).dispose()
+    this.look.disposeMesh(this.mesh)
   }
 }
 
 export class ParticleSeedMesh extends ParticleMesh {
-  constructor(num: number, vels: THREE.Vector3[], texture: THREE.Texture) {
-    super(num, vels, 'seed', texture)
+  constructor(num: number, vels: THREE.Vector3[], look: ParticleLook) {
+    super(num, vels, 'seed', look)
   }
 
   update(gravity: THREE.Vector3) {
@@ -289,8 +320,8 @@ export class ParticleSeedMesh extends ParticleMesh {
 }
 
 export class ParticleTailMesh extends ParticleMesh {
-  constructor(num: number, vels: THREE.Vector3[], texture: THREE.Texture) {
-    super(num, vels, 'trail', texture)
+  constructor(num: number, vels: THREE.Vector3[], look: ParticleLook) {
+    super(num, vels, 'trail', look)
   }
 
   update(gravity: THREE.Vector3) {
@@ -338,13 +369,13 @@ export class BasicFireworks {
   seed: ParticleSeedMesh
   flowerSizeRate: number
   flower?: ParticleMesh
-  texture: THREE.Texture
+  look: ParticleLook
   particleSize: number
 
-  constructor(texture: THREE.Texture, particleSize = FIREWORKS_CONFIG.defaultParticleSize, startPosition?: THREE.Vector3) {
+  constructor(look: ParticleLook, particleSize = FIREWORKS_CONFIG.defaultParticleSize, startPosition?: THREE.Vector3) {
     this.meshGroup = new THREE.Group()
     this.isExplode = false
-    this.texture = texture
+    this.look = look
     this.particleSize = particleSize
 
     const max = 400
@@ -367,7 +398,7 @@ export class BasicFireworks {
       vels.push(new THREE.Vector3(vx, vy, vz))
     }
 
-    const pm = new ParticleSeedMesh(num, vels, this.texture)
+    const pm = new ParticleSeedMesh(num, vels, this.look)
     if (startPosition) {
       // World positioning is handled by meshGroup; seed starts at group origin
       pm.mesh.position.set(0, 0, 0)
@@ -425,7 +456,7 @@ export class BasicFireworks {
       }
     }
 
-    const particleMesh = new ParticleMesh(num, vels, 'default', this.texture, this.particleSize)
+    const particleMesh = new ParticleMesh(num, vels, 'default', this.look, this.particleSize)
     particleMesh.mesh.position.set(pos.x, pos.y, pos.z)
     return particleMesh
   }
@@ -484,8 +515,8 @@ export class RichFireworks extends BasicFireworks {
   tailMeshGroup: THREE.Group
   tails: ParticleTailMesh[]
 
-  constructor(texture: THREE.Texture, particleSize = FIREWORKS_CONFIG.defaultParticleSize, startPosition?: THREE.Vector3) {
-    super(texture, particleSize, startPosition)
+  constructor(look: ParticleLook, particleSize = FIREWORKS_CONFIG.defaultParticleSize, startPosition?: THREE.Vector3) {
+    super(look, particleSize, startPosition)
 
     const max = 150
     const min = 100
@@ -514,7 +545,7 @@ export class RichFireworks extends BasicFireworks {
         vels.push(new THREE.Vector3(0, 0, 0))
       }
 
-      const tail = new ParticleTailMesh(num, vels, this.texture)
+      const tail = new ParticleTailMesh(num, vels, this.look)
       const { r, g, b, a } = getOffsetRGBA(i)
 
       const petalR = petalColor.array[r]
@@ -586,7 +617,7 @@ export class FireworksManager {
   fireworksInstances: Array<BasicFireworks | RichFireworks>
   scene: THREE.Scene
   sceneOrigin: SceneOrigin
-  texture: THREE.Texture
+  private readonly look: ParticleLook
   particleSize: number
   maxFireworks: number
 
@@ -594,7 +625,7 @@ export class FireworksManager {
     this.fireworksInstances = []
     this.scene = scene
     this.sceneOrigin = sceneOrigin
-    this.texture = createFireworksTexture()
+    this.look = config?.look ?? createPointsLook()
     this.particleSize = config?.defaultParticleSize ?? FIREWORKS_CONFIG.defaultParticleSize
     this.maxFireworks = config?.maxActiveFireworks ?? FIREWORKS_CONFIG.maxActiveFireworks
   }
@@ -607,11 +638,11 @@ export class FireworksManager {
 
     let fw: BasicFireworks | RichFireworks
     if (options?.forceRich) {
-      fw = new RichFireworks(this.texture, particleSize, position)
+      fw = new RichFireworks(this.look, particleSize, position)
     } else if (options?.forceBasic) {
-      fw = new BasicFireworks(this.texture, particleSize, position)
+      fw = new BasicFireworks(this.look, particleSize, position)
     } else {
-      fw = Math.random() > 0.5 ? new BasicFireworks(this.texture, particleSize, position) : new RichFireworks(this.texture, particleSize, position)
+      fw = Math.random() > 0.5 ? new BasicFireworks(this.look, particleSize, position) : new RichFireworks(this.look, particleSize, position)
     }
 
     this.fireworksInstances.push(fw)
@@ -671,6 +702,6 @@ export class FireworksManager {
 
   dispose() {
     this.clear()
-    this.texture.dispose()
+    this.look.dispose()
   }
 }
