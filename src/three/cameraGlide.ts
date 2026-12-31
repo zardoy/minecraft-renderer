@@ -7,6 +7,7 @@
  * behind it by a reserve as long as the ticks were late recently (none where they are on time).
  */
 
+import { FrameClock } from './frameClock'
 import { getCameraMovementTweenDurationMs, type CameraMovementMode, type Vec3Like } from './entity/interpolationPolicy'
 
 const TICK_MS = 50
@@ -27,6 +28,7 @@ export class CameraGlide {
   private clock = -Infinity
   private reserve = 0
   private lastUpdate = -Infinity
+  private readonly frames = new FrameClock()
 
   /** The camera was put somewhere: nothing left to glide to. */
   stop(): void {
@@ -64,8 +66,9 @@ export class CameraGlide {
     this.stops.push({ x, y, z, at: clock + TICK_MS + this.reserve })
   }
 
-  /** Where the camera is at `now`; undefined = stays where it is. */
-  update(now: number): Vec3Like | undefined {
+  /** Where the camera is in the frame of `frameTime`, to be called in every frame; undefined = stays where it is. */
+  update(frameTime: number): Vec3Like | undefined {
+    const now = this.frames.next(frameTime)
     this.lastUpdate = now
     const { stops } = this
     if (stops.length === 0) return undefined
