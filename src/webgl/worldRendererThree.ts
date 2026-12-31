@@ -957,7 +957,7 @@ export class WorldRendererThree extends WorldRendererCommon {
     }
   }
 
-  render(sizeChanged = false) {
+  render(sizeChanged = false, frameTime = performance.now()) {
     this.currentRenderedFrames++
     if (this.reactiveDebugParams.stopRendering) return
     this.debugChunksVisibilityOverride()
@@ -965,7 +965,7 @@ export class WorldRendererThree extends WorldRendererCommon {
     this.lastRendered = performance.now()
     const deltaTime = this.lastRenderTime > 0 ? Math.min(Math.max((start - this.lastRenderTime) / 1000, 0), 0.1) : 1 / 60
     this.lastRenderTime = start
-    const place = this.cameraGlide.update(start)
+    const place = this.cameraGlide.update(frameTime)
     if (place) this.placeCamera(place)
     this.keepBlocksAroundCamera(this.cameraWorldPos)
     this.cursorBlock.render()

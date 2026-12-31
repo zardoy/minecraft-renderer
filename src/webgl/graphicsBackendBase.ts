@@ -222,7 +222,7 @@ export const createGraphicsBackendBase = () => {
       frameTimingCollector?.markFrameStart()
 
       if (!displayOptions.inWorldRenderingConfig.paused) {
-        worldRenderer?.render(sizeChanged)
+        worldRenderer?.render(sizeChanged, documentRenderer?.frameTime)
       }
 
       frameTimingCollector?.markFrameEnd()

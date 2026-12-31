@@ -289,7 +289,7 @@ export class DocumentRenderer {
         sizeChanged = true
       }
 
-      this.frameRender(sizeChanged)
+      this.frameRender(sizeChanged, rafTime)
 
       if (this.tuning.endFrame(performance.now(), this.basePixelRatio())) this.updatePixelRatio()
 
@@ -302,7 +302,11 @@ export class DocumentRenderer {
     animate()
   }
 
-  frameRender(sizeChanged: boolean): void {
+  /** Time of the animation frame being drawn: frames start their work at uneven times, but are shown at even ones. */
+  frameTime = 0
+
+  frameRender(sizeChanged: boolean, frameTime = performance.now()): void {
+    this.frameTime = frameTime
     this.preRender()
     this.stats?.markStart()
     const reportFrames = this.workerFrames && (this.config.statsVisible ?? 0) > 0
