@@ -10,7 +10,7 @@
 import type { WorldRendererWebGPU } from '../worldRendererWebGPU'
 import type { FarLandGPU } from './farLandGPU'
 import type { FogDirections } from '../shaders/fogNode'
-import { MAX_REACH } from './farLandTiles'
+import { fineDistance, MAX_REACH } from './farLandTiles'
 import { LAND_DIRECTIONS, leastAround } from './landDirections'
 
 export interface FarLandSource {
@@ -155,7 +155,7 @@ export class FarLandLayer {
     const { tiles, uniforms } = this.gpu
     uniforms.worldMinY.value = this.world.worldMinYRender
     const { version } = tiles
-    if (tiles.moveTo(camera.x, camera.z, reach)) this.urgent = true
+    if (tiles.moveTo(camera.x, camera.z, reach, fineDistance(documentRenderer.visibleHeight, config.fov))) this.urgent = true
     if (this.source) {
       const wanted = this.source.isBusy?.() ? !this.source.isFull?.() && tiles.takeCoarse(COARSE_PER_FRAME) : tiles.takeWanted(COLUMNS_PER_FRAME)
       if (wanted && wanted.length > 0) this.source.request(wanted)

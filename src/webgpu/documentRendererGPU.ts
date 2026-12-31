@@ -161,6 +161,7 @@ export class DocumentRendererGPU {
   private readonly computeList: THREE.ComputeNode[] = []
   private readonly sceneObjects: THREE.Object3D[] = []
   private readonly bufferSize = new THREE.Vector2()
+  private readonly cssSize = new THREE.Vector2()
 
   private disposed = false
   /** The browser took the graphics device away: nothing can be drawn anymore. */
@@ -284,6 +285,11 @@ export class DocumentRendererGPU {
     const renderer = await createWebGPURenderer(opts.canvas, support, opts.antialias)
 
     return new DocumentRendererGPU(renderer, support, opts)
+  }
+
+  /** In pixels that the eye can tell apart: phones have three per CSS pixel, that is finer than anyone sees. */
+  get visibleHeight(): number {
+    return Math.min(this.renderer.domElement.height, this.renderer.getSize(this.cssSize).height * 2)
   }
 
   setSize(width: number, height: number, pixelRatio = 1): void {

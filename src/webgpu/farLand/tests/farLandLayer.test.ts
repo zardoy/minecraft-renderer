@@ -11,7 +11,8 @@ import { MadeUpLand } from './madeUpLand'
 
 afterEach(() => vi.restoreAllMocks())
 
-function setup(config: { farLandDistance: number; cardinalLight: string } = { farLandDistance: 20, cardinalLight: 'default' }) {
+function setup(options: { farLandDistance: number; cardinalLight: string } = { farLandDistance: 20, cardinalLight: 'default' }) {
+  const config = { fov: 75, ...options }
   let now = performance.now()
   vi.spyOn(performance, 'now').mockImplementation(() => now)
   const fade = new SectionFadeGPU()
@@ -19,6 +20,7 @@ function setup(config: { farLandDistance: number; cardinalLight: string } = { fa
   const world = {
     documentRenderer: {
       fade,
+      visibleHeight: 1080,
       setFarLand(on: boolean) {
         gpu = on ? ({ tiles: new FarLandTiles({ write() {} }, { write() {} }), uniforms: { worldMinY: { value: 0 } } } as unknown as FarLandGPU) : undefined
         return gpu

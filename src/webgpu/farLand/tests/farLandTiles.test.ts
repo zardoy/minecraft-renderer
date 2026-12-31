@@ -13,7 +13,8 @@ import {
   TILES_PER_LEVEL,
   TOTAL_CELLS,
   TOTAL_CROWNS,
-  VOID_WALL
+  VOID_WALL,
+  fineDistance
 } from '../farLandTiles'
 
 /** Every chunk has its own height, so a cell tells which chunk it belongs to. */
@@ -111,6 +112,36 @@ describe('FarLandTiles', () => {
     tiles.select()
     const levelAt = (cx: number) => list().find(({ tx, tz, level }) => tx === cx >> level && tz === 0)!.level
     expect([0, 10, 14, 20, 28, 36, 60].map(levelAt)).toEqual([0, 0, 0, 1, 1, 2, 2])
+  })
+
+  it('is as fine as the picture can show: far fewer tiles on a small screen, the same chunks', () => {
+    const { tiles, list, drawnChunks } = setup()
+    tiles.moveTo(8, 8, 512)
+    for (let cz = -36; cz < 36; cz++) for (let cx = -36; cx < 36; cx++) tiles.addColumn(cx, cz, column(cx, cz))
+    tiles.select()
+    const [all, chunks] = [list().length, drawnChunks()]
+    expect(tiles.moveTo(8, 8, 512, 64)).toBe(true)
+    tiles.select()
+    expect(list().length).toBeLessThan(all / 3)
+    expect([...drawnChunks().values()].every(times => times === 1)).toBe(true)
+    // whole coarse tiles stick out over the edge a bit more
+    for (const chunk of chunks.keys()) expect(drawnChunks().has(chunk)).toBe(true)
+    for (const { tx, tz, level } of list()) {
+      const size = 16 << level
+      const distance = Math.hypot(tx * size + size / 2 - 8, tz * size + size / 2 - 8)
+      const corner = size * Math.SQRT1_2
+      // never coarser than it has to be, and at most the rest of the coarser tile finer
+      if (level > 0) expect(distance + corner).toBeGreaterThan(64 << (level - 1))
+      if (level < 2) expect(distance).toBeLessThan((64 << level) + 3 * corner)
+    }
+    expect(tiles.moveTo(8, 8, 512, 64)).toBe(false)
+  })
+
+  it('takes the picture for how fine that is', () => {
+    expect(fineDistance(1080, 75)).toBeGreaterThan(fineDistance(786, 75))
+    expect(fineDistance(786, 30)).toBeGreaterThan(fineDistance(786, 75))
+    // never blocks of four next to the player
+    expect(fineDistance(100, 110)).toBe(48)
   })
 
   it('never picks more tiles than there is room for', () => {
