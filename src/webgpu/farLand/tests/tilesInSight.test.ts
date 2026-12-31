@@ -23,7 +23,7 @@ function look(yaw: number, pitch: number, { chunk = 0, y = 70, fogFar = Infinity
 
 function seenChunks(view: LandView, middle = 0) {
   const seen = new Int32Array(256 * TILE_RECORD)
-  const count = tilesInSight(tilesAround(middle), 256, seen, view)
+  const count = tilesInSight(tilesAround(middle), 256, seen, view, true)
   return Array.from({ length: count }, (_, i) => [seen[i * TILE_RECORD]! - middle, seen[i * TILE_RECORD + 1]! - middle] as const)
 }
 
@@ -59,7 +59,21 @@ describe('tiles of far land in sight', () => {
   it('keeps the whole record', () => {
     const seen = new Int32Array(256 * TILE_RECORD)
     const records = tilesAround(0)
-    tilesInSight(records, 256, seen, { ...look(0, 0), planes: new Float32Array(24) })
+    tilesInSight(records, 256, seen, { ...look(0, 0), planes: new Float32Array(24) }, true)
     expect(seen).toEqual(records)
+  })
+
+  it('are either those with cells of one block, or all others', () => {
+    const records = tilesAround(0)
+    for (let i = 0; i < 100; i++) records[i * TILE_RECORD + 2] = 1 + (i % 2)
+    const everywhere = { ...look(0, 0), planes: new Float32Array(24) }
+    const [fine, coarse] = [true, false].map(ofOneBlock => {
+      const seen = new Int32Array(256 * TILE_RECORD)
+      return { count: tilesInSight(records, 256, seen, everywhere, ofOneBlock), level: seen[2]! }
+    })
+    expect([fine, coarse]).toEqual([
+      { count: 156, level: 0 },
+      { count: 100, level: 1 }
+    ])
   })
 })

@@ -113,7 +113,7 @@ export class AppViewer {
     }
     this.inWorldRenderingConfig = proxy({
       ...defaultWorldRendererConfig,
-      ...(typeof window !== 'undefined' && isMobile() && { depthCulling: 'off' as const }),
+      ...(typeof window !== 'undefined' && isMobile() && { depthCulling: 'off' as const, farLandCellPixels: 8 }),
       ...options.rendererConfig
     })
     // `?clientLight=0|1` forces client light off / on (live testing). An explicit code override wins; without a browser

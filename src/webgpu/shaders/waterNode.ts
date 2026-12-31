@@ -97,10 +97,15 @@ export type WaterPixel = {
 }
 
 /** Colour and alpha. */
-export const waterSurface = ({ lit, depth, offset, place, sky, sun }: WaterPixel, u: BlockEffectUniforms): any => {
-  const distance = length(offset).toVar()
-  const view = node(offset).div(distance).toVar()
-  const normal = waveNormal(place, distance, u).toVar()
+export const waterSurface = ({ place, ...pixel }: WaterPixel, u: BlockEffectUniforms): any =>
+  surfaceWith(waveNormal(place, length(pixel.offset), u).toVar(), pixel, u)
+
+/** Colour of water so far away that its waves cannot be seen. The same on a whole face, so a corner can do it for all of its pixels. */
+export const farWaterSurface = (corner: Pick<WaterPixel, 'lit' | 'depth' | 'offset' | 'sky'>, u: BlockEffectUniforms): any =>
+  surfaceWith(vec3(0, 1, 0), { ...corner, sun: float(0) }, u).rgb
+
+const surfaceWith = (normal: any, { lit, depth, offset, sky, sun }: Omit<WaterPixel, 'place'>, u: BlockEffectUniforms): any => {
+  const view = node(offset).div(length(offset)).toVar()
 
   // looking at it flat, the way through the water is longer
   const way = node(depth).div(max(view.y.negate(), 0.35))
