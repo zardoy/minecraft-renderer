@@ -17,7 +17,8 @@ import { getLoadedItemDefinitionsStore } from 'mc-assets/dist/stores'
 import { sanitizeWorkerEventArgs } from '../lib/workerMessageSanitize'
 import { isCurrentResourceGeneration } from '../lib/guiAtlasGeneration'
 import { bitmapInMemory } from '../lib/utils'
-import { BlockAnimationAssets, loadBlockAnimationAssets } from '../three/blockAnimationsAssets'
+import { BlockAnimationAssets, forgetBlockAnimationAssets, loadBlockAnimationAssets } from '../three/blockAnimationsAssets'
+import { clearTextureCache } from '../three/threeJsUtils'
 
 type ResourceManagerEvents = {
   assetsTexturesUpdated: () => void
@@ -350,6 +351,16 @@ export class ResourcesManager extends (EventEmitter as new () => TypedEmitter<Re
           resourcesReadyResolvers.reject(error)
         })
     }
+  }
+
+  /**
+   * Makes every kept picture again from its file. For after a crash of the browser's graphics process: Safari holds decoded pictures and
+   * canvases there, so all of them are empty then and a new renderer would draw an invisible world.
+   */
+  async restorePictures() {
+    clearTextureCache()
+    forgetBlockAnimationAssets()
+    if (this.currentConfig) await this.updateAssetsData({})
   }
 
   async recreateBlockAtlas(resources: LoadedResourcesTransferrable = this.currentResources!) {
