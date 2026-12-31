@@ -96,7 +96,7 @@ export const RENDERER_DEFAULT_OPTIONS = {
   /** vanilla Chunk Fade: new chunks dissolve in (ms, 0 = off) */
   chunkFadeMs: 750,
   /** WebGPU: land beyond the render distance, up to this many chunks (0 = off) */
-  farLandDistance: 32,
+  farLandDistance: GPU_DEFAULTS.farLandDistance,
   rendererSmartCull: true as boolean,
   rendererPerfDebugOverlay: false as boolean,
   disableBlockEntityTextures: false as boolean,

@@ -71,6 +71,8 @@ export function weakGpuDefaults(weak: boolean) {
   return {
     sunShadows: (weak ? 'off' : 'normal') as 'off' | 'normal' | 'soft',
     waterEffects: !weak,
+    /** Measured on a Mali-G52 phone (WebGPU, 786x233): GPU time 6 ms without, 13-20 with 16 chunks, 19-25 with 32, 60 -> 40-50 FPS. */
+    farLandDistance: weak ? 0 : 32,
     colorGrading: (weak ? 'off' : 'warm') as 'off' | 'warm' | 'cinematic' | 'vivid',
     /**
      * One mesher worker instead of two: on a Mali-G57 phone (8 cores) the second worker competed with the main thread, a 20 s walk over
