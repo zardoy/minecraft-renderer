@@ -86,6 +86,12 @@ impl WorldSnapshot {
         self.snapshot.biomes.clone()
     }
 
+    /// 18² entries or none, see `Snapshot::water_below`.
+    #[wasm_bindgen(getter, js_name = waterBelow)]
+    pub fn water_below(&self) -> Vec<u8> {
+        self.snapshot.water_below.clone()
+    }
+
     #[wasm_bindgen(getter, js_name = missingColumns)]
     pub fn missing_columns(&self) -> u32 {
         self.snapshot.missing_columns

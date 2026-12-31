@@ -28,9 +28,10 @@ export const defaultWorldRendererConfig = {
   smartCull: true,
   /**
    * WebGPU: do not draw sections that are completely behind nearer blocks (tested on the GPU against the depth of the frame). The picture
-   * is the same; `auto` does it while that saves more than it costs. Off by default until it is tested in Safari and on phones.
+   * is the same; `auto` does it while that saves more than it costs. `AppViewer` turns it off on phones: an iPhone 14 Pro gained nothing at
+   * render distance 4 and 6, and lost the graphics device twice in a stress test with it.
    */
-  depthCulling: 'off' as 'auto' | 'on' | 'off',
+  depthCulling: 'auto' as 'auto' | 'on' | 'off',
   /**
    * WebGPU: chunks up to which land beyond the render distance is drawn as coloured columns (at most 62), 0 = off. Needs a source of
    * that land, see `FarLandLayer`; not in the Nether.
@@ -79,6 +80,10 @@ export const defaultWorldRendererConfig = {
   /** Grass, flowers, crops and leaves sway in the wind (vertex shader only, no remesh to toggle). */
   wavingGrass: true,
   /** Sun shadows on chunk geometry: `soft` uses a wider filter. Off at night and outside the overworld. */
+  /** WebGPU: waves, the sky in it, and darker with depth */
+  waterEffects: true,
+  /** WebGPU: torches and other items shine while somebody holds them */
+  heldLight: true,
   sunShadows: 'normal' as 'off' | 'normal' | 'soft',
   /** Blocks around the camera that receive sun shadows (16-128). */
   sunShadowsDistance: 64,

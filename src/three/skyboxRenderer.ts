@@ -51,6 +51,8 @@ export class SkyboxRenderer {
   private readonly fog = new THREE.Fog(0x00_00_00, 0, 1)
   private readonly backgroundColor = new THREE.Color()
   private readonly tempColor = new THREE.Color()
+  /** Of the sky out of the water: straight up, and at the edge. */
+  readonly colors = { zenith: new THREE.Color(0.47, 0.65, 1), horizon: new THREE.Color(0.75, 0.85, 1) }
   /** Of the skybox image where the terrain ends: the fog fades into it. */
   private readonly imageHorizonColor = new THREE.Color()
 
@@ -378,6 +380,9 @@ export class SkyboxRenderer {
 
     if (showImage) this.tempColor.copy(this.imageHorizonColor)
     else this.tempColor.setRGB(red, green, blue)
+    this.colors.horizon.copy(this.tempColor)
+    if (showImage) this.colors.zenith.copy(this.imageHorizonColor)
+    else this.colors.zenith.setRGB(skyColor.x, skyColor.y, skyColor.z)
     const fogEnd = viewDistance * this.distanceFactor
     this.fogEndOfChunks = fogEnd
     const reach = Math.max(1, this.landDistance / fogEnd)

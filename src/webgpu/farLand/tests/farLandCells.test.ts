@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { COLUMN_WORDS, ColumnLevels, cellTop, DROP_SHIFT, halveCells, packCell, WATER_BIT } from '../farLandCells'
+import { COLUMN_WORDS, ColumnLevels, cellTop, DROP_SHIFT, halveCells, packCell, SOIL_BIT, WATER_BIT } from '../farLandCells'
 
 const grid = (...cells: Array<[number, number]>): Uint32Array => Uint32Array.from(cells.flat())
 
@@ -29,6 +29,13 @@ describe('far land cells', () => {
     const water = packCell(0, 0, 200, 0, 15, 63, true)
     expect(halved(land, land, land, water)).toMatchObject({ color: [200, 0, 0], top: 70, low: 63, water: false })
     expect(halved(land, water, water, water)).toMatchObject({ color: [0, 0, 200], top: 63, low: 63, water: true })
+  })
+
+  it('has soil where most of it has', () => {
+    const [soil, sand] = [true, false].map(hasSoil => packCell(1, 1, 1, 0, 15, 70, false, 70, hasSoil)) as [[number, number], [number, number]]
+    const soilOf = ({ word1 }: { word1: number }) => (word1 >>> SOIL_BIT) & 1
+    expect(soilOf(halved(soil, soil, soil, sand))).toBe(1)
+    expect(soilOf(halved(soil, sand, sand, sand))).toBe(0)
   })
 
   it('keeps void void', () => {

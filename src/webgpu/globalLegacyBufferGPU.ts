@@ -16,7 +16,7 @@ import * as THREE from 'three/webgpu'
 import { SECTION_META_STRIDE } from './globalBlockBufferGPU'
 import { DirtyRanges } from './dirtyRanges'
 import { GpuStorage, type GpuStorageHost } from './gpuStorage'
-import { VERTEX_WORDS, packVertices } from './quadVertexFormat'
+import { VERTEX_WORDS, packVertices, packWaterCorner } from './quadVertexFormat'
 import { decodeFoliageSwayLevel } from '../mesher-shared/foliageSway'
 
 export const VERTS_PER_QUAD = 4
@@ -28,6 +28,15 @@ export const BYTES_PER_QUAD = WORDS_PER_QUAD * 4 + 4
 
 /** Bit position of the sway levels inside a quad's word: 2 bits for each of the 4 stored corners (see `mesher-shared/foliageSway.ts`). */
 export const SWAY_LEVEL_SHIFT = 8
+/** In the place of the sway levels, for the corners of water. */
+export const WATER_CORNER = {
+  /** Moves with the waves: at the surface, but not where more water comes from above. */
+  moves: 1,
+  /** Of the surface seen from above: moves, and has a depth instead of texture coordinates (`packWaterCorner`). */
+  surface: 2,
+  /** The same where water comes from above. */
+  stillSurface: 3
+} as const
 /** Bit position of the section-metadata index inside a quad's word. */
 export const SECTION_INDEX_SHIFT = 16
 export const SECTION_INDEX_MASK = 0xff_ff
@@ -43,7 +52,12 @@ export type LegacySectionGeometry = {
   blockLights: Float32Array
   uvs: Float32Array
   indices: Uint32Array | Uint16Array
+  /** See `MesherGeometryOutput`. */
+  waterDepths?: Uint8Array
 }
+
+/** Place and size of a texture in the atlas, 0..1. */
+export type AtlasTile = { u: number; v: number; su: number; sv: number }
 
 type Slot = { quadStart: number; quadCount: number; metaIndex: number }
 
@@ -75,6 +89,8 @@ export type GlobalLegacyBufferGPUOptions = {
   maxCapacityQuads?: number
   /** Size of the atlas in pixels, for a stream with plants: the mesher marks what sways in the atlas coordinates. */
   swayAtlas?: { width: number; height: number }
+  /** The texture of water, for the stream that has it. */
+  waterTile?: AtlasTile
 }
 
 export class GlobalLegacyBufferGPU {
@@ -89,6 +105,7 @@ export class GlobalLegacyBufferGPU {
   private readonly maxCapacityQuads: number
   private readonly maxSections: number
   private readonly swayAtlas: { width: number; height: number } | undefined
+  readonly waterTile: AtlasTile | undefined
 
   private readonly vertexStorage: GpuStorage
   private readonly quadStorage: GpuStorage
@@ -125,7 +142,7 @@ export class GlobalLegacyBufferGPU {
     return this.vertexStorage.attribute
   }
 
-  /** Per quad: corner permutation in bits 0..7 (see `quadCornerPermutation`), sway levels in 8..15, the section's metadata index in 16..31. */
+  /** Per quad: corner permutation in bits 0..7 (see `quadCornerPermutation`), sway levels or water marks in 8..15, the section's metadata index in 16..31. */
   get quadMeta(): THREE.StorageBufferAttribute {
     return this.quadStorage.attribute
   }
@@ -135,6 +152,7 @@ export class GlobalLegacyBufferGPU {
     this.maxCapacityQuads = opts.maxCapacityQuads ?? Number.POSITIVE_INFINITY
     this.maxSections = Math.min(opts.maxSections ?? 32_768, SECTION_INDEX_MASK + 1)
     this.swayAtlas = opts.swayAtlas
+    this.waterTile = opts.waterTile
     this.meta = new Int32Array(this.maxSections * SECTION_META_STRIDE)
     this.sectionMeta = new THREE.StorageBufferAttribute(this.meta, SECTION_META_STRIDE)
     this.vertexStorage = new GpuStorage(host, this.capacityQuads, WORDS_PER_QUAD, VERTEX_WORDS)
@@ -150,6 +168,26 @@ export class GlobalLegacyBufferGPU {
       levels |= decodeFoliageSwayLevel(uvs[(vertex + c) * 2]!, uvs[(vertex + c) * 2 + 1]!, width, height) << (c * 2)
     }
     return levels
+  }
+
+  /** Marks of a quad's 4 corners (`WATER_CORNER`), and the depth into the packed corners. */
+  private waterCorners({ waterDepths, positions, uvs }: LegacySectionGeometry, vertex: number): number {
+    const tile = this.waterTile
+    if (!tile || !waterDepths || vertex >= waterDepths.length) return 0
+    let marks = 0
+    for (let corner = vertex; corner < vertex + VERTS_PER_QUAD; corner++) {
+      const height = positions[corner * 3 + 1]! - Math.floor(positions[corner * 3 + 1]!)
+      // the ends of a block are 0.0001 inside of it
+      const moves = height > 0.01 && height < 0.99
+      const depth = waterDepths[corner]!
+      if (depth > 0) {
+        const [farU, farV] = [uvs[corner * 2]! > tile.u + tile.su / 2, uvs[corner * 2 + 1]! > tile.v + tile.sv / 2]
+        this.vertexScratch[corner * VERTEX_WORDS + 3] = packWaterCorner(depth, farU, farV)
+      }
+      const mark = depth === 0 ? (moves ? WATER_CORNER.moves : 0) : moves ? WATER_CORNER.surface : WATER_CORNER.stillSurface
+      marks |= mark << ((corner - vertex) * 2)
+    }
+    return marks
   }
 
   addSection(sectionKey: string, geo: LegacySectionGeometry, sx: number, sy: number, sz: number): boolean {
@@ -198,7 +236,7 @@ export class GlobalLegacyBufferGPU {
       const vertex = q * VERTS_PER_QUAD
       this.quadScratch[q] =
         (quadCornerPermutation(geo.indices, q * DRAW_VERTS_PER_QUAD, vertex) |
-          (this.swayLevels(geo.uvs, vertex) << SWAY_LEVEL_SHIFT) |
+          ((this.swayLevels(geo.uvs, vertex) | this.waterCorners(geo, vertex)) << SWAY_LEVEL_SHIFT) |
           (slot.metaIndex << SECTION_INDEX_SHIFT)) >>>
         0
     }

@@ -307,3 +307,12 @@ export function buildLightTables(version: string, blocks: readonly LightBlockDat
   }
   return { version, emission, opacity, occupancy, faces }
 }
+
+/** What a block gives off right after it was placed: the furnace is off, the campfire burns. */
+export const defaultStateEmission = (version: string, block: LightBlockData): number => {
+  const { defaultState = block.minStateId ?? 0 } = block
+  // the numbers only have to start somewhere, so that the tables are as small as the block
+  const first = block.minStateId ?? defaultState
+  const alone = { ...block, minStateId: 0, defaultState: defaultState - first, maxStateId: (block.maxStateId ?? defaultState) - first }
+  return buildLightTables(version, [alone]).emission[defaultState - first] ?? 0
+}

@@ -26,6 +26,7 @@ import { WorldView, WorldProvider, WorldViewWorker } from '../worldView'
 import { getInitialPlayerState } from './playerState'
 import { defaultWorldRendererConfig, defaultGraphicsBackendConfig, getDefaultRendererState, WorldRendererConfig } from './config'
 import { clientLightUrlOverride } from './rendererOptionsSync'
+import { isMobile } from '../lib/simpleUtils'
 import { PlayerStateReactive } from '../playerState/playerState'
 import { ResourcesManager, ResourcesManagerTransferred } from '../resourcesManager'
 import { MESH_WORKER_SCRIPT, WORLD_WORKER_SCRIPT } from '../world-mesher/messages'
@@ -112,6 +113,7 @@ export class AppViewer {
     }
     this.inWorldRenderingConfig = proxy({
       ...defaultWorldRendererConfig,
+      ...(typeof window !== 'undefined' && isMobile() && { depthCulling: 'off' as const }),
       ...options.rendererConfig
     })
     // `?clientLight=0|1` forces client light off / on (live testing). An explicit code override wins; without a browser

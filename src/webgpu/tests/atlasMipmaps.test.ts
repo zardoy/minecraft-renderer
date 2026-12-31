@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { defaultWorldRendererConfig } from '../../graphicsBackend/config'
 import { createAtlasFrameWriter } from '../atlasFrameWriter'
-import { AtlasMipmaps, buildLevels, halve } from '../atlasMipmaps'
+import { AtlasMipmaps, SMALL_HOLE, SMALL_SOLID, buildLevels, halve } from '../atlasMipmaps'
 import { BlockEffectsGPU } from '../blockEffectsGPU'
 
 const image = (width: number, height: number, color: (x: number, y: number) => number[]) => {
@@ -52,8 +52,17 @@ describe('buildLevels', () => {
     ])
   })
 
-  it('leaves tiles with holes empty and does not touch the source', () => {
-    const source = image(32, 16, (x, y) => (x === 3 && y === 5 ? [9, 9, 9, 0] : [100, 100, 100, 255]))
+  it('keeps the share of holes of leaves in every level, and the holes do not darken them', () => {
+    const levels = buildLevels(image(16, 16, (x, y) => (x % 4 === 0 && y % 4 < 3 ? [0, 0, 0, 0] : [100, 120, 80, 255])))
+    // 3 of 16 texels are holes
+    expect(levels.map(({ data }) => data.filter((v, i) => i % 4 === 3 && v === SMALL_HOLE).length)).toEqual([12, 3, 1, 0])
+    for (const { data } of levels) {
+      for (let i = 0; i < data.length; i += 4) if (data[i + 3] === SMALL_SOLID) expect([...data.slice(i, i + 3)]).toEqual([100, 120, 80])
+    }
+  })
+
+  it('leaves tiles that are mostly holes empty and does not touch the source', () => {
+    const source = image(32, 16, (x, y) => (x < 16 && y > 4 ? [9, 9, 9, 0] : [100, 100, 100, 255]))
     const levels = buildLevels(source)
     for (const level of levels) {
       expect(pixel(level, 0, 0)).toEqual([0, 0, 0, 0])
@@ -108,7 +117,16 @@ describe('the setting', () => {
     const effects = new BlockEffectsGPU({ width: 16, height: 16, tileSize: 16, textures: {} } as any, new THREE.Texture())
     const sync = (mipmapLevels: number) =>
       effects.sync(
-        { ...defaultWorldRendererConfig, wavingGrass: false, colorGrading: 'off', sunShadows: 'off', bloom: false, mipmapLevels },
+        {
+          ...defaultWorldRendererConfig,
+          wavingGrass: false,
+          waterEffects: false,
+          heldLight: false,
+          colorGrading: 'off',
+          sunShadows: 'off',
+          bloom: false,
+          mipmapLevels
+        },
         0,
         new THREE.Vector3()
       )

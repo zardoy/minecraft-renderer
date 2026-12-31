@@ -6,6 +6,7 @@ import {
   SECTION_INDEX_MASK,
   SECTION_INDEX_SHIFT,
   SWAY_LEVEL_SHIFT,
+  WATER_CORNER,
   quadCornerPermutation,
   type LegacySectionGeometry
 } from '../globalLegacyBufferGPU'
@@ -117,6 +118,39 @@ describe('GlobalLegacyBufferGPU', () => {
     expect(drawnTriangles(packed)).toEqual(canonicalTriangles(QUAD_TEMPLATE))
     const o = index * SECTION_META_STRIDE
     expect([...metaOf(buffer).slice(o, o + 3)]).toEqual([-7, 2, 19])
+  })
+
+  it('keeps the depth of water and what moves with the waves, glass after it stays as it is', () => {
+    const waterTile = { u: 0.25, v: 0.5, su: 0.125, sv: 0.125 }
+    const buffer = new GlobalLegacyBufferGPU(gpu.host, { initialCapacityQuads: 64, waterTile })
+    const geo = geometry(3)
+    // the surface, one corner under falling water; a side with its upper corners at the surface; glass
+    const heights = [2.8888, 2.8888, 2.9999, 2.8888, /**/ 2.8888, 2.0001, 2.8888, 2.0001, /**/ 2.5, 2.5, 2.5, 2.5]
+    for (const [corner, height] of heights.entries()) {
+      geo.positions[corner * 3 + 1] = height
+      geo.uvs.set([waterTile.u + (corner & 1) * waterTile.su, waterTile.v + ((corner >> 1) & 1) * waterTile.sv], corner * 2)
+    }
+    geo.waterDepths = Uint8Array.of(15, 30, 255, 1, 0, 0, 0, 0)
+    buffer.addSection('a', geo, 0, 0, 0)
+
+    const { moves, surface, stillSurface } = WATER_CORNER
+    const marksOf = (quad: number) => [0, 1, 2, 3].map(corner => (quadMetaOf(buffer)[quad]! >>> (SWAY_LEVEL_SHIFT + corner * 2)) & 3)
+    expect([0, 1, 2].map(marksOf)).toEqual([
+      [surface, surface, stillSurface, surface],
+      [moves, 0, moves, 0],
+      [0, 0, 0, 0]
+    ])
+    const words = [0, 1, 2, 3].map(corner => verticesOf(buffer)[corner * VERTEX_WORDS + 3]!)
+    expect(words.map(word => [word & 0xff, (word >>> 8) & 1, word >>> 9])).toEqual([
+      [15, 0, 0],
+      [30, 1, 0],
+      [255, 0, 1],
+      [1, 1, 1]
+    ])
+    for (const corner of [4, 7, 8, 11]) {
+      const { uv } = unpackVertex(verticesOf(buffer), corner)
+      expect(uv).toEqual([geo.uvs[corner * 2], geo.uvs[corner * 2 + 1]])
+    }
   })
 
   it('keeps how far each corner of a plant sways, next to the permutation and the section index', () => {

@@ -1,9 +1,10 @@
 /**
- * Where the WebGPU backend runs: on the page (its own canvas element, the window's size, the FPS strip) or in a render worker
+ * Where the WebGPU backend runs: on the page (its own canvas element, the page's size, the FPS strip) or in a render worker
  * (a canvas and a size that come from the page, frame times that go back to it). See `webgpuWorker.ts` for the worker one.
  */
 
 import { TopRightStats } from '../three/frameStats'
+import { getPageSize } from '../three/pageCanvas'
 
 export type CanvasSize = { width: number; height: number; pixelRatio: number }
 
@@ -37,7 +38,7 @@ export function createPageHost(): WebGPUBackendHost {
       canvas?.remove()
       canvas = undefined
     },
-    getSize: () => ({ width: globalThis.innerWidth, height: globalThis.innerHeight, pixelRatio: globalThis.devicePixelRatio }),
+    getSize: () => ({ ...getPageSize(), pixelRatio: globalThis.devicePixelRatio }),
     createStats: initialLevel => new TopRightStats(canvas!, initialLevel, { gpuPanel: false })
   }
   return host

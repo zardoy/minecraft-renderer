@@ -52,6 +52,7 @@ export class TestSection {
     states: new Uint16Array(SNAPSHOT_SIZE ** 3),
     light: new Uint8Array(SNAPSHOT_SIZE ** 3).fill(0xf0),
     biomes: Uint16Array.of(1),
+    waterBelow: new Uint8Array(0),
     missingColumns: 0
   }
 

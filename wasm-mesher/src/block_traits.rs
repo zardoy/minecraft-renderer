@@ -6,6 +6,7 @@ pub const TRANSPARENT: u8 = 2;
 pub const SHADES_CORNERS: u8 = 4;
 pub const JOINS_ITS_LIKE: u8 = 8;
 pub const OCCLUDING: u8 = 16;
+pub const WATER: u8 = 32;
 pub const LOOK_THROUGH: u8 = 64;
 pub const COVER: u8 = 128;
 pub const CROWN: u8 = LOOK_THROUGH | COVER;

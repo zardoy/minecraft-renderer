@@ -16,7 +16,7 @@ import { WorldRendererConfig } from '../graphicsBackend'
 import { releaseWebGLRenderer } from '../lib/webglLifecycle'
 import { FrameTuning } from '../three/frameTuning'
 import { TopRightStats, WorkerFrameReporter, type FrameTimingEvent } from '../three/frameStats'
-import { addCanvasToPage } from '../three/pageCanvas'
+import { addCanvasToPage, getPageSize } from '../three/pageCanvas'
 import { isWebWorker } from '../lib/simpleUtils'
 import { isWeakMobileGpu, readGpuRenderer } from '../graphicsBackend/gpuTier'
 
@@ -222,15 +222,9 @@ export class DocumentRenderer {
     if (typeof document === 'undefined') return
 
     // Only read body dimensions when we know a resize occurred
-    const innerWidth = document.body.offsetWidth
-    const innerHeight = document.body.offsetHeight
-
-    if (this.currentWidth !== innerWidth) {
-      this.currentWidth = innerWidth
-    }
-    if (this.currentHeight !== innerHeight) {
-      this.currentHeight = innerHeight
-    }
+    const { width, height } = getPageSize()
+    this.currentWidth = width
+    this.currentHeight = height
   }
 
   private setupFpsTracking(): void {
@@ -295,7 +289,7 @@ export class DocumentRenderer {
         sizeChanged = true
       }
 
-      this.frameRender(sizeChanged)
+      this.frameRender(sizeChanged, rafTime)
 
       if (this.tuning.endFrame(performance.now(), this.basePixelRatio())) this.updatePixelRatio()
 
@@ -308,7 +302,11 @@ export class DocumentRenderer {
     animate()
   }
 
-  frameRender(sizeChanged: boolean): void {
+  /** Time of the animation frame being drawn: frames start their work at uneven times, but are shown at even ones. */
+  frameTime = 0
+
+  frameRender(sizeChanged: boolean, frameTime = performance.now()): void {
+    this.frameTime = frameTime
     this.preRender()
     this.stats?.markStart()
     const reportFrames = this.workerFrames && (this.config.statsVisible ?? 0) > 0

@@ -92,7 +92,7 @@ it('gives its memory away and not that of the next section', () => {
   const section = new TestSection(VERSION).set(3, 5, 7, 'stone').set(8, 8, 8, 'oak_fence').set(9, 9, 9, 'water')
   const [first, second] = [meshOf(section, CUBES), meshOf(section, CUBES)]
   const buffers = transferablesOf(first)
-  expect(buffers.length).toBe(7 + 7 + 1)
+  expect(buffers.length).toBe(7 + 8 + 1)
   structuredClone(first, { transfer: buffers })
   expect(first.positions.length).toBe(0)
   expect(meshSignature(meshOf(section, CUBES))).toBe(meshSignature(second))

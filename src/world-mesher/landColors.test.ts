@@ -52,6 +52,7 @@ const unpack = (cells: Uint32Array, at: number) => {
     skyLight: word0 >>> 28,
     top: (word1 & 0x1f_ff) - 4096,
     isWater: ((word1 >> 13) & 1) === 1,
+    hasSoil: ((word1 >> 14) & 1) === 1,
     height: word1 >>> 16,
     isNothing: word0 === 0 && word1 === 0
   }
@@ -105,6 +106,11 @@ describe('the colour of a block from far above', () => {
     // cut off below the leaves
     expect(paint(log, { top: 72, crown: { state: leaves, top: 78, low: 75 } }).color).toEqual(colorOfTexture('oak_log_top'))
     expect(paint(log).crown.isNothing).toBe(true)
+  })
+
+  it('knows below which blocks there is dirt', () => {
+    const names = ['grass_block', 'podzol', 'snow', 'dirt', 'sand', 'stone', 'terracotta', 'water', 'oak_leaves']
+    expect(names.filter(name => paint(stateOf(VERSION, name)).hasSoil)).toEqual(['grass_block', 'podzol', 'snow', 'dirt'])
   })
 
   it('knows places without any block, and heights below zero', () => {

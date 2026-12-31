@@ -439,6 +439,8 @@ pub struct Snapshot {
     /// Biomes of the section itself (the mesher does not blend them): 1 entry for all, 64 per 4³ blocks (x + z * 4 + y * 16)
     /// or 256 per block column (x + z * 16).
     pub biomes: Vec<u16>,
+    /// 18² block columns, x + z * 18: how far water goes on below the snapshot, see `water_below`. Empty when no surface needs it.
+    pub water_below: Vec<u8>,
     /// Bit per neighbour (see `neighbour_bit`) whose column is not loaded: its cells are air.
     pub missing_columns: u32,
     /// Bit per neighbour that is loaded but has no light yet, per channel. Its cells hold the default.
@@ -454,9 +456,14 @@ pub const fn neighbour_bit(dx: i32, dy: i32, dz: i32) -> u32 {
 
 pub(crate) const ALL_NEIGHBOURS: u32 = (1 << 27) - 1;
 
+/// Deeper water looks like this deep. With one section it is never necessary to look further than into the section below.
+const DEEPEST_WATER: usize = 16;
+/// What is left of that below a snapshot for water at the bottom of the section: that block and the one under it are in the snapshot.
+const WATER_BELOW: usize = DEEPEST_WATER - 2;
+
 /// Which sections see this cell in their 18³: the own one and those it touches.
 #[inline]
-fn neighbours_seeing_cell(x: usize, y: usize, z: usize) -> u32 {
+pub(crate) fn neighbours_seeing_cell(x: usize, y: usize, z: usize) -> u32 {
     let side = |v: usize| if v == 0 { -1 } else if v == 15 { 1 } else { 0 };
     let (sx, sy, sz) = (side(x), side(y), side(z));
     let mut mask = 0;
@@ -709,6 +716,7 @@ impl ColumnStore {
             states: vec![0; SNAPSHOT_VOLUME],
             light: vec![no_sky << 4; SNAPSHOT_VOLUME],
             biomes: center.data.biomes.to_vec(),
+            water_below: Vec::new(),
             missing_columns: 0,
             missing_block_light: 0,
             missing_sky_light: 0,
@@ -739,6 +747,33 @@ impl ColumnStore {
             }
         }
         Some(snapshot)
+    }
+
+    /// Blocks of water below a section, in one block column and without the layer that its snapshot has. 0 when the section and that layer
+    /// are not in the same water.
+    pub(crate) fn water_below(&self, x: i32, sy: i32, z: i32, is_water: impl Fn(u16) -> bool) -> u8 {
+        let blocks = |sy| self.blocks((x.div_euclid(16), sy, z.div_euclid(16)));
+        let (Some(own), Some(below)) = (blocks(sy), blocks(sy - 1)) else { return 0 };
+        let water_at = |blocks: &Blocks, y: usize| is_water(blocks.get(local(x) + local(z) * 16 + y * 256));
+        if !water_at(own, 0) || !water_at(below, 15) {
+            return 0;
+        }
+        (0..WATER_BELOW).take_while(|down| water_at(below, 14 - down)).count() as u8
+    }
+
+    /// For the depth of the water in a snapshot, when its section has a surface that is not `DEEPEST_WATER` above the bottom of the snapshot.
+    pub(crate) fn add_water_below(&self, snapshot: &mut Snapshot, is_water: impl Fn(u16) -> bool + Copy) {
+        const LAYER: usize = SNAPSHOT_SIZE * SNAPSHOT_SIZE;
+        let water_at = |cell: usize| is_water(snapshot.states[cell]);
+        if !(0..LAYER).any(|cell| water_at(cell) && water_at(cell + LAYER)) {
+            return;
+        }
+        if !(LAYER..LAYER * (WATER_BELOW + 1)).any(|cell| water_at(cell) && !water_at(cell + LAYER)) {
+            return;
+        }
+        let (sx, sy, sz) = snapshot.key;
+        let column = |index: usize| (sx * 16 - 1 + (index % SNAPSHOT_SIZE) as i32, sz * 16 - 1 + (index / SNAPSHOT_SIZE) as i32);
+        snapshot.water_below = (0..LAYER).map(column).map(|(x, z)| self.water_below(x, sy, z, is_water)).collect();
     }
 
     /// World y of the highest block of every block column that `is_drawn`, x + z * 16. `NO_BLOCK` where there is none.

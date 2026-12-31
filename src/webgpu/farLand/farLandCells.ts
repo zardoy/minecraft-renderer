@@ -5,7 +5,7 @@
  * A chunk comes from the source as 16x16 cells and then their 16x16 crowns, two words each, at `(x + z * 16) * 2`:
  *
  *   word 0: r | g << 8 | b << 16 | light << 24   (colour as displayed, already tinted; light: block low half, sky high half)
- *   word 1: (top + 4096) | flags << 13           (top: y of the highest block + 1; flag bit 0: water)
+ *   word 1: (top + 4096) | flags << 13           (top: y of the highest block + 1; flag bit 0: water, bit 1: there is soil below the block)
  *
  * Both words 0: there is no block in this column (void), or no crown. The upper half of word 1 is how far something is below the top: of a
  * crown its lower side; of a cell the lowest part, which only coarse ones have (0 from the source): next to a finer level a wall has to
@@ -24,15 +24,27 @@ export const COLUMN_WORDS = LAYER_WORDS * 2
 export const TOP_BIAS = 4096
 export const TOP_MASK = 0x1f_ff
 export const WATER_BIT = 13
+export const SOIL_BIT = 14
 export const DROP_SHIFT = 16
 
 export const cellTop = (word1: number): number => (word1 & TOP_MASK) - TOP_BIAS
 const isWater = (word1: number): boolean => ((word1 >>> WATER_BIT) & 1) === 1
+const hasSoil = (word1: number): boolean => ((word1 >>> SOIL_BIT) & 1) === 1
 const cellLow = (word1: number): number => cellTop(word1) - (word1 >>> DROP_SHIFT)
 
-export function packCell(r: number, g: number, b: number, blockLight: number, skyLight: number, top: number, water = false, low = top): [number, number] {
+export function packCell(
+  r: number,
+  g: number,
+  b: number,
+  blockLight: number,
+  skyLight: number,
+  top: number,
+  water = false,
+  low = top,
+  soil = false
+): [number, number] {
   const word0 = (r | (g << 8) | (b << 16) | (blockLight << 24) | (skyLight << 28)) >>> 0
-  const word1 = ((top + TOP_BIAS) | (water ? 1 << WATER_BIT : 0) | ((top - low) << DROP_SHIFT)) >>> 0
+  const word1 = ((top + TOP_BIAS) | (water ? 1 << WATER_BIT : 0) | (soil ? 1 << SOIL_BIT : 0) | ((top - low) << DROP_SHIFT)) >>> 0
   return [word0, word1]
 }
 
@@ -66,6 +78,7 @@ export function halveCells(source: Uint32Array, side: number, out: Uint32Array):
       let blockLight = 0
       let skyLight = 0
       let top = 0
+      let soils = 0
       let n = 0
       for (const at of parts) {
         const word1 = source[at + 1]!
@@ -77,10 +90,11 @@ export function halveCells(source: Uint32Array, side: number, out: Uint32Array):
         blockLight += (word0 >>> 24) & 0xf
         skyLight += word0 >>> 28
         top += cellTop(word1)
+        if (hasSoil(word1)) soils++
         n++
       }
       const mean = (sum: number) => Math.round(sum / n)
-      const cell = packCell(mean(r), mean(g), mean(b), mean(blockLight), mean(skyLight), mean(top), water, low)
+      const cell = packCell(mean(r), mean(g), mean(b), mean(blockLight), mean(skyLight), mean(top), water, low, soils * 2 >= n)
       out[target] = cell[0]
       out[target + 1] = cell[1]
     }

@@ -18,6 +18,11 @@ export type MeshSnapshot = {
   light: Uint8Array
   /** Of the section itself: 1 entry for all, 64 per 4³ blocks (x + z * 4 + y * 16) or, before 1.15, 256 per block column (x + z * 16). */
   biomes: Uint16Array
+  /**
+   * 18² block columns (x + z * 18): how many blocks the water at the bottom of the section and of the snapshot goes on below them. Empty
+   * when the section has no surface that is near enough.
+   */
+  waterBelow: Uint8Array
   /** Bit per neighbour section whose column is not loaded, see `neighbourBit`. */
   missingColumns: number
 }
@@ -27,11 +32,23 @@ export const neighbourBit = (dx: number, dy: number, dz: number) => 1 << ((dx + 
 
 export type Offset = readonly [x: number, y: number, z: number]
 
+const LAYER = SNAPSHOT_SIZE * SNAPSHOT_SIZE
+
 /** Distance of two cells in the arrays of a snapshot. */
 export const step = ([x, y, z]: Offset) => x + (z + y * SNAPSHOT_SIZE) * SNAPSHOT_SIZE
 
 /** Cell of a block of the section, coordinates -1..16. */
 export const cellAt = (x: number, y: number, z: number) => step([x + 1, y + 1, z + 1])
+
+/** Deeper water looks like this deep. The same as `DEEPEST_WATER` in Rust. */
+const DEEPEST_WATER = 16
+
+/** Blocks of water from this cell down, with it. */
+export const waterDepthAt = (cell: number, { waterBelow }: Pick<MeshSnapshot, 'waterBelow'>, isWater: (cell: number) => boolean): number => {
+  let depth = 0
+  for (; cell >= 0 && isWater(cell); cell -= LAYER) if (++depth === DEEPEST_WATER) return depth
+  return cell < 0 ? Math.min(depth + (waterBelow[cell + LAYER] ?? 0), DEEPEST_WATER) : depth
+}
 
 export const biomeAt = ({ biomes }: Pick<MeshSnapshot, 'biomes'>, x: number, y: number, z: number): number => {
   if (biomes.length === 1) return biomes[0]!

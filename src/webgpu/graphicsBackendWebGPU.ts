@@ -161,7 +161,7 @@ class WebGPUBackend implements GraphicsBackend {
     // entity movement and damage tints run on the global tween group (the WebGL backend updates it the same way)
     tween.update()
     if (menu) menu.render(now)
-    else this.worldRenderer!.render()
+    else this.worldRenderer!.render(undefined, now)
     this.stats?.markEnd()
     // a changed pixel ratio is picked up by the next frame
     this.tuning.endFrame(performance.now(), this.tuning.basePixelRatio(this.devicePixelRatio))
@@ -254,12 +254,10 @@ class WebGPUBackend implements GraphicsBackend {
       initialCapacityFaces: estimateFaces(viewDistance)
     })
     if (isWeakMobileGpu(typeof document === 'undefined' ? detectGpuRendererInWorker() : detectGpuRenderer())) this.tuning.startBelowFullResolution()
-    const { gpuTimer, renderer } = this.documentRenderer
-    const { onDeviceLost } = renderer
-    renderer.onDeviceLost = info => {
-      onDeviceLost.call(renderer, info)
-      options.rendererState.graphicsLost = info.message || 'unknown reason'
-    }
+    const { gpuTimer } = this.documentRenderer
+    this.documentRenderer.onLost(reason => {
+      options.rendererState.graphicsLost = reason
+    })
     this.tuning.gpuMs = () => gpuTimer.frameMs()
     this.applySize()
     this.host.onResize = () => {

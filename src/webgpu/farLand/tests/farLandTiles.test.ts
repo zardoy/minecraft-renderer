@@ -13,7 +13,8 @@ import {
   TILES_PER_LEVEL,
   TOTAL_CELLS,
   TOTAL_CROWNS,
-  VOID_WALL
+  VOID_WALL,
+  fineDistance
 } from '../farLandTiles'
 
 /** Every chunk has its own height, so a cell tells which chunk it belongs to. */
@@ -113,6 +114,36 @@ describe('FarLandTiles', () => {
     expect([0, 10, 14, 20, 28, 36, 60].map(levelAt)).toEqual([0, 0, 0, 1, 1, 2, 2])
   })
 
+  it('is as fine as the picture can show: far fewer tiles on a small screen, the same chunks', () => {
+    const { tiles, list, drawnChunks } = setup()
+    tiles.moveTo(8, 8, 512)
+    for (let cz = -36; cz < 36; cz++) for (let cx = -36; cx < 36; cx++) tiles.addColumn(cx, cz, column(cx, cz))
+    tiles.select()
+    const [all, chunks] = [list().length, drawnChunks()]
+    expect(tiles.moveTo(8, 8, 512, 64)).toBe(true)
+    tiles.select()
+    expect(list().length).toBeLessThan(all / 3)
+    expect([...drawnChunks().values()].every(times => times === 1)).toBe(true)
+    // whole coarse tiles stick out over the edge a bit more
+    for (const chunk of chunks.keys()) expect(drawnChunks().has(chunk)).toBe(true)
+    for (const { tx, tz, level } of list()) {
+      const size = 16 << level
+      const distance = Math.hypot(tx * size + size / 2 - 8, tz * size + size / 2 - 8)
+      const corner = size * Math.SQRT1_2
+      // never coarser than it has to be, and at most the rest of the coarser tile finer
+      if (level > 0) expect(distance + corner).toBeGreaterThan(64 << (level - 1))
+      if (level < 2) expect(distance).toBeLessThan((64 << level) + 3 * corner)
+    }
+    expect(tiles.moveTo(8, 8, 512, 64)).toBe(false)
+  })
+
+  it('takes the picture for how fine that is', () => {
+    expect(fineDistance(1080, 75)).toBeGreaterThan(fineDistance(786, 75))
+    expect(fineDistance(786, 30)).toBeGreaterThan(fineDistance(786, 75))
+    // never blocks of four next to the player
+    expect(fineDistance(100, 110)).toBe(48)
+  })
+
   it('never picks more tiles than there is room for', () => {
     const { tiles, load } = setup()
     let most = 0
@@ -189,6 +220,36 @@ describe('FarLandTiles', () => {
     tiles.moveTo(50_000, 8, 200)
     tiles.moveTo(8, 8, 200)
     expect([...tiles.takeWanted(3)]).toEqual(first)
+  })
+
+  it('asks for finer land next to the camera also while nothing else is asked for', () => {
+    const { tiles } = setup()
+    const add = (chunks: Int32Array) => {
+      for (let i = 0; i < chunks.length; i += 2) tiles.addColumn(chunks[i]!, chunks[i + 1]!, column(chunks[i]!, chunks[i + 1]!))
+    }
+    tiles.moveTo(8, 8, MAX_REACH)
+    // a new world: nothing is coarse, the real chunks come first
+    expect(tiles.takeCoarse(8)).toHaveLength(0)
+    add(tiles.takeWanted(100_000))
+    expect(tiles.takeCoarse(8)).toHaveLength(0)
+
+    // 30 chunks on there is only coarse land
+    tiles.moveTo(8 + 30 * 16, 8, MAX_REACH)
+    tiles.setCovered(30, 0, true)
+    const first = tiles.takeCoarse(8)
+    expect(first).toHaveLength(16)
+    for (let i = 0; i < 16; i += 2) expect(Math.hypot(first[i]! - 30, first[i + 1]!)).toBeLessThan(2)
+    expect([...first].join(' ')).not.toContain('30 0 ')
+    // the next ones, not the same again
+    const second = tiles.takeCoarse(8)
+    expect(Math.hypot(second[0]! - 30, second[1]!)).toBeGreaterThan(1)
+    add(first)
+    tiles.select()
+    const levelAt = (cx: number) =>
+      tiles.records
+        .subarray(0, tiles.count * TILE_RECORD)
+        .findIndex((value, at) => at % TILE_RECORD === 0 && value === cx && tiles.records[at + 1] === 0 && tiles.records[at + 2] === 0)
+    expect(levelAt(31)).toBeGreaterThanOrEqual(0)
   })
 
   it('knows up to where the land is complete', () => {

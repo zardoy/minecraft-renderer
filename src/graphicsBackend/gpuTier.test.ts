@@ -36,8 +36,22 @@ describe('isWeakMobileGpu', () => {
 })
 
 describe('weakGpuDefaults', () => {
-  it('turns shadows and color grading off, uses one mesher worker and caps at 60 FPS only for weak GPUs', () => {
-    expect(weakGpuDefaults(true)).toEqual({ sunShadows: 'off', colorGrading: 'off', rendererWorldPerformance: 'low-energy', frameLimit: 60 })
-    expect(weakGpuDefaults(false)).toEqual({ sunShadows: 'normal', colorGrading: 'warm', rendererWorldPerformance: 'normal', frameLimit: false })
+  it('turns shadows, water effects, far land and color grading off, uses one mesher worker and caps at 60 FPS only for weak GPUs', () => {
+    expect(weakGpuDefaults(true)).toEqual({
+      sunShadows: 'off',
+      waterEffects: false,
+      farLandDistance: 0,
+      colorGrading: 'off',
+      rendererWorldPerformance: 'low-energy',
+      frameLimit: 60
+    })
+    expect(weakGpuDefaults(false)).toEqual({
+      sunShadows: 'normal',
+      waterEffects: true,
+      farLandDistance: 32,
+      colorGrading: 'warm',
+      rendererWorldPerformance: 'normal',
+      frameLimit: false
+    })
   })
 })

@@ -20,12 +20,15 @@ export type EntityLightSampler = {
   /** Changes when the light around this block does. */
   getLightRevision: (x: number, y: number, z: number) => number
   lightingEnabled: () => boolean
+  /** What somebody holds and shines, 0 to 1 (`heldLightAt`). */
+  getHeldLight?: (x: number, y: number, z: number) => number
 }
 
 const BASE_COLOR_KEY = 'entityLightBaseColor'
 const LAST_APPLIED_COLOR_KEY = 'entityLightLastAppliedColor'
 const COLOR_EPSILON = 1e-4
 const LIVING_EYE_HEIGHT_RATIO = 0.85
+const HELD_LIGHT_STEPS = 60
 
 type ColorBearingMaterial = THREE.Material & { color: THREE.Color }
 
@@ -46,6 +49,8 @@ type TrackedRoot = {
   lastLightmapParams?: BlockLightmapParams
   lastLightingEnabled?: boolean
   lastBrightness?: number
+  /** In steps too small to see, so that a light that hardly moves changes nothing. */
+  heldLight: number
 }
 
 export function resolveEntityEyeHeight(meta: EntityLightMeta = {}): number {
@@ -159,7 +164,8 @@ export class EntityLightController {
       override: resolveEntityLightOverride(meta.name),
       materials: [],
       materialsDirty: true,
-      flashing: false
+      flashing: false,
+      heldLight: 0
     }
     this.roots.set(root, tracked)
     if (shared) this.discoverMaterials(root, tracked, shared)
@@ -221,7 +227,9 @@ export class EntityLightController {
     }
 
     const lightingEnabled = this.sampler.lightingEnabled()
-    const probe = entityProbeBlock(worldPos, resolveEntityEyeHeight(tracked.meta))
+    const eyeHeight = resolveEntityEyeHeight(tracked.meta)
+    const probe = entityProbeBlock(worldPos, eyeHeight)
+    const heldLight = Math.round((this.sampler.getHeldLight?.(worldPos.x, worldPos.y + eyeHeight, worldPos.z) ?? 0) * HELD_LIGHT_STEPS) / HELD_LIGHT_STEPS
     const lightRevision = this.sampler.getLightRevision(probe.x, probe.y, probe.z)
     const skyLevel = this.skyLevel
     const lightmapParams = this.lightmapParams
@@ -232,6 +240,7 @@ export class EntityLightController {
       tracked.lastProbe.y === probe.y &&
       tracked.lastProbe.z === probe.z &&
       tracked.lastLightRevision === lightRevision &&
+      tracked.heldLight === heldLight &&
       tracked.lastSkyLevel === skyLevel &&
       tracked.lastLightingEnabled === lightingEnabled &&
       lightmapParamsEqual(tracked.lastLightmapParams, lightmapParams)
@@ -239,6 +248,7 @@ export class EntityLightController {
     if (unchanged && !materialsWereDirty) return
 
     tracked.lastProbe = probe
+    tracked.heldLight = heldLight
     tracked.lastLightRevision = lightRevision
     tracked.lastSkyLevel = skyLevel
     tracked.lastLightmapParams = lightmapParams
@@ -281,8 +291,8 @@ export class EntityLightController {
     if (!lightingEnabled || tracked.override === 'fullbright') return 1
     const light = this.sampler.getLight(probe.x, probe.y, probe.z)
     // not known yet: it stays as bright as it is, a new entity starts as bright as outside
-    if (light === undefined) return tracked.lastBrightness ?? blockEntityBrightness(0, 1, this.skyLevel, this.lightmapParams)
-    return blockEntityBrightness(brightened(light & 15) / 15, brightened(light >> 4) / 15, this.skyLevel, this.lightmapParams)
+    if (light === undefined) return tracked.lastBrightness ?? blockEntityBrightness(tracked.heldLight, 1, this.skyLevel, this.lightmapParams)
+    return blockEntityBrightness(Math.max(brightened(light & 15) / 15, tracked.heldLight), brightened(light >> 4) / 15, this.skyLevel, this.lightmapParams)
   }
 
   private discoverMaterials(root: THREE.Object3D, tracked: TrackedRoot, sharedMaterials?: Set<THREE.Material>) {

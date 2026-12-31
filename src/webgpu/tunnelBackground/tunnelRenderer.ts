@@ -86,6 +86,7 @@ export class Renderer {
   readonly stats: DrawStats = { slabs: 0, faces: 0 }
   /** GPU time of the last measured frame in ms, NaN where the browser does not tell. */
   gpuMs = NaN
+  private disposed = false
   private readonly device: GPUDevice
   private readonly canvas: HTMLCanvasElement | OffscreenCanvas
   private readonly context: GPUCanvasContext
@@ -155,12 +156,17 @@ export class Renderer {
     const adapter = await navigator.gpu?.requestAdapter({ powerPreference: options.powerPreference ?? 'high-performance' })
     if (!adapter) throw new Error('This browser has no WebGPU')
     const device = await adapter.requestDevice({ requiredFeatures: adapter.features.has('timestamp-query') ? ['timestamp-query'] : [] })
-    void device.lost.then(info => info.reason !== 'destroyed' && options.onLost?.(info.message))
+    let renderer: Renderer | undefined
+    let failed = false
+    // not by the reason: Safari says "destroyed" after a crash of its graphics process too
+    void device.lost.then(info => !failed && !renderer?.disposed && options.onLost?.(info.message || info.reason))
     device.onuncapturederror = e => console.error(e.error.message)
     try {
       const [blocks, pipeline] = await Promise.all([loadBlocks(device, options.blocks), createPipeline(device)])
-      return new Renderer(device, canvas, blocks, pipeline, options)
+      renderer = new Renderer(device, canvas, blocks, pipeline, options)
+      return renderer
     } catch (error) {
+      failed = true
       device.destroy()
       throw error
     }
@@ -168,6 +174,7 @@ export class Renderer {
 
   /** Frees everything on the GPU. */
   dispose(): void {
+    this.disposed = true
     this.context.unconfigure()
     this.device.destroy()
   }

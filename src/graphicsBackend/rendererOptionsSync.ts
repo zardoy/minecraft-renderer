@@ -173,6 +173,8 @@ export function applyRendererOptions(appViewer: AppViewer, o: RendererStorageOpt
   cfg.starfield = o.starfieldRendering
   cfg.clouds = o.cloudsRendering
   cfg.wavingGrass = o.wavingGrass
+  cfg.waterEffects = o.waterEffects
+  cfg.heldLight = o.heldLight
   cfg.sunShadows = o.sunShadows
   cfg.sunShadowsDistance = o.sunShadowsDistance
   cfg.antialiasing = o.antialiasing

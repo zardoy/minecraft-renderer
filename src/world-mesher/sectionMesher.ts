@@ -14,7 +14,7 @@ import type { MeshSetup } from './messages'
 import { isCovered, oppositeSide } from './occlusionShapes'
 import { QuadBuffer, QuadOrder } from './quadBuffer'
 import { SIDES } from './sides'
-import { biomeAt, cellAt, type MeshSnapshot, neighbourBit, SNAPSHOT_SIZE, step } from './snapshot'
+import { biomeAt, cellAt, type MeshSnapshot, neighbourBit, SNAPSHOT_SIZE, step, waterDepthAt } from './snapshot'
 
 type Wasm = Pick<typeof import('../wasm-mesher/runtime-build/wasm_mesher.js'), 'WasmMesher'>
 
@@ -83,7 +83,7 @@ export class SectionMesher {
       ...(this.cubes.count > 0
         ? { shaderCubes: { words: this.cubes.take(), count: this.cubes.count, formatVersion: SHADER_CUBES_FORMAT_VERSION } }
         : undefined),
-      ...(blended && { blend: blended })
+      ...(blended && { blend: { ...blended, ...(this.water.count > 0 && { waterDepths: this.water.depths.slice(0, this.water.count * 4) }) } })
     }
   }
 
@@ -212,7 +212,9 @@ export class SectionMesher {
   }
 
   private liquidSurroundings(): LiquidSurroundings {
-    const { missingColumns } = this.snapshot
+    const { snapshot } = this
+    const { missingColumns } = snapshot
+    const depths: number[] = []
     const outside = (value: number) => (value < 0 ? -1 : value > 15 ? 1 : 0)
     return {
       factsAt: cell => this.factsAt(cell),
@@ -221,6 +223,7 @@ export class SectionMesher {
         const [x, y, z] = cellPosition(cell)
         return (missingColumns & neighbourBit(outside(x), outside(y), outside(z))) === 0
       },
+      waterDepth: cell => (depths[cell] ??= waterDepthAt(cell, snapshot, at => this.factsAt(at).liquid === 'water')),
       blockLight: cell => this.blockLight(cell),
       skyLight: cell => this.skyLight(cell),
       smoothLighting: this.config.smoothLighting

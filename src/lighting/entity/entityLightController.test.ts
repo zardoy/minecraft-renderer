@@ -202,6 +202,33 @@ describe('EntityLightController', () => {
     expect(material.color.r).toBeCloseTo(blockEntityBrightness(0, brightest, 1), 5)
   })
 
+  it('is lit by what somebody holds near it, while it is the brighter light', () => {
+    let held = 0
+    const asked: number[][] = []
+    const getHeldLight = (...place: [number, number, number]) => {
+      asked.push(place)
+      return held
+    }
+    const { controller, setSkyLevel } = makeController(() => DARK, { getHeldLight })
+    const root = new THREE.Group()
+    const material = new THREE.MeshBasicMaterial({ color: 0xff_ff_ff })
+    root.add(new THREE.Mesh(new THREE.BoxGeometry(), material))
+    controller.register(root, { eyeHeight: 1.6 })
+    const brightnessWith = (light: number) => {
+      held = light
+      controller.update(root, { x: 1.5, y: 64, z: 2.5 })
+      return material.color.r
+    }
+    expect(brightnessWith(0)).toBeCloseTo(inTheDark)
+    expect(asked[0]).toEqual([1.5, 65.6, 2.5])
+    expect(brightnessWith(0.8)).toBeCloseTo(blockEntityBrightness(0.8, 0, 1))
+    // the time of day changes, the light stays there
+    setSkyLevel(nightSky)
+    expect(material.color.r).toBeCloseTo(blockEntityBrightness(0.8, 0, 1))
+    expect(brightnessWith(1 / 15)).toBeCloseTo(inTheDark)
+    expect(brightnessWith(0)).toBeCloseTo(inTheDark)
+  })
+
   it('stays as it is where the light is not known yet, and starts as bright as outside', () => {
     let light: number | undefined
     const { controller, lightChanged } = makeController(() => light)

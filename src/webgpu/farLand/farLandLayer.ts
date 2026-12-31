@@ -10,7 +10,7 @@
 import type { WorldRendererWebGPU } from '../worldRendererWebGPU'
 import type { FarLandGPU } from './farLandGPU'
 import type { FogDirections } from '../shaders/fogNode'
-import { MAX_REACH } from './farLandTiles'
+import { fineDistance, MAX_REACH } from './farLandTiles'
 import { LAND_DIRECTIONS, leastAround } from './landDirections'
 
 export interface FarLandSource {
@@ -21,6 +21,8 @@ export interface FarLandSource {
   request(chunks: Int32Array): void
   /** So much is still on its way that asking for more would only make a long queue, in which the nearest land is not the first any more. */
   isBusy?(): boolean
+  /** Not even the few chunks next to the player that are too coarse there. */
+  isFull?(): boolean
 }
 
 type FarLandWorld = Pick<
@@ -38,6 +40,8 @@ type FarLandWorld = Pick<
 
 /** Asked for per frame: about 0.3 ms to pack and upload, and all 13,000 chunks are there after 3-4 s. */
 const COLUMNS_PER_FRAME = 64
+/** The same while the source is busy, only for land next to the player. */
+const COARSE_PER_FRAME = 8
 /** While land is arriving the tiles are picked again at most this often. */
 const ARRIVAL_PICK_MS = 100
 /** Time constants of the fog moving out and in. */
@@ -45,6 +49,7 @@ const FOG_OUT_SECONDS = 1.5
 const FOG_IN_SECONDS = 0.4
 
 export class FarLandLayer {
+  private wallColors: { dirt: number[]; stone: number[] } | undefined
   private source: FarLandSource | undefined
   private gpu: FarLandGPU | undefined
   /** Real chunks ("x,z" in blocks) that have all their sections on the screen, but some may still fade in. */
@@ -68,6 +73,17 @@ export class FarLandLayer {
   setSource(source: FarLandSource | undefined): void {
     this.source = source
     this.clear()
+  }
+
+  /** What is below grass, 0 to 255: the colours of these blocks in the resource pack. */
+  setWallColors(colors: { dirt: number[]; stone: number[] }): void {
+    this.wallColors = colors
+    this.paintWalls()
+  }
+
+  private paintWalls(): void {
+    if (!this.gpu || !this.wallColors) return
+    for (const name of ['dirt', 'stone'] as const) this.gpu.uniforms[name].value.fromArray(this.wallColors[name].map(value => value / 255))
   }
 
   /** The cells of a chunk (format: `farLandCells.ts`), the first time or because it changed. The array is not kept. */
@@ -120,6 +136,7 @@ export class FarLandLayer {
     const reach = this.source && config.cardinalLight !== 'nether' ? Math.min(config.farLandDistance * 16, MAX_REACH) : 0
     if (reach > 0 !== !!this.gpu) {
       this.gpu = documentRenderer.setFarLand(reach > 0)
+      this.paintWalls()
       this.fogReach.fill(0)
       this.urgent = true
       for (const key of this.shown) this.cover(key, true)
@@ -138,10 +155,10 @@ export class FarLandLayer {
     const { tiles, uniforms } = this.gpu
     uniforms.worldMinY.value = this.world.worldMinYRender
     const { version } = tiles
-    if (tiles.moveTo(camera.x, camera.z, reach)) this.urgent = true
-    if (this.source && !this.source.isBusy?.()) {
-      const wanted = tiles.takeWanted(COLUMNS_PER_FRAME)
-      if (wanted.length > 0) this.source.request(wanted)
+    if (tiles.moveTo(camera.x, camera.z, reach, fineDistance(documentRenderer.visibleHeight, config.fov))) this.urgent = true
+    if (this.source) {
+      const wanted = this.source.isBusy?.() ? !this.source.isFull?.() && tiles.takeCoarse(COARSE_PER_FRAME) : tiles.takeWanted(COLUMNS_PER_FRAME)
+      if (wanted && wanted.length > 0) this.source.request(wanted)
     }
     if (tiles.outdated && (this.urgent || now - this.lastPick >= ARRIVAL_PICK_MS)) tiles.select()
     if (tiles.version !== version) {

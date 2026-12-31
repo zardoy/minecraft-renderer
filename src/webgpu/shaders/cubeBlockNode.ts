@@ -41,7 +41,8 @@ import {
   clamp,
   length,
   pow,
-  smoothstep
+  smoothstep,
+  step
 } from 'three/tsl'
 
 import { WORD0, WORD1, WORD2, WORD3 } from '../../mesher-shared/shaderCubeFormat'
@@ -49,7 +50,7 @@ import { FACE_BASE, FACE_DU, FACE_DV, FACE_NORMAL } from './faceTables'
 import { faceUvTsl } from './faceUvTsl'
 import { storageTyped, ivec2n, node } from './tslCompat'
 import { createFogDirections, fogDistanceTsl } from './fogNode'
-import { colorGrade, cubeSkyLight, emissionAlpha, facingSun, leafSway, shadowCoord } from './blockEffectsNode'
+import { colorGrade, cubeSkyLight, emissionAlpha, facingSun, leafSway, shadowCoord, withHeldLight } from './blockEffectsNode'
 import type { BlockEffectsGPU } from '../blockEffectsGPU'
 import { DRAW_CHUNK_QUADS, VISIBLE_SENTINEL, listPlace } from '../cullCompute'
 import type { SectionFadeGPU } from '../sectionFadeGPU'
@@ -158,8 +159,7 @@ export function createCubeBlockNodeMaterial(
   const tilesPerRow = Math.max(1, Math.round((res.atlas.image as { width: number }).width / 16))
   const fx = opts.casterMatrix ? undefined : opts.effects
   const casterMatrix = opts.casterMatrix && node(uniform(opts.casterMatrix))
-  // textures with holes have no smaller versions
-  const mipmaps = fx?.switches.mipmaps && !opts.cutout ? fx.mipmaps : undefined
+  const mipmaps = fx?.switches.mipmaps ? fx.mipmaps : undefined
   const shadows = !!fx && fx.switches.sunShadows !== 'off' && !!fx.shadowMap
 
   const faceWordsBuf = storageTyped(res.faceWords, 'uvec4', res.faceWords.count).toReadOnly()
@@ -222,7 +222,7 @@ export function createCubeBlockNodeMaterial(
     // --- word1: per-corner sky (high nibble) + block (low nibble) light ---
     const lightRaw = w1.shiftRight(viU.mul(uint(WORD1.LIGHT_BITS_PER_CORNER))).bitAnd(uint(0xff))
     vSkyLight.assign(float(lightRaw.shiftRight(uint(4)).bitAnd(uint(0xf))).div(15))
-    vBlockLight.assign(float(lightRaw.bitAnd(uint(0xf))).div(15))
+    const blockLight = float(lightRaw.bitAnd(uint(0xf))).div(15)
 
     // --- word2: texture index ---
     const texIndex = int(w2.bitAnd(uint((1 << WORD2.TEX_INDEX_BITS) - 1))).toVar()
@@ -267,6 +267,7 @@ export function createCubeBlockNodeMaterial(
     // leaves have holes in their texture, so they are all in this pass
     if (opts.cutout && fx?.switches.wavingFoliage) sectionPos.addAssign(leafSway(texIndex, sectionPos, fx))
     const relativePos = sectionPos.add(u.originDelta).sub(u.cameraOriginFrac).toVar()
+    vBlockLight.assign(withHeldLight(blockLight, relativePos, fx))
     if (fx && vShadowCoord && vShadowFacing) {
       const normal = selectVec3(FACE_NORMAL, faceIdI).toVar()
       vShadowCoord.assign(shadowCoord(sectionPos, normal, fx.uniforms))
@@ -296,11 +297,17 @@ export function createCubeBlockNodeMaterial(
     let sharpColor: any = baseColor
     if (fx && mipmaps) {
       const level = mipmapLevel(vUv.mul(16), fx.uniforms.mipmapLevels)
-      if (fx.switches.blockEmission) sharpColor = texture(res.atlas).load(texel).toVar()
+      const needsSharp = fx.switches.blockEmission || opts.cutout
+      if (needsSharp) sharpColor = texture(res.atlas).load(texel).toVar()
       If(level.greaterThan(int(0)), () => {
-        baseColor.assign(loadMipmap(mipmaps, texel, level))
+        const small = loadMipmap(mipmaps, texel, level).toVar()
+        if (opts.cutout) {
+          // the side overlay of grass blocks has no smaller versions
+          small.assign(select(small.a.equal(0), sharpColor, vec4(small.rgb, step(1.5 / 255, small.a))))
+        }
+        baseColor.assign(small)
       }).Else(() => {
-        baseColor.assign(fx.switches.blockEmission ? sharpColor : texture(res.atlas).load(texel))
+        baseColor.assign(needsSharp ? sharpColor : texture(res.atlas).load(texel))
       })
     }
 

@@ -135,6 +135,10 @@ export class WorldSnapshot {
   free(): void;
   [Symbol.dispose](): void;
   readonly groupSize: number;
+  /**
+   * 18² entries or none, see `Snapshot::water_below`.
+   */
+  readonly waterBelow: Uint8Array;
   readonly missingColumns: number;
   /**
    * Section coordinates (blocks / 16).
@@ -213,6 +217,7 @@ export interface InitOutput {
   readonly worldsnapshot_sx: (a: number) => number;
   readonly worldsnapshot_sy: (a: number) => number;
   readonly worldsnapshot_sz: (a: number) => number;
+  readonly worldsnapshot_waterBelow: (a: number) => [number, number];
   readonly __wbindgen_externrefs: WebAssembly.Table;
   readonly __wbindgen_malloc: (a: number, b: number) => number;
   readonly __externref_table_dealloc: (a: number) => void;

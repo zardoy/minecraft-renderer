@@ -11,10 +11,12 @@
  * - light: 6 bits sky, 6 bits block, in 1/60: smooth light averages four levels of 1/15, which this
  *   holds exactly.
  * - colour: tint x side shading x AO, 8 bits over 0..1.25 (the high-contrast theme goes above 1).
- * - uv: 16 bits in 1/32768, exact for texel corners of power-of-two atlases.
+ * - uv: 16 bits in 1/32768, exact for texel corners of power-of-two atlases. The surface of water has its depth there and only one bit
+ *   for each axis, its texture is always the whole tile: see `packWaterCorner`.
  */
 
 import { float, uint, vec2, vec3 } from 'three/tsl'
+import { WATER_DEPTH_SCALE } from '../mesher-shared/shared'
 import type { LegacySectionGeometry } from './globalLegacyBufferGPU'
 
 export const VERTEX_WORDS = 4
@@ -70,6 +72,15 @@ export function unpackVertex(words: ArrayLike<number>, vertex: number): Unpacked
   }
 }
 
+/** What the fourth word is for a corner of the surface of water. `depth`: 1..255, `farU`, `farV`: at which end of the texture. */
+export const packWaterCorner = (depth: number, farU: boolean, farV: boolean): number => depth | (farU ? 1 << 8 : 0) | (farV ? 1 << 9 : 0)
+
+/** `tile`: place and size of the texture in the atlas. */
+export const unpackWaterCornerTsl = (word: any, tile: any) => ({
+  depth: float(word.bitAnd(uint(0xff))).div(WATER_DEPTH_SCALE),
+  uv: tile.xy.add(tile.zw.mul(vec2(float(word.shiftRight(uint(8)).bitAnd(uint(1))), float(word.shiftRight(uint(9)).bitAnd(uint(1))))))
+})
+
 /** Decodes a fetched uvec4 in a vertex shader. */
 export function unpackVertexTsl(words: any) {
   const position = (q: any) => float(q).div(POSITION_SCALE).sub(POSITION_RANGE)
@@ -87,6 +98,7 @@ export function unpackVertexTsl(words: any) {
     color: vec3(byte(0), byte(8), byte(16)),
     sky: float(light.bitAnd(uint(63))).div(LIGHT_SCALE),
     block: float(light.shiftRight(uint(6))).div(LIGHT_SCALE),
+    uvWord: words.w,
     uv: vec2(float(words.w.bitAnd(uint(0xff_ff))), float(words.w.shiftRight(uint(16)))).div(UV_SCALE)
   }
 }

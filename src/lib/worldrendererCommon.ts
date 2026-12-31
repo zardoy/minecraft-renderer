@@ -20,6 +20,7 @@ import type { WorldRendererConfig } from '../graphicsBackend/config'
 import type { PlayerStateReactive } from '../playerState/playerState'
 import type { WorldView, WorldViewWorker, LoadChunkData, WorldViewRequest } from '../worldView'
 import { getCameraCollisionSolidityTable, isStateIdSolidForCameraCollision } from '../three/cameraCollisionSolidity'
+import { THIRD_PERSON_DISTANCE } from '../three/thirdPersonCamera'
 import { resolveLightingMode, type LightingDebugInfo } from '../lighting/lightingDebugInfo'
 import { getBlockTraits } from '../mesher-shared/blockTraits'
 import { calculatedLightBlockReason, worldLightOptions } from '../world-mesher/lightOptions'
@@ -325,12 +326,28 @@ export abstract class WorldRendererCommon {
     return this.mesher.watched.getLight(x, y, z)
   }
 
-  /** Whether a block stops the third-person camera. A block that is not known yet does, or the camera would be inside of a hill for a moment. */
+  /**
+   * Every frame, in first person too: the blocks that can stop the third-person camera are known before the player changes the view or runs
+   * into the next section.
+   */
+  protected keepBlocksAroundCamera({ x, y, z }: { x: number; y: number; z: number }) {
+    const { minY, worldHeight } = this.worldSizeParams
+    // smaller than a section: its corners are in all sections it touches
+    const reach = THIRD_PERSON_DISTANCE + 1
+    for (const by of [Math.floor(y - reach), Math.floor(y + reach)]) {
+      if (by < minY || by >= minY + worldHeight) continue
+      for (const bx of [Math.floor(x - reach), Math.floor(x + reach)]) {
+        for (const bz of [Math.floor(z - reach), Math.floor(z + reach)]) this.mesher.watched.getBlockState(bx, by, bz)
+      }
+    }
+  }
+
+  /** Whether a block stops the third-person camera. One that is not known yet does not: the camera would jump into the player's head. */
   readonly isSolidForCamera = (x: number, y: number, z: number): boolean => {
     const { minY, worldHeight } = this.worldSizeParams
     if (y < minY || y >= minY + worldHeight || !this.loadedChunks[blockColumnKey(x, z)]) return false
     const state = this.mesher.watched.getBlockState(x, y, z)
-    return state === undefined || isStateIdSolidForCameraCollision(state, this.cameraSolidity)
+    return state !== undefined && isStateIdSolidForCameraCollision(state, this.cameraSolidity)
   }
 
   private async requestLoadedChunksReload() {

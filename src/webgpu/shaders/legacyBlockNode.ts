@@ -39,10 +39,11 @@ import {
 
 import { ivec2n, node, storageTyped } from './tslCompat'
 import { createFogDirections, fogDistanceTsl } from './fogNode'
-import { colorGrade, emissionAlpha, plantSway, quadSkyLight, shadowCoord } from './blockEffectsNode'
+import { colorGrade, emissionAlpha, plantSway, quadSkyLight, shadowCoord, withHeldLight } from './blockEffectsNode'
 import type { BlockEffectsGPU } from '../blockEffectsGPU'
-import { SECTION_INDEX_MASK, SECTION_INDEX_SHIFT, SWAY_LEVEL_SHIFT, type GlobalLegacyBufferGPU } from '../globalLegacyBufferGPU'
-import { unpackVertexTsl } from '../quadVertexFormat'
+import { SECTION_INDEX_MASK, SECTION_INDEX_SHIFT, SWAY_LEVEL_SHIFT, WATER_CORNER, type GlobalLegacyBufferGPU } from '../globalLegacyBufferGPU'
+import { unpackVertexTsl, unpackWaterCornerTsl } from '../quadVertexFormat'
+import { WATER_BRIGHTNESS, waterSurface, waveHeight } from './waterNode'
 import { SECTION_META_STRIDE } from '../globalBlockBufferGPU'
 import { DRAW_CHUNK_QUADS, VISIBLE_SENTINEL, listPlace } from '../cullCompute'
 import type { SectionFadeGPU } from '../sectionFadeGPU'
@@ -106,7 +107,11 @@ export function createLegacyBlockNodeMaterial(
   const casterMatrix = opts.casterMatrix && node(uniform(opts.casterMatrix))
   const shadows = !!fx && fx.switches.sunShadows !== 'off' && !!fx.shadowMap
   const vShadowCoord = shadows ? vec3(0).toVar('vShadowCoordQuad').toVarying() : undefined
-  const vRelativePos = shadows ? vec3(0).toVar('vRelativePosQuad').toVarying() : undefined
+  const { waterTile } = stream
+  const waterEffects = !!waterTile && !!fx?.switches.water
+  /** x: blocks of water below, y: 1 on its surface. */
+  const vWater = waterEffects ? vec2(0).toVar('vWaterQuad').toVarying() : undefined
+  const vRelativePos = shadows || waterEffects ? vec3(0).toVar('vRelativePosQuad').toVarying() : undefined
 
   const vFade = opts.fade && vec4(0).toVar('vFadeQuad').toVarying()
 
@@ -128,9 +133,16 @@ export function createLegacyBlockNodeMaterial(
     const s = int(sectionIndex).mul(int(SECTION_META_STRIDE)).toVar()
 
     vUv.assign(vertex.uv)
+    const mark = packed.shiftRight(uint(SWAY_LEVEL_SHIFT).add(corner.mul(uint(2)))).bitAnd(uint(3))
+    if (waterTile) {
+      const { u: left, v: top, su, sv } = waterTile
+      const isSurface = mark.greaterThanEqual(uint(WATER_CORNER.surface)).toVar()
+      const { depth, uv } = unpackWaterCornerTsl(vertex.uvWord, vec4(left, top, su, sv))
+      vUv.assign(select(isSurface, uv, vertex.uv))
+      vWater?.assign(select(isSurface, vec2(depth, 1), vec2(0)))
+    }
     vColor.assign(vertex.color)
     vSky.assign(vertex.sky)
-    vBlock.assign(vertex.block)
 
     // positions are relative to the section centre; the section record holds section indices
     const sectionBase = vec3(
@@ -150,14 +162,17 @@ export function createLegacyBlockNodeMaterial(
     )
     const sectionPos = sectionBase.add(vertex.position).add(vec3(8)).toVar()
     if (!opts.transparent && fx?.switches.wavingFoliage) {
-      const level = packed.shiftRight(uint(SWAY_LEVEL_SHIFT).add(corner.mul(uint(2)))).bitAnd(uint(3))
-      sectionPos.addAssign(plantSway(level, sectionPos, fx.uniforms))
+      sectionPos.addAssign(plantSway(mark, sectionPos, fx.uniforms))
+    }
+    if (fx && waterEffects) {
+      const moves = mark.equal(uint(WATER_CORNER.moves)).or(mark.equal(uint(WATER_CORNER.surface)))
+      const place = sectionPos.add(fx.uniforms.swayOriginMod).xz
+      sectionPos.y.addAssign(select(moves, waveHeight(place, fx.uniforms), float(0)))
     }
     const relativePos = sectionPos.add(u.originDelta).sub(u.cameraOriginFrac).toVar()
-    if (fx && vShadowCoord && vRelativePos) {
-      vShadowCoord.assign(shadowCoord(sectionPos, vec3(0), fx.uniforms))
-      vRelativePos.assign(relativePos)
-    }
+    vBlock.assign(withHeldLight(vertex.block, relativePos, fx))
+    vRelativePos?.assign(relativePos)
+    if (fx && vShadowCoord) vShadowCoord.assign(shadowCoord(sectionPos, vec3(0), fx.uniforms))
 
     vFogDepth.assign(fogDistanceTsl(relativePos, u.fogNear, u.fogDirections))
     if (opts.fade && vFade) {
@@ -190,14 +205,16 @@ export function createLegacyBlockNodeMaterial(
     if (mipmaps && level) {
       If(level.greaterThan(int(0)), () => {
         const small = loadMipmap(mipmaps, ivec2n(texels), level).toVar()
-        If(small.a.greaterThan(0), () => {
+        // lower: a texture with holes, whose shape has to stay as it is
+        If(small.a.greaterThan(0.05), () => {
           baseColor.assign(small)
         })
       })
     }
 
-    let sky: any = min(vSky, u.skyLevel)
-    if (fx && vShadowCoord && vRelativePos) sky = quadSkyLight(sky, vShadowCoord, vRelativePos, fx)
+    const openSky = node(min(vSky, u.skyLevel)).toVar()
+    let sky: any = openSky
+    if (fx && vShadowCoord && vRelativePos) sky = node(quadSkyLight(sky, vShadowCoord, vRelativePos, fx)).toVar()
     const L = max(vBlock, sky)
     const curved = L.div(float(4).sub(L.mul(3)))
     const shaped = mix(L, curved, u.lightCurve)
@@ -209,6 +226,17 @@ export function createLegacyBlockNodeMaterial(
     const glows = !opts.transparent && fx?.switches.blockEmission
     const alpha = glows ? emissionAlpha(ivec2n(vUv.mul(vec2(width / 16, height / 16))), sharpColor.mul(vColor), fx) : baseColor.a
     const out = vec4(fx?.switches.colorGrading ? colorGrade(lit, fx.uniforms) : lit, alpha).toVar()
+
+    if (fx && vWater && vRelativePos) {
+      If(node(vWater).y.greaterThan(0.5), () => {
+        const place = node(vRelativePos).add(u.cameraOriginFrac).sub(u.originDelta).add(fx.uniforms.swayOriginMod).xz
+        // in the shadow of something there is less light than the sky gives
+        const sun = smoothstep(0.85, 1, sky.div(max(openSky, 0.001)))
+        const water = vec3(vColor).mul(WATER_BRIGHTNESS).mul(brightness)
+        const lit = fx.switches.colorGrading ? colorGrade(water, fx.uniforms) : water
+        out.assign(waterSurface({ lit, depth: node(vWater).x, offset: vRelativePos, place, sky: vSky, sun }, fx.uniforms))
+      })
+    }
 
     If(u.fogEnabled.greaterThan(0.5), () => {
       out.rgb.assign(mix(out.rgb, u.fogColor, smoothstep(u.fogNear, u.fogFar, vFogDepth)))

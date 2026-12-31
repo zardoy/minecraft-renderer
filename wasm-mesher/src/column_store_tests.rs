@@ -103,6 +103,7 @@ fn plain_snapshot(world: &PlainWorld, key: SectionKey, revision: u32) -> Option<
         states: Vec::new(),
         light: Vec::new(),
         biomes: center.biomes.clone(),
+        water_below: Vec::new(),
         missing_columns: 0,
         missing_block_light: 0,
         missing_sky_light: 0,

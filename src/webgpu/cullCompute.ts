@@ -55,8 +55,11 @@ import { OCCLUSION_GRID_SIZE, OCCLUSION_MASK_WORDS, OCCLUSION_MAX_HEIGHT } from 
 const CULL_WORKGROUP_SIZE = 64
 const FINALIZE_WORKGROUP_SIZE = 256
 
-/** Quads per draw instance (65536 corner vertices, indices 0..65535). */
-export const DRAW_CHUNK_QUADS = 16_384
+/**
+ * Quads per draw instance. The rest of the last one is drawn for nothing, in every pass: with 16384 that was more than all blocks in sight
+ * at a small render distance, 1 ms per frame on an iPhone 14 Pro.
+ */
+export const DRAW_CHUNK_QUADS = 1024
 export const DRAW_CHUNK_INDICES = DRAW_CHUNK_QUADS * 6
 
 /** Visible-list entry past the frame's count (tail of the last chunk); the vertex shader drops it. */
@@ -95,7 +98,7 @@ export const listPlace = (visible: THREE.StorageBufferAttribute, index: any, fro
  * Shared index buffer: DRAW_CHUNK_QUADS quads of [0,1,2, 2,1,3].
  *
  * 32-bit on purpose. three.js widens 16-bit index buffers to 32-bit on WebGPU and rewrites 0xFFFF
- * to the 32-bit primitive-restart value, so the last corner of every chunk (index 65535) became
+ * to the 32-bit primitive-restart value, so with 65536 corners in a chunk the last one (index 65535) became
  * 0xFFFFFFFF: the second triangle of the quad in the last slot of each full chunk was dropped
  * (Safari, a one-frame hole) or stretched to the sentinel position (Chrome, a thin line to the top
  * right). As a Uint32Array three uploads it unchanged.

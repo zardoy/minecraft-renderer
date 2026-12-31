@@ -29,6 +29,19 @@ const RING_CHUNKS = RING_TILES << COARSEST
 export const MAX_REACH = (RING_CHUNKS / 2 - (1 << COARSEST) / 2) * 16
 /** The tiles are picked again when the camera is in another chunk; until then it moves up to this far. */
 const CAMERA_SLACK = 24
+/**
+ * A finer level is used where its cells are at least this wide on the screen. Smaller ones cost as much as big ones (a phone's GPU spends
+ * its time on the number of faces, not on their pixels) and only flicker.
+ */
+const MIN_CELL_PIXELS = 4.5
+/** Next to the player blocks of two and four would look like walls. */
+const MIN_FINE_DISTANCE = 48
+
+/** How far away (blocks) cells of one block are still wide enough to be drawn, in whole chunks. `height`: of the picture in visible pixels, `fov`: vertical, degrees. */
+export const fineDistance = (height: number, fov: number): number => {
+  const pixelsAtOneBlock = height / 2 / Math.tan((fov * Math.PI) / 360)
+  return Math.max(Math.round(pixelsAtOneBlock / MIN_CELL_PIXELS / 16) * 16, MIN_FINE_DISTANCE)
+}
 
 /**
  * A tile to draw, 8 integers:
@@ -102,6 +115,7 @@ export class FarLandTiles {
   private readonly isKnown = new Uint8Array(LAND_DIRECTIONS)
 
   private reach = 0
+  private fineUntil = Infinity
   private cameraX = 0
   private cameraZ = 0
   private placed = false
@@ -125,14 +139,18 @@ export class FarLandTiles {
     private readonly crowns: CellWriter
   ) {}
 
-  /** Once per frame. `reach`: how far land is drawn, in blocks. Returns whether other tiles have to be picked for it. */
-  moveTo(x: number, z: number, reach: number): boolean {
+  /**
+   * Once per frame. `reach`: how far land is drawn, `fineUntil`: how far away with cells of one block (twice as far with cells of two),
+   * both in blocks. Returns whether other tiles have to be picked for it.
+   */
+  moveTo(x: number, z: number, reach: number, fineUntil = Infinity): boolean {
     const wantedReach = Math.min(reach, MAX_REACH)
     const sameChunk = Math.floor(x / 16) === Math.floor(this.cameraX / 16) && Math.floor(z / 16) === Math.floor(this.cameraZ / 16)
-    if (this.placed && sameChunk && wantedReach === this.reach) return false
+    if (this.placed && sameChunk && wantedReach === this.reach && fineUntil === this.fineUntil) return false
     this.cameraX = x
     this.cameraZ = z
     this.reach = wantedReach
+    this.fineUntil = fineUntil
     this.changed = true
     this.wantedFrom = 0
     this.placeSquares()
@@ -256,6 +274,31 @@ export class FarLandTiles {
     return Int32Array.from(out)
   }
 
+  /**
+   * Like `takeWanted`, but only chunks near the camera of which nothing but coarse cells is there: while the player moves they come near
+   * faster than real chunks are made, and blocks of four next to the player look like walls.
+   */
+  takeCoarse(limit: number): Int32Array {
+    const out: number[] = []
+    const { offsets } = spiral()
+    const cameraCx = Math.floor(this.cameraX / 16)
+    const cameraCz = Math.floor(this.cameraZ / 16)
+    for (let i = 0; i < offsets.length && out.length < limit * 2; i += 2) {
+      const dx = offsets[i]!
+      const dz = offsets[i + 1]!
+      if (dx * dx + dz * dz > (RING_TILES / 2) ** 2) break
+      const [cx, cz] = [cameraCx + dx, cameraCz + dz]
+      if (!this.keeps(0, cx, cz)) continue
+      const entry = chunkEntry(cx, cz)
+      const state = this.chunks[entry]!
+      if ((state & (PRESENT | ASKED | COVERED)) !== 0 || (state & (PRESENT << COARSEST)) === 0) continue
+      for (let level = 0; level < COARSEST; level++)
+        if ((state & (PRESENT << level)) === 0 && this.keeps(level, cx >> level, cz >> level)) this.chunks[entry]! |= ASKED << level
+      out.push(cx, cz)
+    }
+    return Int32Array.from(out)
+  }
+
   /** The same in all directions. */
   get completeUntil(): number {
     return Math.min(...this.completeIn)
@@ -316,8 +359,9 @@ export class FarLandTiles {
   private canSplit(level: number, tx: number, tz: number, mask: number): boolean {
     const size = 16 << level
     const finer = level - 1
-    const limit = (RING_TILES / 2) * (16 << finer)
-    if (Math.hypot(farthestOn(tx * size, size, this.cameraX), farthestOn(tz * size, size, this.cameraZ)) > limit) return false
+    if (Math.hypot(nearestOn(tx * size, size, this.cameraX), nearestOn(tz * size, size, this.cameraZ)) >= this.fineUntil * (1 << finer)) return false
+    const kept = (RING_TILES / 2) * (16 << finer)
+    if (Math.hypot(farthestOn(tx * size, size, this.cameraX), farthestOn(tz * size, size, this.cameraZ)) > kept) return false
     if (!this.keeps(finer, tx * 2, tz * 2) || !this.keeps(finer, tx * 2 + 1, tz * 2 + 1)) return false
     const side = 1 << level
     for (let i = 0; i < side * side; i++) {

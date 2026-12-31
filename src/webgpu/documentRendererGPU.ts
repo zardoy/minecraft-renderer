@@ -15,7 +15,7 @@
 import * as THREE from 'three/webgpu'
 
 import { GlobalBlockBufferGPU } from './globalBlockBufferGPU'
-import { GlobalLegacyBufferGPU } from './globalLegacyBufferGPU'
+import { type AtlasTile, GlobalLegacyBufferGPU } from './globalLegacyBufferGPU'
 import { gpuStorageHost } from './gpuStorage'
 import { createChunkIndex, createCullUniforms, updateFrustumPlanes } from './cullCompute'
 import { createCubeBlockNodeMaterial, createCubeBlockUniforms } from './shaders/cubeBlockNode'
@@ -75,6 +75,11 @@ function useWebGLViewports(renderer: THREE.WebGPURenderer): void {
     if (target) target.viewport.set(x * ratio, top * ratio, width * ratio, height * ratio)
     else setCanvasViewport(x, top, width, height)
   }
+}
+
+function waterTileOf({ textures, suSv = 0 }: DocumentRendererGPUOptions['atlasJson']): AtlasTile | undefined {
+  const tile = textures.water_still
+  return tile && { u: tile.u, v: tile.v, su: tile.su ?? suSv, sv: tile.sv ?? suSv }
 }
 
 /** three's renderer the way this backend uses it, for the world and for the menu background. */
@@ -156,8 +161,11 @@ export class DocumentRendererGPU {
   private readonly computeList: THREE.ComputeNode[] = []
   private readonly sceneObjects: THREE.Object3D[] = []
   private readonly bufferSize = new THREE.Vector2()
+  private readonly cssSize = new THREE.Vector2()
 
   private disposed = false
+  /** The browser took the graphics device away: nothing can be drawn anymore. */
+  private lost = false
   private frame = 0
   /** Per pass, in `passes` order. */
   private readonly visibleCounts = [0, 0, 0, 0]
@@ -190,7 +198,7 @@ export class DocumentRendererGPU {
     this.cutoutBlocks = new GlobalBlockBufferGPU(storage, { initialCapacityFaces: 128_000, maxCapacityFaces: maxFacesForLimits(limits) })
     const maxQuads = Math.floor(Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize) / 16 / 4)
     this.legacy = new GlobalLegacyBufferGPU(storage, { maxCapacityQuads: maxQuads, swayAtlas: opts.atlasJson })
-    this.blend = new GlobalLegacyBufferGPU(storage, { initialCapacityQuads: 32_000, maxCapacityQuads: maxQuads })
+    this.blend = new GlobalLegacyBufferGPU(storage, { initialCapacityQuads: 32_000, maxCapacityQuads: maxQuads, waterTile: waterTileOf(opts.atlasJson) })
 
     const shared = {
       renderer,
@@ -277,6 +285,11 @@ export class DocumentRendererGPU {
     const renderer = await createWebGPURenderer(opts.canvas, support, opts.antialias)
 
     return new DocumentRendererGPU(renderer, support, opts)
+  }
+
+  /** In pixels that the eye can tell apart: phones have three per CSS pixel, that is finer than anyone sees. */
+  get visibleHeight(): number {
+    return Math.min(this.renderer.domElement.height, this.renderer.getSize(this.cssSize).height * 2)
   }
 
   setSize(width: number, height: number, pixelRatio = 1): void {
@@ -380,17 +393,17 @@ export class DocumentRendererGPU {
    * `beforeWorld` runs once the frame's geometry is queued for upload. `camera`: an eye of a headset, culled and sorted for on its own.
    */
   renderFrame(beforeWorld?: () => void, camera: THREE.PerspectiveCamera = this.camera): FrameStats {
-    if (this.disposed) return this.lastStats
+    if (this.disposed || this.lost) return this.lastStats
     const t0 = performance.now()
 
     for (const pass of this.passes) pass.prepare()
     for (const pass of this.fadePasses) pass.prepare(false)
-    this.farLand?.prepare()
 
     // the camera sits in a container (yaw / pitch / roll) inside the scene: parents first
     camera.updateWorldMatrix(true, false)
     updateFrustumPlanes(this.frustumPlanes, camera, (camera as any).reversedDepth === true)
     this.cullUniforms.cameraOffset.value.setFromMatrixPosition(camera.matrixWorld)
+    this.farLand?.prepare()
     this.gpuTimer.beginFrame()
     beforeWorld?.()
     // the hand pass after the world turns autoClear off; the world always starts from a cleared frame
@@ -504,6 +517,19 @@ export class DocumentRendererGPU {
 
   get stats(): FrameStats {
     return this.lastStats
+  }
+
+  /**
+   * Calls back when the graphics device goes away on its own. Not with three's `onDeviceLost`: it leaves out the reason "destroyed", and
+   * Safari gives that one after a crash of its graphics process too.
+   */
+  onLost(callback: (reason: string) => void): void {
+    const { device } = this.renderer.backend as unknown as { device: GPUDevice }
+    void device.lost.then(info => {
+      if (this.disposed) return
+      this.lost = true
+      callback(info.message || info.reason || 'unknown reason')
+    })
   }
 
   dispose(): void {

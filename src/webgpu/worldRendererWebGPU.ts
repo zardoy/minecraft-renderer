@@ -17,7 +17,7 @@ import { Vec3 } from 'vec3'
 import { WorldRendererCommon } from '../lib/worldrendererCommon'
 import type { GraphicsInitOptions, DisplayWorldOptions } from '../graphicsBackend'
 import type { UpdateCameraOptions } from '../graphicsBackend/types'
-import { getCameraMovementTweenDurationMs, shouldRestartCameraPositionTween, type CameraMovementMode } from '../three/entity/interpolationPolicy'
+import { shouldRestartCameraPositionTween, type CameraMovementMode } from '../three/entity/interpolationPolicy'
 import { resolveEntityHeadPose } from '../three/entity/entityHeadPose'
 import type { MesherGeometryOutput } from '../mesher-shared/shared'
 import { calculateSkyLightSimple } from '../lib/skyLight'
@@ -25,7 +25,9 @@ import { DEFAULT_LIGHTMAP_PARAMS } from '../lib/blockEntityLighting'
 import { VISIBILITY_SET_ALL_TRUE } from '../mesher-shared/visibilitySet'
 import type { LoadChunkData } from '../worldView'
 import { EntityLightController } from '../lighting/entity/entityLightController'
+import { collectHeldLights, type HeldLight, heldLightAt, type Holder, ItemLight } from '../lighting/heldLights'
 import { SceneOrigin } from '../three/sceneOrigin'
+import { CameraGlide } from '../three/cameraGlide'
 import { CameraShake } from '../three/cameraShake'
 import { SmoothFov } from '../three/smoothFov'
 import { createSceneFogNode } from './shaders/fogNode'
@@ -44,7 +46,7 @@ import { SHARED_MODULES } from '../three/modules/index'
 import { skyMaterialsWebGPU } from './shaders/skyMaterialsGPU'
 import { ThreeJsSound } from '../three/threeJsSound'
 import { createHoldingBlock } from '../three/holdingBlockFactory'
-import type { IHoldingBlock } from '../three/holdingBlockTypes'
+import type { HandRenderer, IHoldingBlock } from '../three/holdingBlockTypes'
 import { getItemUv } from '../three/appShared'
 import { loadThreeJsTextureFromBitmap } from '../three/threeJsUtils'
 import { animateBlocksAtlas, type AnimatedBlockTextures } from '../three/blockAnimations'
@@ -52,12 +54,13 @@ import { createPostFrameInfo, POST_EFFECTS_OFF, updatePostFrameInfo, type PostEf
 import { createAtlasFrameWriter } from './atlasFrameWriter'
 import { readPixels } from './atlasMipmaps'
 import { PostProcessingGPU } from './postProcessingGPU'
+import { ScreenOverlay } from './screenOverlay'
 import type { ItemSpecificContextProperties } from '../playerState/types'
 import { DocumentRendererGPU, type FrameStats } from './documentRendererGPU'
 import { averageTiles } from '../world-mesher/landColors'
 import { BlockEntityObjects } from '../three/blockEntityObjects'
 import { FarLandLayer } from './farLand/farLandLayer'
-import { landAtOnce } from './farLand/landPace'
+import { COARSE_AT_ONCE, landAtOnce } from './farLand/landPace'
 import type { GlobalLegacyBufferGPU, LegacySectionGeometry } from './globalLegacyBufferGPU'
 
 /** Section indices (world block coords / 16) from the "x,y,z" section key. */
@@ -72,7 +75,7 @@ const asF32 = (value: ArrayLike<number> | Float32Array | undefined): Float32Arra
 
 /** Opaque legacy geometry sits on the geometry itself, blended geometry under `blend`. */
 function quadGeometry(
-  geo: Pick<MesherGeometryOutput, 'positions' | 'colors' | 'skyLights' | 'blockLights' | 'uvs' | 'indices'> | undefined
+  geo: (Pick<MesherGeometryOutput, 'positions' | 'colors' | 'skyLights' | 'blockLights' | 'uvs' | 'indices'> & { waterDepths?: Uint8Array }) | undefined
 ): LegacySectionGeometry | undefined {
   if (!geo?.indices?.length || !geo.positions?.length) return undefined
   return {
@@ -81,7 +84,8 @@ function quadGeometry(
     skyLights: asF32(geo.skyLights),
     blockLights: asF32(geo.blockLights),
     uvs: asF32(geo.uvs),
-    indices: geo.indices instanceof Uint32Array || geo.indices instanceof Uint16Array ? geo.indices : Uint32Array.from(geo.indices)
+    indices: geo.indices instanceof Uint32Array || geo.indices instanceof Uint16Array ? geo.indices : Uint32Array.from(geo.indices),
+    waterDepths: geo.waterDepths
   }
 }
 
@@ -153,11 +157,15 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   readonly ambientLight = new THREE.AmbientLight(0xcc_cc_cc, LEGACY_TO_PHYSICAL_LIGHT)
   readonly directionalLight = new THREE.DirectionalLight(0xff_ff_ff, 0.5 * LEGACY_TO_PHYSICAL_LIGHT)
   private skyLevel = 1
+  private itemLight: ItemLight | undefined
+  /** Of this frame, the player's own first. */
+  private heldLights: HeldLight[] = []
   private lastRenderTime = 0
   private readonly smoothFov = new SmoothFov()
   private blockAnimations: AnimatedBlockTextures | undefined
   private readonly atlasFrames: ReturnType<typeof createAtlasFrameWriter>
   private readonly postProcessing: PostProcessingGPU
+  private readonly screenOverlay: ScreenOverlay
   private readonly postEffects: PostEffectSettings = { ...POST_EFFECTS_OFF }
   private readonly postFrameInfo: PostFrameInfo
   private readonly _cameraPos = new THREE.Vector3()
@@ -178,6 +186,8 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.scene = this.documentRenderer.scene
     this.atlasFrames = createAtlasFrameWriter(this.documentRenderer.renderer, this.documentRenderer.effects)
     this.postProcessing = new PostProcessingGPU(this.documentRenderer.renderer)
+    this.screenOverlay = new ScreenOverlay(this.documentRenderer.renderer)
+    this.scene.add(this.screenOverlay.mesh)
     this.postFrameInfo = createPostFrameInfo(this.documentRenderer.camera)
     this.scene.background = new THREE.Color(this.initOptions.config.sceneBackground)
     this.sceneOrigin = new SceneOrigin(this.scene)
@@ -201,7 +211,8 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
         const shown = this.allChunksFinished ? this.chunksLength : Object.keys(this.finishedChunks).length
         const quietMs = performance.now() - this.lastChunkShown
         return this.landInGenerator >= landAtOnce({ chunks: this.chunksLength, shown, quietMs })
-      }
+      },
+      isFull: () => this.landInGenerator >= COARSE_AT_ONCE
     })
     this.renderUpdateEmitter.on('chunkFinished', () => {
       this.lastChunkShown = performance.now()
@@ -209,6 +220,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.fireworks = new FireworksManager(this.scene, this.sceneOrigin, { look: createFireworkLookGPU() })
     this.entityLightController = new EntityLightController({
       getLight: this.lightAt,
+      getHeldLight: (x, y, z) => heldLightAt(this.heldLights, x, y, z),
       getSkyLevel: () => this.skyLevel,
       getLightmapParams: () => DEFAULT_LIGHTMAP_PARAMS,
       getLightRevision: (x, y, z) => this.mesher.watched.getLightRevision(x, y, z),
@@ -429,10 +441,9 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     )
   }
 
-  private renderHands(): void {
+  private renderHands(renderer: HandRenderer): void {
     const config = this.displayOptions.inWorldRenderingConfig
     if (!config.showHand || this.playerStateReactive.gameMode === 'spectator' || this.playerStateReactive.perspective !== 'first_person') return
-    const { renderer } = this.documentRenderer
     this.holdingBlock.render(this.camera, renderer, this.ambientLight, this.directionalLight)
     this.holdingBlockLeft.render(this.camera, renderer, this.ambientLight, this.directionalLight)
   }
@@ -493,6 +504,14 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     if (this.tileColors?.image !== image) {
       const pixels = readPixels(image)
       this.tileColors = pixels && { image, colors: averageTiles(pixels.data, pixels.width, pixels.height, blocksAtlasJson.tileSize) }
+      const { textures, tileSize, width, height } = blocksAtlasJson
+      const colorOf = (name: string): number[] | undefined => {
+        const at = textures[name]
+        const tile = at && Math.round((at.v * height) / tileSize) * Math.floor(width / tileSize) + Math.round((at.u * width) / tileSize)
+        return tile === undefined ? undefined : this.tileColors && [...this.tileColors.colors.subarray(tile * 4, tile * 4 + 3)]
+      }
+      const [dirt, stone] = [colorOf('dirt'), colorOf('stone')]
+      if (dirt && stone) this.farLand.setWallColors({ dirt, stone })
     }
     return this.tileColors?.colors
   }
@@ -529,13 +548,15 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
       if (
         shouldRestartCameraPositionTween({ target, currentTarget: this.cameraTarget, movementMode, previousMovementMode: this.cameraMovementMode, instant })
       ) {
+        const isFirst = !this.cameraTarget
         this.cameraTarget = target
         this.cameraMovementMode = movementMode
-        this.cameraFrom = { x: this.cameraWorldPos.x, y: this.cameraWorldPos.y, z: this.cameraWorldPos.z }
-        this.cameraTweenStart = performance.now()
-        this.cameraTweenMs = this.hasCameraPosition ? getCameraMovementTweenDurationMs(movementMode, instant) : 0
-        this.hasCameraPosition = true
-        if (this.cameraTweenMs === 0) this.placeCamera(target.x, target.y, target.z)
+        if (instant || isFirst) {
+          this.cameraGlide.stop()
+          this.placeCamera(target.x, target.y, target.z)
+        } else {
+          this.cameraGlide.moveTo(target, movementMode, this.cameraWorldPos, performance.now())
+        }
       }
     }
     // yaw / pitch (+ damage roll, bobbing) go through CameraShake onto the camera container
@@ -550,19 +571,12 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   }
 
   private cameraTarget: { x: number; y: number; z: number } | null = null
-  private cameraFrom = { x: 0, y: 0, z: 0 }
   private cameraMovementMode: CameraMovementMode | null = null
-  private cameraTweenStart = 0
-  private cameraTweenMs = 0
-  private hasCameraPosition = false
+  private readonly cameraGlide = new CameraGlide()
 
   private advanceCamera(now: number): void {
-    const target = this.cameraTarget
-    if (!target || this.cameraTweenMs === 0) return
-    const t = Math.min(1, (now - this.cameraTweenStart) / this.cameraTweenMs)
-    const from = this.cameraFrom
-    this.placeCamera(from.x + (target.x - from.x) * t, from.y + (target.y - from.y) * t, from.z + (target.z - from.z) * t)
-    if (t >= 1) this.cameraTweenMs = 0
+    const place = this.cameraGlide.update(now)
+    if (place) this.placeCamera(place.x, place.y, place.z)
   }
 
   private placeCamera(x: number, y: number, z: number): void {
@@ -594,13 +608,18 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.blockEntities.lights.setSkyLevel(skyLevel)
   }
 
-  /** Called by the backend once per animation frame, before the GPU frame is submitted. `draw`: to the screen, or in VR to the eyes. */
-  render(draw: () => void = this.drawToScreen): void {
+  /**
+   * Called by the backend once per animation frame, before the GPU frame is submitted. `draw`: to the screen, or in VR to the eyes.
+   * `frameTime`: of the animation frame. Frames start their work at uneven times, but are shown at even ones.
+   */
+  render(draw: () => void = this.drawToScreen, frameTime = performance.now()): void {
     this.currentRenderedFrames++
     const start = performance.now()
     const deltaTime = this.lastRenderTime > 0 ? Math.min(Math.max((start - this.lastRenderTime) / 1000, 0), 0.1) : 1 / 60
     this.lastRenderTime = start
-    this.advanceCamera(start)
+    this.advanceCamera(frameTime)
+    this.keepBlocksAroundCamera(this.cameraWorldPos)
+    this.updateHeldLights()
     this.entities.render()
     for (const onRender of this.onRender) onRender(deltaTime)
     this.cursorBlock.render()
@@ -630,6 +649,8 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.documentRenderer.depthCulling = this.cameraGroupVr ? 'off' : this.worldRendererConfig.depthCulling
     this.blockAnimations?.update(this.atlasFrames, start, this.worldRendererConfig.animatedTextures)
     this.syncEffects(start)
+    // only `drawToScreen` puts something there
+    this.screenOverlay.hide()
     draw()
     this.fireworks.update()
     this.documentRenderer.endFrame()
@@ -641,15 +662,41 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   }
 
   private readonly drawToScreen = (): void => {
-    const { documentRenderer, postProcessing } = this
+    const { documentRenderer, postProcessing, screenOverlay } = this
     const post = postProcessing.begin(this.postEffects)
     documentRenderer.renderFrame(() => {
       documentRenderer.sunShadows.update(this.worldRendererConfig, this.lastRenderTime, this.cameraWorldPos, this._sectionOriginRel, this._cameraOriginFrac)
+      if (!post) screenOverlay.update(this.drawOverlay)
     })
-    if (post) postProcessing.afterWorld(updatePostFrameInfo(this.postFrameInfo, this, documentRenderer.camera))
-    this.renderHands()
-    this.waypoints.render()
-    if (post) postProcessing.end()
+    if (!post) return
+    // the effects are for the world alone. Their last pass is the only one to the screen
+    postProcessing.afterWorld(updatePostFrameInfo(this.postFrameInfo, this, documentRenderer.camera))
+    this.drawOverlay(documentRenderer.renderer)
+    postProcessing.end()
+  }
+
+  private readonly drawOverlay = (renderer: HandRenderer): void => {
+    this.renderHands(renderer)
+    this.waypoints.render(this.camera, renderer)
+  }
+
+  private *entitiesHoldingSomething(): Generator<Holder> {
+    for (const entity of Object.values(this.entities.entities)) {
+      const [main, off] = entity.originalEntity.equipment ?? []
+      if (main || off) yield { position: this.sceneOrigin.getWorldPosition(entity), items: [main, off] }
+    }
+  }
+
+  private updateHeldLights(): void {
+    if (this.worldRendererConfig.heldLight) {
+      const { heldItemMain, heldItemOff } = this.playerStateReactive
+      this.itemLight ??= new ItemLight(this.version)
+      const ownLevel = this.itemLight.brightestOf(heldItemMain, heldItemOff)
+      this.heldLights = collectHeldLights(this.cameraWorldPos, ownLevel, this.entitiesHoldingSomething(), this.itemLight)
+    } else if (this.heldLights.length > 0) {
+      this.heldLights = []
+    }
+    this.documentRenderer.effects.setHeldLights(this.heldLights, this.cameraWorldPos)
   }
 
   /** Effect settings of this frame, for the block shaders and the post effects. */
@@ -659,6 +706,10 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     // like on WebGL no shadow map in VR, the frame is drawn twice already
     sunShadows.setEnabled(config.sunShadows !== 'off' && !this.cameraGroupVr)
     effects.sync(config, now, this._sectionOriginRel)
+    if (effects.switches.water) {
+      const hasSun = config.defaultSkybox && config.cardinalLight !== 'nether' && !config.isRaining
+      effects.setReflected(this.skyboxRenderer.colors, hasSun ? sunShadows.sunAt(now) : undefined)
+    }
     this.documentRenderer.updateFade(config, this.worldSizeParams.minY, now)
     const post = this.postEffects
     post.antialiasing = config.antialiasing
@@ -712,6 +763,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.holdingBlockLeft.dispose()
     this.blockAnimations?.dispose()
     this.postProcessing.dispose()
+    this.screenOverlay.dispose()
     this.farLand.dispose()
     super.destroy()
     this.documentRenderer.clearWorld()

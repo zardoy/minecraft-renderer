@@ -69,6 +69,10 @@ export const RENDERER_DEFAULT_OPTIONS = {
   starfieldRendering: true as boolean,
   cloudsRendering: true as boolean,
   wavingGrass: true as boolean,
+  /** WebGPU: waves, the sky in it, and darker with depth */
+  waterEffects: GPU_DEFAULTS.waterEffects as boolean,
+  /** WebGPU: torches and other items shine while somebody holds them */
+  heldLight: true as boolean,
   /** Animated block textures (water, lava, fire, portals...): off keeps the first frame, basic switches frames, smooth also blends them like vanilla */
   animatedTextures: 'smooth' as 'off' | 'basic' | 'smooth',
   mipmapLevels: 4,
@@ -92,7 +96,7 @@ export const RENDERER_DEFAULT_OPTIONS = {
   /** vanilla Chunk Fade: new chunks dissolve in (ms, 0 = off) */
   chunkFadeMs: 750,
   /** WebGPU: land beyond the render distance, up to this many chunks (0 = off) */
-  farLandDistance: 32,
+  farLandDistance: GPU_DEFAULTS.farLandDistance,
   rendererSmartCull: true as boolean,
   rendererPerfDebugOverlay: false as boolean,
   disableBlockEntityTextures: false as boolean,
@@ -135,6 +139,8 @@ export type RendererStorageOptions = typeof RENDERER_DEFAULT_OPTIONS
 /** Visual effect options in the order a live tuning UI lists them. */
 export const RENDERER_EFFECT_OPTION_KEYS = [
   'wavingGrass',
+  'waterEffects',
+  'heldLight',
   'colorGrading',
   'vanillaLook',
   'sunShadows',
@@ -160,6 +166,8 @@ export const RENDERER_VISUAL_PROFILES: Record<RendererVisualProfileId, { label: 
     description: 'All visual effects off, vanilla face shading',
     options: {
       wavingGrass: false,
+      waterEffects: false,
+      heldLight: false,
       colorGrading: 'off',
       vanillaLook: true,
       sunShadows: 'off',
@@ -179,6 +187,8 @@ export const RENDERER_VISUAL_PROFILES: Record<RendererVisualProfileId, { label: 
         : 'Cheap effects: waving grass, warm colours, sun shadows',
     options: {
       wavingGrass: RENDERER_DEFAULT_OPTIONS.wavingGrass,
+      waterEffects: RENDERER_DEFAULT_OPTIONS.waterEffects,
+      heldLight: RENDERER_DEFAULT_OPTIONS.heldLight,
       colorGrading: RENDERER_DEFAULT_OPTIONS.colorGrading,
       vanillaLook: RENDERER_DEFAULT_OPTIONS.vanillaLook,
       sunShadows: RENDERER_DEFAULT_OPTIONS.sunShadows,
@@ -195,6 +205,8 @@ export const RENDERER_VISUAL_PROFILES: Record<RendererVisualProfileId, { label: 
     description: 'Everything on for desktop GPUs (soft shadows, FXAA, bloom, god rays), no motion blur or vignette',
     options: {
       wavingGrass: true,
+      waterEffects: true,
+      heldLight: true,
       colorGrading: 'warm',
       vanillaLook: false,
       sunShadows: 'soft',
@@ -333,6 +345,17 @@ export const RENDERER_OPTIONS_META: Partial<Record<RendererDefaultOptionKey, Ren
     text: 'Waving grass',
     tooltip: 'Grass, flowers, crops and leaves sway in the wind.',
     performance: { level: 'free', note: 'Plants move in the vertex shader.' }
+  },
+  waterEffects: {
+    text: 'Realistic water',
+    tooltip:
+      'Smooth waves that reflect the sky and the sun instead of the texture of the game. The deeper the water, the less of the ground can be seen. WebGPU only.',
+    performance: { level: 'light', note: 'About +0.15 ms GPU at 1080p with the screen full of water, nothing without.' }
+  },
+  heldLight: {
+    text: 'Light in the hand',
+    tooltip: 'Torches, lanterns and other things that shine also do it while you or somebody near you holds them. WebGPU only.',
+    performance: { level: 'free', note: 'Worked out at the corners of the blocks.' }
   },
   sunShadows: {
     text: 'Sun shadows',
@@ -589,6 +612,8 @@ export const RENDERER_RENDER_GUI_SECTIONS: ReadonlyArray<{
       'starfieldRendering',
       'cloudsRendering',
       'wavingGrass',
+      'waterEffects',
+      'heldLight',
       'chunkFadeMs',
       'farLandDistance',
       'animatedTextures',

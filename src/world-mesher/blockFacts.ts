@@ -1,6 +1,6 @@
 import legacyBlocks from '../lib/preflatMap.json'
 import { type BlockEntity, blockEntityOf } from '../mesher-shared/blockEntityMetadata'
-import { ALWAYS_IN_WATER, type BlockProperties, blocksOf, BlockTrait, describeBlock, isSeeThrough, traitsOf } from '../mesher-shared/blockTraits'
+import { type BlockProperties, blocksOf, BlockTrait, describeBlock, isSeeThrough, traitsOf } from '../mesher-shared/blockTraits'
 
 /** What meshing needs to know about one block state. Names and properties are those of 1.13 and later, whatever the version. */
 export type BlockFacts = {
@@ -66,7 +66,6 @@ export class BlockFactsTable {
     const properties = isWall ? withWallHeights({ ...described.properties(), ...(isLegacy ? { up: 'true' } : undefined) }) : described.properties()
     const has = (trait: number) => (traitsOf(block, name) & trait) !== 0
     const transparent = has(BlockTrait.transparent)
-    const inWater = String(properties.waterlogged) === 'true' || ALWAYS_IN_WATER.has(name)
     const onlyLiquid = name === 'water' || name === 'lava' || name === 'bubble_column'
     return {
       state,
@@ -78,7 +77,7 @@ export class BlockFactsTable {
       seeThrough: onlyLiquid || isSeeThrough(name, transparent),
       empty: block.boundingBox === 'empty',
       boxes: (block.shapes as number[][] | undefined) ?? [],
-      liquid: name === 'lava' ? 'lava' : inWater || onlyLiquid ? 'water' : undefined,
+      liquid: name === 'lava' ? 'lava' : has(BlockTrait.water) ? 'water' : undefined,
       onlyLiquid,
       level: name === 'water' || name === 'lava' ? block.metadata : 0,
       blockEntity: blockEntityOf(name, properties),

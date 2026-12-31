@@ -12,8 +12,8 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::block_traits::{BlockTraits, INVISIBLE};
-use crate::column_store::{ColumnStore, SectionData, SectionKey, ServerLight, Snapshot};
+use crate::block_traits::{BlockTraits, INVISIBLE, WATER};
+use crate::column_store::{neighbour_bit, neighbours_seeing_cell, ColumnStore, SectionData, SectionKey, ServerLight, Snapshot};
 use crate::land::{Land, LandBatch};
 use crate::light_solver::{leave_orphans, LightSolver, LightTables};
 
@@ -181,7 +181,15 @@ impl World {
             leave_orphans(&mut self.store, key.0, key.1);
         }
         self.edits.remove(&key);
+        let water_before = self.store.has_column(key.0, key.1).then(|| self.water_below_sections(key));
         self.store.set_column(key.0, key.1, sections);
+        if let Some(before) = water_before {
+            let after = self.water_below_sections(key);
+            for (index, _) in before.chunks(256).zip(after.chunks(256)).enumerate().filter(|(_, (before, after))| before != after) {
+                let around = (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| neighbour_bit(dx, 0, dz))).sum();
+                self.store.touch((key.0, self.store.min_section() + index as i32, key.1), around, true);
+            }
+        }
         self.set_loaded(key, now);
         self.set_lit(key, lit || had_server_light);
         self.join(key, lit);
@@ -214,7 +222,13 @@ impl World {
     /// `urgent`: the player did it and looks at it. Returns the state that was there, `None` when the place is not loaded.
     pub fn set_block(&mut self, x: i32, y: i32, z: i32, state: u16, urgent: bool) -> Option<u16> {
         self.watch_touched(urgent);
+        let above = (x.div_euclid(16), y.div_euclid(16) + 1, z.div_euclid(16));
+        let water_before = self.water_below(x, above.1, z);
         let old = self.store.set_block(x, y, z, state);
+        if self.water_below(x, above.1, z) != water_before {
+            // the depth of the water up there
+            self.store.touch(above, neighbours_seeing_cell(x.rem_euclid(16) as usize, 8, z.rem_euclid(16) as usize), true);
+        }
         self.take_touched();
         let old = old?;
         let key = (x.div_euclid(16), z.div_euclid(16));
@@ -363,7 +377,19 @@ impl World {
             return None;
         }
         self.stats.jobs += 1;
-        self.store.snapshot(key)
+        let mut snapshot = self.store.snapshot(key)?;
+        self.store.add_water_below(&mut snapshot, |state| self.traits.has(state, WATER));
+        Some(snapshot)
+    }
+
+    fn water_below(&self, x: i32, sy: i32, z: i32) -> u8 {
+        self.store.water_below(x, sy, z, |state| self.traits.has(state, WATER))
+    }
+
+    /// Of a column: 256 for each section, from the bottom.
+    fn water_below_sections(&self, (cx, cz): ColumnKey) -> Vec<u8> {
+        let sections = self.store.min_section()..self.store.min_section() + self.store.section_count() as i32;
+        sections.flat_map(|sy| (0..256).map(move |index| self.water_below(cx * 16 + index % 16, sy, cz * 16 + index / 16))).collect()
     }
 
     fn is_invisible(&self, state: u16) -> bool {
