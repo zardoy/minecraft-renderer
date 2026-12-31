@@ -33,7 +33,7 @@ const CAMERA_SLACK = 24
  * A finer level is used where its cells are at least this wide on the screen. Smaller ones cost as much as big ones (a phone's GPU spends
  * its time on the number of faces, not on their pixels) and only flicker.
  */
-const MIN_CELL_PIXELS = 3
+const MIN_CELL_PIXELS = 4.5
 /** Next to the player blocks of two and four would look like walls. */
 const MIN_FINE_DISTANCE = 48
 

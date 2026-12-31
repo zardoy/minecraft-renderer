@@ -398,12 +398,12 @@ export class DocumentRendererGPU {
 
     for (const pass of this.passes) pass.prepare()
     for (const pass of this.fadePasses) pass.prepare(false)
-    this.farLand?.prepare()
 
     // the camera sits in a container (yaw / pitch / roll) inside the scene: parents first
     camera.updateWorldMatrix(true, false)
     updateFrustumPlanes(this.frustumPlanes, camera, (camera as any).reversedDepth === true)
     this.cullUniforms.cameraOffset.value.setFromMatrixPosition(camera.matrixWorld)
+    this.farLand?.prepare()
     this.gpuTimer.beginFrame()
     beforeWorld?.()
     // the hand pass after the world turns autoClear off; the world always starts from a cleared frame

@@ -274,9 +274,9 @@ const tileCorner = (tile: Tile, axis: 'x' | 'z', u: Pick<CullUniforms, 'sectionO
 /** World y relative to the camera's section. */
 const relativeY = (y: any, u: Pick<CullUniforms, 'sectionOriginRel'>): any => y.sub(float(u.sectionOriginRel.y).mul(16))
 
-/** Cull node: one workgroup per picked tile, one invocation per cell. */
+/** Cull node: one workgroup per tile in sight, one invocation per cell. With `pyramid` also without the tiles behind nearer blocks. */
 export function createFarLandCull(
-  res: FarLandResources & { args: THREE.IndirectStorageBufferAttribute; frustumPlanes: THREE.StorageBufferAttribute },
+  res: FarLandResources & { args: THREE.IndirectStorageBufferAttribute },
   u: FarLandUniforms,
   cull: CullUniforms,
   fog: Pick<CubeBlockUniforms, 'fogEnabled' | 'fogNear' | 'fogFar' | 'fogDirections'>,
@@ -285,9 +285,10 @@ export function createFarLandCull(
   const land = landOf(res)
   const visible = storageTyped(res.visible, 'uint', res.visible.count)
   const args = storageTyped(res.args, 'uint', ARGS_LENGTH).toAtomic()
-  const planes = storageTyped(res.frustumPlanes, 'vec4', 6).toReadOnly()
-  /** 1 = the tile is in sight; then where its faces go in the visible list. */
-  const shared = workgroupArrayTyped('uint', 2)
+  /** Where the faces of the tile go in the visible list. */
+  const start = workgroupArrayTyped('uint', 1)
+  /** 1 = the whole tile is behind nearer blocks. */
+  const hidden = workgroupArrayTyped('uint', 1)
   /** How many faces each cell has. */
   const counts = workgroupArrayTyped('uint', TILE_CELLS)
   /** The same for 16 cells each; then how many the groups before it have. */
@@ -303,41 +304,19 @@ export function createFarLandCull(
     /** From the camera's section to the space of the culling: around the eye. */
     const shift = vec3(cull.originDelta).sub(cull.cameraOriginFrac).toVar()
 
-    If(lane.equal(uint(0)), () => {
-      const inSight = uint(1).toVar()
-      const boxMin = vec3(float(cornerX), relativeY(node(max)(u.worldMinY, float(tile.low)), cull), float(cornerZ))
-        .add(shift)
-        .toVar()
-      const width = float(size.mul(int(16)))
-      const boxMax = vec3(float(cornerX).add(width), relativeY(float(tile.maxTop), cull), float(cornerZ).add(width))
-        .add(shift)
-        .toVar()
-      If(cull.frustumCullEnabled.greaterThan(float(0.5)), () => {
-        for (let p = 0; p < 6; p++) {
-          const plane = planes.element(uint(p)).toVar()
-          const far = vec3(
-            plane.x.greaterThanEqual(float(0)).select(boxMax.x, boxMin.x),
-            plane.y.greaterThanEqual(float(0)).select(boxMax.y, boxMin.y),
-            plane.z.greaterThanEqual(float(0)).select(boxMax.z, boxMin.z)
-          )
-          If(plane.xyz.dot(far).add(plane.w).lessThan(float(0)), () => {
-            inSight.assign(uint(0))
-          })
-        }
+    if (pyramid) {
+      If(lane.equal(uint(0)), () => {
+        const boxMin = vec3(float(cornerX), relativeY(node(max)(u.worldMinY, float(tile.low)), cull), float(cornerZ))
+          .add(shift)
+          .toVar()
+        const width = float(size.mul(int(16)))
+        const boxMax = vec3(float(cornerX).add(width), relativeY(float(tile.maxTop), cull), float(cornerZ).add(width))
+          .add(shift)
+          .toVar()
+        hidden.element(uint(0)).assign(behindPyramid(pyramid, cull.toClip, boxMin, boxMax))
       })
-      // completely in the fog
-      const nearest = node(max)(node(max)(boxMin.xz, boxMax.xz.negate()), vec2(0))
-      If(fog.fogEnabled.greaterThan(float(0.5)).and(node(length(nearest)).greaterThan(fog.fogFar)), () => {
-        inSight.assign(uint(0))
-      })
-      if (pyramid) {
-        If(inSight.equal(uint(1)), () => {
-          inSight.assign(uint(1).sub(behindPyramid(pyramid, cull.toClip, boxMin, boxMax)))
-        })
-      }
-      shared.element(uint(0)).assign(inSight)
-    })
-    workgroupBarrier()
+      workgroupBarrier()
+    }
 
     const place = cellPlace(lane, tile.level)
     const cameraX = node(cull.cameraOffset.x).sub(shift.x).toVar()
@@ -349,7 +328,9 @@ export function createFarLandCull(
     /** Faces of the cell: bit 0 top, 1 side along x, 2 side along z, 3 top or lower side of the crown, 4 and 5 its sides. */
     const mine = uint(0).toVar()
     const crownEnd = uint(FACE.up).toVar()
-    If(shared.element(uint(0)).equal(uint(1)), () => {
+    const isSeen = pyramid ? node(hidden.element(uint(0)).equal(uint(0))).toVar() : undefined
+    const ifSeen = (then: () => void) => (isSeen ? If(isSeen, then) : then())
+    ifSeen(() => {
       const index = node(cellIndex(tile.level, tile.x, tile.z, place.x, place.z)).toVar()
       const cell = readCell(land, index).toVar()
       const drawn = tile.mask.shiftRight(chunkInTile(tile.level, place.x, place.z)).bitAnd(uint(1))
@@ -413,11 +394,10 @@ export function createFarLandCull(
 
     // The faces keep the order of the cells: where two are in the same plane another one would win in every frame. All threads add up a few
     // each: one that adds up all 256 while the others wait took most of this step on a phone.
-    const inSight = shared.element(uint(0)).equal(uint(1)).toVar()
     const group = lane.shiftRight(uint(4)).toVar()
     /** Faces of the cells before this one in its group. */
     const before = uint(0).toVar()
-    If(inSight, () => {
+    ifSeen(() => {
       Loop({ start: group.shiftLeft(uint(4)), end: lane, type: 'uint', condition: '<' }, ({ i }: { i: any }) => {
         before.addAssign(counts.element(i))
       })
@@ -426,7 +406,7 @@ export function createFarLandCull(
       })
     })
     workgroupBarrier()
-    If(lane.equal(uint(0)).and(inSight), () => {
+    If(isSeen ? lane.equal(uint(0)).and(isSeen) : lane.equal(uint(0)), () => {
       const total = uint(0).toVar()
       Loop({ start: uint(0), end: uint(TILE_CELLS / 16), type: 'uint', condition: '<' }, ({ i }: { i: any }) => {
         const inGroup = node(groups.element(i)).toVar()
@@ -434,11 +414,11 @@ export function createFarLandCull(
         total.addAssign(inGroup)
       })
       If(total.greaterThan(uint(0)), () => {
-        shared.element(uint(1)).assign(atomicAdd(args.element(uint(ARG_COUNTER)), total))
+        start.element(uint(0)).assign(atomicAdd(args.element(uint(ARG_COUNTER)), total))
       })
     })
     workgroupBarrier()
-    const first = node(shared.element(uint(1)))
+    const first = node(start.element(uint(0)))
       .add(groups.element(group))
       .add(before)
       .toVar()
@@ -470,10 +450,9 @@ const cornerShade = (open: any, block: CubeBlockUniforms): any => {
   return mix(ao.mul(0.8).add(0.2), ao, block.shadingTheme)
 }
 
-/** Around 0: one value per whole step of `place`, repeated after `wrap` + 1 of them; none where a step is smaller than a pixel of the screen. */
-const pixelNoise = (place: any, wrap: number, strength: number): any => {
-  const step = node(fwidth(place))
-  const visible = float(1).sub(smoothstep(0.4, 1, node(max)(step.x, step.y)))
+/** Around 0: one value per whole step of `place`, repeated after `wrap` + 1 of them; none where a pixel of the screen is as wide as a step. */
+const pixelNoise = (place: any, pixel: any, wrap: number, strength: number): any => {
+  const visible = float(1).sub(smoothstep(0.4, 1, pixel))
   const at = node(floor(place))
   const id = uint(int(at.x).bitAnd(int(wrap))).add(uint(int(at.y).bitAnd(int(wrap))).mul(uint(wrap + 1)))
   return node(hash(id))
@@ -670,11 +649,24 @@ export function createFarLandMaterial(res: FarLandResources, u: FarLandUniforms,
     const { x: along, y: height } = node(vPlace)
     const beside = (end: any, near: any): any => node(near).mul(step(height, end))
     const ends = node(max)(beside(node(vEnds).x, float(1).sub(fract(along))), beside(node(vEnds).y, fract(along))).mul(node(vEnds).z)
-    const corners = cornerShade(node(max)(float(3).sub(foot.mul(2)).sub(ends.mul(2)), 0), block)
-    const grain = pixelNoise(vPlace.mul(16), 15, GRAIN.pixel).add(pixelNoise(vPlace.mul(4), 63, GRAIN.spot))
+    const corners = float(1).toVar()
+    // most of the land is too far away for any of this, and a phone's GPU has its hands full with it
+    If(node(vEnds).z.greaterThan(0), () => {
+      corners.assign(cornerShade(node(max)(float(3).sub(foot.mul(2)).sub(ends.mul(2)), 0), block))
+    })
+    const change = node(fwidth(vPlace)).toVar()
+    /** How many blocks a pixel of the screen is wide. */
+    const pixel = node(max)(change.x, change.y).toVar()
+    const grain = float(0).toVar()
+    If(pixel.lessThan(1 / 4), () => {
+      grain.assign(pixelNoise(vPlace.mul(4), pixel.mul(4), 63, GRAIN.spot))
+      If(pixel.lessThan(1 / 16), () => {
+        grain.addAssign(pixelNoise(vPlace.mul(16), pixel.mul(16), 15, GRAIN.pixel))
+      })
+    })
     const shade = node(vDetail)
       .x.mul(mix(float(1), corners, node(vDetail).z))
-      .mul(node(grain).mul(node(vDetail).z).add(1))
+      .mul(grain.mul(node(vDetail).z).add(1))
     const color = vec3(vColor).toVar()
     const soil = node(vDepth).y
     // as wide as a pixel of the screen, or else the strip flickers far away
