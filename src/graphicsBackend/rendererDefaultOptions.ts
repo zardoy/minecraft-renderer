@@ -474,7 +474,7 @@ export const RENDERER_OPTIONS_META: Partial<Record<RendererDefaultOptionKey, Ren
   farLandDistance: {
     text: 'Far land distance',
     tooltip: 'How far the land reaches, in chunks from you. It only starts beyond the render distance, so a smaller value shows none.',
-    min: 8,
+    min: 4,
     max: 62,
     unit: ' chunks'
   },
