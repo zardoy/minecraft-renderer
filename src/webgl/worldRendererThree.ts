@@ -20,9 +20,7 @@ import { getMyHand } from '../three/hand'
 import { createHoldingBlock } from '../three/holdingBlockFactory'
 import type { IHoldingBlock } from '../three/holdingBlockTypes'
 import type { LoadChunkData } from '../worldView'
-import { getMesh } from '../three/entity/EntityMesh'
 import { resolveEntityHeadPose } from '../three/entity/entityHeadPose'
-import { armorModel } from '../three/entity/armorModels'
 import { disposeObject, loadThreeJsTextureFromBitmap } from '../three/threeJsUtils'
 import { CursorBlock } from '../three/world/cursorBlock'
 import { getItemUv } from '../three/appShared'
@@ -1024,6 +1022,7 @@ export class WorldRendererThree extends WorldRendererCommon {
       }
       globalLegacyBlendBuffer.suppressThreeDraw()
     }
+    this.chunkMeshManager.blockEntities.update()
     this.chunkMeshManager.markCullDirtyIfBufferStateChanged()
     this.chunkMeshManager.setLegacyCameraOrigin(camX, camY, camZ)
     this.chunkMeshManager.updateCullDirtyFromCamera(cam, camX, camY, camZ)
@@ -1117,43 +1116,6 @@ export class WorldRendererThree extends WorldRendererCommon {
     if (this.blockEffects.getSectionFadeMode() === 'off') return
     this.blockEffects.setSectionFadeWorldMinY(this.worldSizeParams.minY)
     this.blockEffects.updateSectionFade(nowMs)
-  }
-
-  renderHead(position: Vec3, rotation: number, isWall: boolean, blockEntity) {
-    let textureData: string
-    if (blockEntity.SkullOwner) {
-      textureData = blockEntity.SkullOwner.Properties?.textures?.[0]?.Value
-    } else {
-      textureData = blockEntity.profile?.properties?.find(p => p.name === 'textures')?.value
-    }
-    if (!textureData) return
-
-    try {
-      const decodedData = JSON.parse(Buffer.from(textureData, 'base64').toString())
-      let skinUrl = decodedData.textures?.SKIN?.url
-      const { skinTexturesProxy } = this.worldRendererConfig
-      if (skinTexturesProxy) {
-        skinUrl = skinUrl?.replace('http://textures.minecraft.net/', skinTexturesProxy).replace('https://textures.minecraft.net/', skinTexturesProxy)
-      }
-
-      const mesh = getMesh(this, skinUrl, armorModel.head as any)
-      const group = new THREE.Group()
-      if (isWall) {
-        mesh.position.set(0, 0.3125, 0.3125)
-      }
-      // move head model down as armor have a different offset than blocks
-      mesh.position.y -= 23 / 16
-      group.add(mesh)
-      group.rotation.set(0, -THREE.MathUtils.degToRad(rotation * (isWall ? 90 : 45 / 2)), 0)
-      group.scale.set(0.8, 0.8, 0.8)
-      // static: the group's matrix is computed once (and again when the scene origin moves), not composed every frame
-      group.matrixAutoUpdate = false
-      this.sceneOrigin.track(group, { updateMatrix: true })
-      group.position.set(position.x + 0.5, position.y + 0.045, position.z + 0.5)
-      return group
-    } catch (err) {
-      console.error('Error decoding player texture:', err)
-    }
   }
 
   updateShowChunksBorder(value: boolean) {

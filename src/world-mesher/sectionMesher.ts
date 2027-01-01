@@ -246,9 +246,9 @@ export class SectionMesher {
           const key = `${sx * 16 + x},${sy * 16 + y},${sz * 16 + z}`
           // the custom model is all there is to see
           if (customModels?.[key]) continue
-          if (blockEntity.kind === 'signs') found.signs[key] = blockEntity.meta
-          else if (blockEntity.kind === 'heads') found.heads[key] = blockEntity.meta
-          else found.banners[key] = { ...blockEntity.meta, blockLightNorm: this.blockLight(cell) / 15, skyLightNorm: this.skyLight(cell) / 15 }
+          const light = { blockLightNorm: this.blockLight(cell) / 15, skyLightNorm: this.skyLight(cell) / 15 }
+          if (blockEntity.kind === 'signs') found.signs[key] = { ...blockEntity.meta, ...light }
+          else found[blockEntity.kind][key] = { ...blockEntity.meta, ...light }
         }
       }
     }

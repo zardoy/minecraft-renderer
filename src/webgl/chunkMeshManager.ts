@@ -27,7 +27,7 @@ import { GlobalLegacyBuffer, type LegacySectionGeometry, type VisibleSectionSpan
 import { computeShaderSectionRaycastAabb, type ShaderSectionRaycastEntry } from '../three/sectionRaycastAabb'
 import type { WorldRendererThree } from './worldRendererThree'
 import { disposeObject } from '../three/threeJsUtils'
-import { BlockEntityObjects } from '../three/blockEntityObjects'
+import { BlockEntityObjects } from '../three/blockEntities/blockEntityObjects'
 import { SectionOcclusionCull, hsvToRgb } from './occlusion/sectionOcclusionCull'
 import { createSectionBorder, disposeSectionBorder } from '../three/world/sectionBorder'
 import { SectionFadePass } from './sectionFadePass'

@@ -1,20 +1,18 @@
-export interface SignMeta {
-  isWall: boolean
-  isHanging: boolean
-  rotation: number
-}
-export interface HeadMeta {
+interface Attached {
   isWall: boolean
   rotation: number
 }
-export interface BannerMeta {
-  isWall: boolean
-  /** The base colour comes from it. */
-  blockName: string
-  rotation: number
+/** Of its block, 0 to 1. */
+interface Lit {
   blockLightNorm: number
   skyLightNorm: number
 }
+interface Sign extends Attached {
+  isHanging: boolean
+}
+export type SignMeta = Sign & Lit
+export type HeadMeta = Attached & Lit
+export type BannerMeta = Attached & Lit
 
 /** By position, "x,y,z". */
 export interface BlockEntityMetadata {
@@ -23,10 +21,7 @@ export interface BlockEntityMetadata {
   banners: Record<string, BannerMeta>
 }
 
-export type BlockEntity =
-  | { kind: 'signs'; meta: SignMeta }
-  | { kind: 'heads'; meta: HeadMeta }
-  | { kind: 'banners'; meta: Omit<BannerMeta, 'blockLightNorm' | 'skyLightNorm'> }
+export type BlockEntity = { kind: 'signs'; meta: Sign } | { kind: 'heads' | 'banners'; meta: Attached }
 
 type Properties = Readonly<Record<string, unknown>>
 
@@ -46,6 +41,6 @@ export const blockEntityOf = (name: string, properties: Properties): BlockEntity
   }
   if (name.includes('_banner')) {
     const isWall = name.endsWith('_wall_banner')
-    return { kind: 'banners', meta: { isWall, blockName: name, rotation: rotation(isWall, SIGN_FACING) } }
+    return { kind: 'banners', meta: { isWall, rotation: rotation(isWall, SIGN_FACING) } }
   }
 }

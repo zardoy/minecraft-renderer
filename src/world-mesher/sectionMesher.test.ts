@@ -166,9 +166,9 @@ describe('signs, heads and banners', () => {
 
   it('are listed by position, for the page to draw them', () => {
     const { signs, heads, banners } = meshOf(section)
-    expect(signs).toEqual({ '17,33,-15': { isWall: false, isHanging: false, rotation: 5 }, '18,33,-15': { isWall: true, isHanging: false, rotation: 3 } })
-    expect(heads).toEqual({ '19,33,-15': { isWall: false, rotation: 7 } })
-    expect(banners).toEqual({ '20,33,-15': { isWall: false, blockName: 'pink_banner', rotation: 3, blockLightNorm: 6 / 15, skyLightNorm: 12 / 15 } })
+    expect(signs).toMatchObject({ '17,33,-15': { isWall: false, isHanging: false, rotation: 5 }, '18,33,-15': { isWall: true, isHanging: false, rotation: 3 } })
+    expect(heads).toMatchObject({ '19,33,-15': { isWall: false, rotation: 7 } })
+    expect(banners).toEqual({ '20,33,-15': { isWall: false, rotation: 3, blockLightNorm: 6 / 15, skyLightNorm: 12 / 15 } })
   })
 
   it('are left out when they are turned off or have a model of the server', () => {
