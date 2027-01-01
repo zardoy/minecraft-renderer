@@ -299,7 +299,8 @@ export class EntityLightController {
     const next: ControlledMaterial[] = []
     const seen = new Set<THREE.Material>()
     root.traverse(child => {
-      if (child.name === 'debug') return
+      // names have to be readable at night
+      if (child.name === 'debug' || child.name === 'nametag') return
       const raw = (child as THREE.Mesh).material
       if (!raw) return
       const list = Array.isArray(raw) ? raw : [raw]

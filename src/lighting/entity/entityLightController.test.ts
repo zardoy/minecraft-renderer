@@ -112,6 +112,19 @@ describe('EntityLightController', () => {
     expect(debugMat.color.getHex()).toBe(0x00_ff_00)
   })
 
+  it('leaves name tags as they are, at night too', () => {
+    const { controller } = makeController(() => DARK)
+    const root = new THREE.Group()
+    const body = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshLambertMaterial())
+    const nameTag = new THREE.Sprite(new THREE.SpriteMaterial())
+    nameTag.name = 'nametag'
+    root.add(body, nameTag)
+    controller.register(root)
+    controller.update(root, { x: 8, y: 64, z: 8 })
+    expect(body.material.color.r).toBeLessThan(0.5)
+    expect(nameTag.material.color.r).toBe(1)
+  })
+
   it('updates existing entities across entity/world lighting toggles without tint accumulation', () => {
     const { controller, setLightingEnabled } = makeController(() => DARK)
     const material = new THREE.MeshBasicMaterial({ color: 0xb5_6d_51 })
