@@ -752,7 +752,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   }
 
   destroy(): void {
-    this.entities.clear()
+    this.entities.dispose()
     this.blockEntities.dispose()
     this.media.onWorldGone()
     this.modules.dispose()

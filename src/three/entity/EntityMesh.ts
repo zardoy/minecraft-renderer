@@ -702,11 +702,6 @@ export class EntityMesh {
     }
   }
 
-  update(deltaTime: number) {
-    // Animation updates are now handled by onBeforeRender callback
-    // This method is kept for compatibility but no longer needed
-  }
-
   static getStaticData(name: string): { boneNames: string[] } {
     name = getEntityMapping(name) || name
     if (externalModels[name]) {
