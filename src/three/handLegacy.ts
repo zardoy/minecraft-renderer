@@ -21,7 +21,7 @@ export const getMyHand = async (image?: string, userName?: string) => {
   newMap.minFilter = THREE.NearestFilter
   // right arm
   const box = new THREE.BoxGeometry()
-  const material = new THREE.MeshStandardMaterial()
+  const material = new THREE.MeshLambertMaterial()
   const slim = false
   const mesh = new THREE.Mesh(box, material)
   mesh.scale.x = slim ? 3 : 4

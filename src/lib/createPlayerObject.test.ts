@@ -6,9 +6,28 @@ vi.mock('./utils/skins', () => ({
 }))
 
 import { PlayerObject } from 'skinview3d'
+import * as THREE from 'three'
 import { configurePlayerSkinMaterials } from './createPlayerObject'
 
 describe('configurePlayerSkinMaterials', () => {
+  it('draws every part with a cheap material that gets the texture', () => {
+    const playerObject = new PlayerObject()
+    configurePlayerSkinMaterials(playerObject)
+    const texture = new THREE.Texture()
+    for (const part of [playerObject.skin, playerObject.cape, playerObject.elytra, playerObject.ears]) part.map = texture
+
+    let meshes = 0
+    playerObject.traverse(object => {
+      if (!(object instanceof THREE.Mesh)) return
+      meshes++
+      expect(object.material).toBeInstanceOf(THREE.MeshLambertMaterial)
+      expect(object.material.map).toBe(texture)
+    })
+    expect(meshes).toBeGreaterThan(14)
+    const { material } = playerObject.cape.cape as THREE.Mesh as any
+    expect([material.side, material.transparent, material.alphaTest]).toEqual([THREE.DoubleSide, true, 1e-5])
+  })
+
   it('configures cutout materials and log-depth bias on arm/leg mats only', () => {
     const playerObject = new PlayerObject()
     const skin = playerObject.skin as any

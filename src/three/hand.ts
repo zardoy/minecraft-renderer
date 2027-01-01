@@ -26,7 +26,7 @@ export const getMyHand = async (image?: string, userName?: string) => {
   // Exact replica of vanilla's Cube: addBox(-3, -2, -2, 4, 12, 4) at texOffs(40, 16)
   const box = createVanillaCubeGeometry(40, 16, slim ? -2 : -3, -2, -2, pixelWidth, 12, 4, 64, 64)
 
-  const material = new THREE.MeshStandardMaterial()
+  const material = new THREE.MeshLambertMaterial()
   material.map = newMap
   material.needsUpdate = true
 

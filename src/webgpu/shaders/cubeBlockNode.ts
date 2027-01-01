@@ -92,11 +92,12 @@ function selectVec3(table: readonly (readonly [number, number, number])[], idx: 
 }
 
 /** Mirrors `applyLightmap` in blockEntityLighting.ts / APPLY_LIGHTMAP_GLSL. */
-export const applyLightmapTsl = (L: any, u: CubeBlockUniforms) => {
+export const applyLightmapTsl = (L: any, u: Pick<CubeBlockUniforms, 'lightCurve' | 'minBrightness' | 'lightGamma'>) => {
   const curved = L.div(float(4).sub(L.mul(3)))
   const shaped = mix(L, curved, u.lightCurve)
-  const lifted = mix(u.minBrightness, float(1), shaped)
-  return clamp(pow(lifted, u.lightGamma), 0, 1)
+  const lifted = node(mix(u.minBrightness, float(1), shaped)).toVar()
+  // 1 is the default, and a power for every pixel takes a weak phone 2 ms per frame
+  return clamp(select(u.lightGamma.equal(1), lifted, pow(lifted, u.lightGamma)), 0, 1)
 }
 
 /** Mirrors `sideShadingFromFaceId`. */

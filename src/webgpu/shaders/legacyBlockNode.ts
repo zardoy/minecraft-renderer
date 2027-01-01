@@ -30,8 +30,6 @@ import {
   mix,
   max,
   min,
-  clamp,
-  pow,
   smoothstep,
   select,
   Discard
@@ -39,6 +37,7 @@ import {
 
 import { ivec2n, node, storageTyped } from './tslCompat'
 import { createFogDirections, fogDistanceTsl } from './fogNode'
+import { applyLightmapTsl } from './cubeBlockNode'
 import { colorGrade, emissionAlpha, plantSway, quadSkyLight, shadowCoord, withHeldLight } from './blockEffectsNode'
 import type { BlockEffectsGPU } from '../blockEffectsGPU'
 import { SECTION_INDEX_MASK, SECTION_INDEX_SHIFT, SWAY_LEVEL_SHIFT, WATER_CORNER, type GlobalLegacyBufferGPU } from '../globalLegacyBufferGPU'
@@ -216,10 +215,7 @@ export function createLegacyBlockNodeMaterial(
     let sky: any = openSky
     if (fx && vShadowCoord && vRelativePos) sky = node(quadSkyLight(sky, vShadowCoord, vRelativePos, fx)).toVar()
     const L = max(vBlock, sky)
-    const curved = L.div(float(4).sub(L.mul(3)))
-    const shaped = mix(L, curved, u.lightCurve)
-    const lifted = mix(u.minBrightness, float(1), shaped)
-    const brightness = clamp(pow(lifted, u.lightGamma), 0, 1)
+    const brightness = applyLightmapTsl(L, u)
 
     const lit = baseColor.rgb.mul(vColor).mul(brightness)
     // with bloom on, the alpha of opaque pixels carries how much they glow

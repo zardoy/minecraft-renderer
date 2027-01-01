@@ -414,7 +414,7 @@ export function createItemMesh(
       const shared = acquireSharedItemGeometry(sourceTexture as THREE.Texture<HTMLImageElement | ImageBitmap>, textureInfo, depth)
 
       // one material per mesh: entity lighting changes material.color per entity
-      const material = new THREE.MeshStandardMaterial({
+      const material = new THREE.MeshLambertMaterial({
         map: shared.texture,
         side: THREE.DoubleSide,
         transparent: true,
@@ -453,12 +453,12 @@ export function createItemMesh(
   itemsTextureFlipped.needsUpdate = true
   itemsTextureFlipped.offset.set(u + sizeX, 1 - v - sizeY)
 
-  const material = new THREE.MeshStandardMaterial({
+  const material = new THREE.MeshLambertMaterial({
     map: itemsTexture,
     transparent: true,
     alphaTest: 0.1
   })
-  const materialFlipped = new THREE.MeshStandardMaterial({
+  const materialFlipped = new THREE.MeshLambertMaterial({
     map: itemsTextureFlipped,
     transparent: true,
     alphaTest: 0.1

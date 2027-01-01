@@ -75,7 +75,7 @@ export const RENDERER_DEFAULT_OPTIONS = {
   heldLight: true as boolean,
   /** Animated block textures (water, lava, fire, portals...): off keeps the first frame, basic switches frames, smooth also blends them like vanilla */
   animatedTextures: 'smooth' as 'off' | 'basic' | 'smooth',
-  mipmapLevels: 4,
+  mipmapLevels: GPU_DEFAULTS.mipmapLevels as number,
   sunShadows: GPU_DEFAULTS.sunShadows,
   sunShadowsDistance: 64,
   antialiasing: 'off' as 'off' | 'fxaa',
