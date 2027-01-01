@@ -50,7 +50,7 @@ const draw = () => {
   return drawn
 }
 
-/** Where the triangles end up, without those of size 0. */
+/** Where the triangles end up. */
 const boxOf = ({ geometry, skeleton }: THREE.SkinnedMesh) => {
   const box = new THREE.Box3()
   const { position, skinIndex } = geometry.attributes
@@ -58,10 +58,8 @@ const boxOf = ({ geometry, skeleton }: THREE.SkinnedMesh) => {
   const matrix = new THREE.Matrix4()
   const index = geometry.index!.array
   for (let i = 0; i < geometry.drawRange.count; i += 3) {
-    if (index[i] === index[i + 1]) continue
     for (let j = i; j < i + 3; j++) {
       matrix.fromArray(skeleton.boneMatrices!, skinIndex!.getX(index[j]!) * 16)
-      if (matrix.elements[15] === 0) continue
       box.expandByPoint(corner.fromBufferAttribute(position as THREE.BufferAttribute, index[j]!).applyMatrix4(matrix))
     }
   }
@@ -103,7 +101,7 @@ test('an entity out of the scene is not drawn', () => {
   const { root } = addMob()
   const [all] = draw()
   root.removeFromParent()
-  draw()
+  expect(draw()).toEqual([])
   expect(boxOf(all!).isEmpty()).toBe(true)
 })
 

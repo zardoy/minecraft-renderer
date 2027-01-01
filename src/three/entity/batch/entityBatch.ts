@@ -130,6 +130,7 @@ export class EntityBatch {
       if (known.isChanged) this.findParts(root, known)
       for (const part of known.parts.values()) this.updatePart(root, part)
     }
+    for (const mesh of this.meshes.values()) mesh.update()
     if (this.pictures.isFull && performance.now() - this.emptiedAt > EMPTY_PICTURES_EVERY_MS) this.emptyPictures()
   }
 

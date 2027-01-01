@@ -10,8 +10,9 @@ export type DrawnPart = {
   shape: PartShape
   color: THREE.Color
   vertexStart: number
-  indexStart: number
   matrixStart: number
+  /** Its triangles in the buffer of all parts. */
+  indices: Uint32Array
   isShown: boolean
 }
 
@@ -64,11 +65,7 @@ class PartMatrices extends THREE.Skeleton {
     const matrices = this.boneMatrices as Float32Array | null
     if (!matrices) return
     for (const part of this.parts) {
-      const isShown = isVisible(part.mesh, part.root)
-      if (isShown) this.write(part, matrices)
-      // nothing is left of it at size 0
-      else if (part.isShown) matrices.fill(0, part.matrixStart * 16, (part.matrixStart + matrixCount(part.shape)) * 16)
-      part.isShown = isShown
+      if (part.isShown) this.write(part, matrices)
     }
     if (this.boneTexture) this.boneTexture.needsUpdate = true
   }
@@ -92,8 +89,11 @@ export class PartsMesh {
   readonly mesh: THREE.SkinnedMesh<THREE.BufferGeometry, THREE.Material>
   private readonly parts = new Set<DrawnPart>()
   private vertices!: Ranges
-  private indices!: Ranges
+  /** Parts came or went, or are in other places. */
+  private isChanged = false
   private matrices!: Ranges
+  /** Of all parts, also those that are not visible. */
+  private indexCount = 0
 
   constructor(material: THREE.Material) {
     this.mesh = new THREE.SkinnedMesh(new THREE.BufferGeometry(), material)
@@ -109,35 +109,66 @@ export class PartsMesh {
   }
 
   add(mesh: THREE.Mesh, root: THREE.Object3D, shape: PartShape): DrawnPart {
-    const part: DrawnPart = { mesh, root, shape, color: new THREE.Color(Number.NaN, 0, 0), vertexStart: 0, indexStart: 0, matrixStart: 0, isShown: false }
-    if (!this.place(part)) {
-      const needed = { vertices: vertexCount(shape), indices: shape.indices.length, matrices: matrixCount(shape) }
+    const part: DrawnPart = {
+      mesh,
+      root,
+      shape,
+      color: new THREE.Color(Number.NaN, 0, 0),
+      vertexStart: 0,
+      matrixStart: 0,
+      indices: new Uint32Array(),
+      isShown: false
+    }
+    this.indexCount += shape.indices.length
+    const indices = this.mesh.geometry.index!.count
+    if (this.indexCount > indices || !this.place(part)) {
+      const needed = { vertices: vertexCount(shape), matrices: matrixCount(shape) }
       for (const { shape } of this.parts) {
         needed.vertices += vertexCount(shape)
-        needed.indices += shape.indices.length
         needed.matrices += matrixCount(shape)
       }
-      const { vertices, indices, matrices } = this
-      const room = (count: number, { capacity }: Ranges) => (count * 1.5 > capacity ? capacity * 2 ** Math.ceil(Math.log2((count * 1.5) / capacity)) : capacity)
-      this.makeRoom(room(needed.vertices, vertices), room(needed.indices, indices), room(needed.matrices, matrices))
+      const { vertices, matrices } = this
+      const room = (count: number, capacity: number) => (count * 1.5 > capacity ? capacity * 2 ** Math.ceil(Math.log2((count * 1.5) / capacity)) : capacity)
+      this.makeRoom(room(needed.vertices, vertices.capacity), room(this.indexCount, indices), room(needed.matrices, matrices.capacity))
       for (const other of this.parts) this.place(other)
       this.place(part)
     }
     this.parts.add(part)
-    this.partsChanged()
+    this.isChanged = true
     return part
   }
 
   remove(part: DrawnPart): void {
     if (!this.parts.delete(part)) return
-    const { shape, vertexStart, indexStart, matrixStart } = part
-    const index = this.mesh.geometry.index!
-    ;(index.array as Uint32Array).fill(0, indexStart, indexStart + shape.indices.length)
-    changed(index, indexStart, shape.indices.length)
+    const { shape, vertexStart, matrixStart } = part
+    this.indexCount -= shape.indices.length
     this.vertices.giveBack(vertexStart, vertexCount(shape))
-    this.indices.giveBack(indexStart, shape.indices.length)
     this.matrices.giveBack(matrixStart, matrixCount(shape))
-    this.partsChanged()
+    this.isChanged = true
+  }
+
+  /** Once per frame: what is not visible is not in the draw call, the graphics card would go through all of its vertices. */
+  update(): void {
+    let { isChanged } = this
+    for (const part of this.parts) {
+      const isShown = isVisible(part.mesh, part.root)
+      if (isShown === part.isShown) continue
+      part.isShown = isShown
+      isChanged = true
+    }
+    if (!isChanged) return
+    this.isChanged = false
+    const { geometry } = this.mesh
+    const index = geometry.index!
+    let end = 0
+    for (const { isShown, indices } of this.parts) {
+      if (!isShown) continue
+      index.array.set(indices, end)
+      end += indices.length
+    }
+    this.mesh.visible = end > 0
+    geometry.setDrawRange(0, end)
+    if (end > 0) changed(index, 0, end)
   }
 
   setColor(part: DrawnPart, color: THREE.Color): void {
@@ -153,14 +184,8 @@ export class PartsMesh {
     this.mesh.skeleton.dispose()
   }
 
-  private partsChanged(): void {
-    this.mesh.visible = this.parts.size > 0
-    this.mesh.geometry.setDrawRange(0, this.indices.end)
-  }
-
   private makeRoom(vertices: number, indices: number, matrices: number): void {
     this.vertices = new Ranges(vertices)
-    this.indices = new Ranges(indices)
     this.matrices = new Ranges(matrices)
     const geometry = new THREE.BufferGeometry()
     geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(vertices * 3), 3))
@@ -182,11 +207,12 @@ export class PartsMesh {
     const { shape } = part
     const count = vertexCount(shape)
     const vertexStart = this.vertices.take(count)
-    const indexStart = this.indices.take(shape.indices.length)
     const matrixStart = this.matrices.take(matrixCount(shape))
     // not given back: everything gets a new place then
-    if (vertexStart === undefined || indexStart === undefined || matrixStart === undefined) return false
-    Object.assign(part, { vertexStart, indexStart, matrixStart, isShown: true })
+    if (vertexStart === undefined || matrixStart === undefined) return false
+    part.vertexStart = vertexStart
+    part.matrixStart = matrixStart
+    part.indices = Uint32Array.from(shape.indices, index => vertexStart + index)
 
     const { position, normal, uv, skinIndex } = this.mesh.geometry.attributes as Record<string, THREE.BufferAttribute>
     for (const [attribute, values] of [[position, shape.positions] as const, [normal, shape.normals] as const, [uv, shape.uvs] as const]) {
@@ -195,9 +221,6 @@ export class PartsMesh {
     }
     for (let i = 0; i < count; i++) skinIndex!.array[(vertexStart + i) * 4] = matrixStart + (shape.vertexBones?.[i] ?? 0)
     changed(skinIndex!, vertexStart, count)
-    const index = this.mesh.geometry.index!
-    for (let i = 0; i < shape.indices.length; i++) index.array[indexStart + i] = vertexStart + shape.indices[i]!
-    changed(index, indexStart, shape.indices.length)
     if (!Number.isNaN(part.color.r)) this.writeColor(part)
     return true
   }

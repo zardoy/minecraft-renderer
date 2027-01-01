@@ -2,7 +2,7 @@ import * as THREE from 'three'
 import { LineMaterial, LineSegmentsGeometry, Wireframe } from 'three-stdlib'
 import { PlayerObject } from 'skinview3d'
 import { configurePlayerSkinMaterials } from '../lib/playerSkinMaterials'
-import { createPartsMaterial } from '../three/entity/batch/entityBatch'
+import { BATCHED_LAYER, createPartsMaterial } from '../three/entity/batch/entityBatch'
 import { PartsMesh } from '../three/entity/batch/partsMesh'
 import { createEntityMaterial, createFixedNameTagMaterial, createNameTagSpriteMaterial } from '../three/entity/entityMaterials'
 
@@ -104,9 +104,12 @@ export class ShaderWarmup {
     const mob = new THREE.MeshBasicMaterial({ map: this.texture, transparent: true, alphaTest: 0.1 })
     for (const material of [createEntityMaterial(), mob, layer1Material!, layer1MaterialBiased!, layer2Material!, layer2MaterialBiased!]) {
       const parts = new PartsMesh(createPartsMaterial(material, this.texture))
-      parts.add(new THREE.Mesh(), this.group, shape)
+      const part = new THREE.Mesh()
+      part.layers.set(BATCHED_LAYER)
+      this.group.add(part, parts.mesh)
+      parts.add(part, part, shape)
+      parts.update()
       this.parts.push(parts)
-      this.group.add(parts.mesh)
     }
   }
 
