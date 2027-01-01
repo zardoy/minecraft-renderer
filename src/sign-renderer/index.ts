@@ -1,27 +1,4 @@
 import type { ChatMessage } from 'prismarine-chat'
-import { createCanvas } from '../lib/utils'
-
-type SignBlockEntity =
-  | {
-      Color?: string
-      GlowingText?: 0 | 1
-      Text1?: string
-      Text2?: string
-      Text3?: string
-      Text4?: string
-    }
-  | {
-      // todo
-      is_waxed?: 0 | 1
-      front_text: {
-        color: string
-        messages: string[]
-        // todo
-        has_glowing_text?: 0 | 1
-      }
-      // todo
-      // back_text: {}
-    }
 
 type JsonEncodedType = string | null | Record<string, any>
 
@@ -51,44 +28,6 @@ const LEGACY_COLORS = {
   light_purple: '#FF55FF',
   yellow: '#FFFF55',
   white: '#FFFFFF'
-}
-
-export const renderSign = (
-  blockEntity: SignBlockEntity,
-  isHanging: boolean,
-  PrismarineChat: typeof ChatMessage,
-  ctxHook = ctx => {},
-  canvasCreator = (width, height): OffscreenCanvas => {
-    return createCanvas(width, height)
-  }
-) => {
-  // todo don't use texture rendering, investigate the font rendering when possible
-  // or increase factor when needed
-  const factor = 40
-  const fontSize = 1.6 * factor
-  const signboardY = [16, 9]
-  const heightOffset = signboardY[0] - signboardY[1]
-  const heightScalar = heightOffset / 16
-  // todo the text should be clipped based on it's render width (needs investigate)
-
-  const texts =
-    'front_text' in blockEntity ? /* > 1.20 */ blockEntity.front_text.messages : [blockEntity.Text1, blockEntity.Text2, blockEntity.Text3, blockEntity.Text4]
-
-  if (!texts.some(text => text !== 'null')) {
-    return undefined
-  }
-
-  const canvas = canvasCreator(16 * factor, heightOffset * factor)
-
-  const _ctx = canvas.getContext('2d')!
-
-  ctxHook(_ctx)
-  const defaultColor = ('front_text' in blockEntity ? blockEntity.front_text.color : blockEntity.Color) || 'black'
-  for (const [lineNum, text] of texts.slice(0, 4).entries()) {
-    if (text === 'null') continue
-    renderComponent(text, PrismarineChat, canvas, fontSize, defaultColor, fontSize * (lineNum + 1) + (isHanging ? 0 : -8))
-  }
-  return canvas
 }
 
 export const renderComponent = (

@@ -58,7 +58,7 @@ import { ScreenOverlay } from './screenOverlay'
 import type { ItemSpecificContextProperties } from '../playerState/types'
 import { DocumentRendererGPU, type FrameStats } from './documentRendererGPU'
 import { averageTiles } from '../world-mesher/landColors'
-import { BlockEntityObjects } from '../three/blockEntityObjects'
+import { BlockEntityObjects } from '../three/blockEntities/blockEntityObjects'
 import { FarLandLayer } from './farLand/farLandLayer'
 import { COARSE_AT_ONCE, landAtOnce } from './farLand/landPace'
 import type { GlobalLegacyBufferGPU, LegacySectionGeometry } from './globalLegacyBufferGPU'
@@ -483,10 +483,11 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
   }
 
   /** Like the blocks around them: with their chunk, and not where the camera cannot see into. */
-  private updateBlockEntityVisibility(): void {
-    for (const [key, { group }] of this.blockEntities.groups) {
-      const [x, y, z] = key.split(',').map(Number) as [number, number, number]
-      group.visible = !!this.finishedChunks[`${x},${z}`] && this.isPositionOcclusionVisible(x, y, z)
+  private updateBlockEntities(): void {
+    this.blockEntities.update()
+    for (const { group, origin, chunkKey } of this.blockEntities.groups.values()) {
+      if (group.children.length === 0) continue
+      group.visible = !!this.finishedChunks[chunkKey] && this.isPositionOcclusionVisible(origin.x, origin.y, origin.z)
     }
   }
 
@@ -606,6 +607,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     this.skyLevel = skyLevel
     this.documentRenderer.setSkyLevel(skyLevel)
     this.blockEntities.lights.setSkyLevel(skyLevel)
+    this.entityLightController.setSkyLevel(skyLevel)
   }
 
   /**
@@ -644,7 +646,7 @@ export class WorldRendererWebGPU extends WorldRendererCommon {
     // from where the third-person camera is, not the player: it can see sections around a corner that the player cannot
     if (this.playerStateUtils.isThirdPerson()) from.add(camera.getWorldPosition(this._cameraOffset))
     this.documentRenderer.updateOcclusion(this.isSmartCullEnabled(), Math.floor(from.x / 16), Math.floor(from.y / 16), Math.floor(from.z / 16))
-    this.updateBlockEntityVisibility()
+    this.updateBlockEntities()
     // it would need a depth pyramid per eye
     this.documentRenderer.depthCulling = this.cameraGroupVr ? 'off' : this.worldRendererConfig.depthCulling
     this.blockAnimations?.update(this.atlasFrames, start, this.worldRendererConfig.animatedTextures)
