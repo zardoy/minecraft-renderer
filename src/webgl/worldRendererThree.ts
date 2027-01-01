@@ -1190,6 +1190,7 @@ export class WorldRendererThree extends WorldRendererCommon {
   destroy(): void {
     this.performanceMonitor?.reset()
     this.chunkMeshManager.dispose()
+    this.entities.dispose()
     this.blockAnimations?.dispose()
     this.modules.dispose()
     this.blockEffects.dispose()

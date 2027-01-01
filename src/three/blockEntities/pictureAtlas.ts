@@ -5,8 +5,9 @@ export type AtlasPlace = { x: number; y: number; width: number; height: number }
 
 export type Picture = { width: number; height: number; /** RGBA, top row first. */ pixels: Uint8ClampedArray | Uint8Array }
 
-/** Repeats the edge of a picture around it, so that its smaller copies do not take the colour of its neighbours. */
-const PADDING = 4
+/** How far the edge of a picture is repeated around it, so that its smaller copies do not take the colour of its neighbours. */
+const SMOOTH_PADDING = 4
+const SHARP_PADDING = 1
 const FIRST_SIZE = 512
 const MAX_SIZE = 2048
 
@@ -24,11 +25,18 @@ export class PictureAtlas {
   private readonly places = new Map<string, AtlasPlace>()
   private readonly rows: Array<{ y: number; height: number; usedWidth: number }> = []
 
-  constructor(private readonly maxSize = MAX_SIZE) {
+  private readonly padding: number
+
+  /** `isSmooth`: smaller copies for what is far away. */
+  constructor(
+    private readonly maxSize = MAX_SIZE,
+    isSmooth = true
+  ) {
+    this.padding = isSmooth ? SMOOTH_PADDING : SHARP_PADDING
     this.texture = new THREE.DataTexture(this.pixels, this.size, this.size)
     this.texture.magFilter = THREE.NearestFilter
-    this.texture.minFilter = THREE.LinearMipmapLinearFilter
-    this.texture.generateMipmaps = true
+    this.texture.minFilter = isSmooth ? THREE.LinearMipmapLinearFilter : THREE.NearestFilter
+    this.texture.generateMipmaps = isSmooth
     this.textureChanged()
   }
 
@@ -38,8 +46,9 @@ export class PictureAtlas {
 
   /** Nothing when it is full. */
   add(key: string, picture: Picture): AtlasPlace | undefined {
-    const width = picture.width + PADDING * 2
-    const height = picture.height + PADDING * 2
+    const { padding } = this
+    const width = picture.width + padding * 2
+    const height = picture.height + padding * 2
     let corner = this.findRoom(width, height)
     while (!corner && this.size < this.maxSize) {
       this.grow()
@@ -47,7 +56,7 @@ export class PictureAtlas {
     }
     if (!corner) return undefined
     this.write(picture, corner.x, corner.y)
-    const place = { x: corner.x + PADDING, y: corner.y + PADDING, width: picture.width, height: picture.height }
+    const place = { x: corner.x + padding, y: corner.y + padding, width: picture.width, height: picture.height }
     this.places.set(key, place)
     return place
   }
@@ -100,10 +109,11 @@ export class PictureAtlas {
   }
 
   private write({ width, height, pixels }: Picture, left: number, top: number): void {
-    const clamp = (value: number, size: number) => Math.min(Math.max(value - PADDING, 0), size - 1)
-    for (let y = 0; y < height + PADDING * 2; y++) {
+    const { padding } = this
+    const clamp = (value: number, size: number) => Math.min(Math.max(value - padding, 0), size - 1)
+    for (let y = 0; y < height + padding * 2; y++) {
       const row = clamp(y, height) * width
-      for (let x = 0; x < width + PADDING * 2; x++) {
+      for (let x = 0; x < width + padding * 2; x++) {
         const from = (row + clamp(x, width)) * 4
         const to = ((top + y) * this.size + left + x) * 4
         for (let channel = 0; channel < 4; channel++) this.pixels[to + channel] = pixels[from + channel]!

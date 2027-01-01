@@ -45,6 +45,8 @@ import {
   isRideableMinecartEntityName
 } from './entity/interpolationPolicy'
 import { getMesh } from './entity/EntityMesh'
+import { EntityView, restWhileHidden } from './entity/entityView'
+import { BATCHED_LAYER, EntityBatch } from './entity/batch/entityBatch'
 import { createFixedNameTagMaterial, createNameTagSpriteMaterial } from './entity/entityMaterials'
 import {
   HORSE_HEAD_ANIMATION_USER_DATA_KEY,
@@ -310,6 +312,9 @@ const addNametag = (entity, options: { fontFamily: string }, mesh, version: stri
   return nameTag
 }
 
+/** What somebody holds is this far out of the entity, and a name tag this far above. */
+const HELD_ITEM_REACH = 1.5
+
 /** Player nametags are placed above the skin model and scaled up; text_display/mob nametags are not. */
 function applyPlayerNametagTransform(nametag: THREE.Object3D | undefined, playerObject: { position: THREE.Vector3; scale: THREE.Vector3 }) {
   if (!nametag) return
@@ -401,6 +406,7 @@ export type EntitiesHost = Pick<
   | 'camera'
   | 'cameraWorldPos'
   | 'cameraShake'
+  | 'cameraGroupVr'
   | 'getCameraPosition'
   | 'material'
   | 'itemsTexture'
@@ -432,6 +438,9 @@ export class Entities {
   itemFrameMaps = {} as Record<number, Array<THREE.Mesh<THREE.PlaneGeometry, THREE.MeshLambertMaterial>>>
   pendingModelOverrides = new Map<string, { parts: EntityModelOverridePart[] }>()
   private boatPaddleScratch = createBoatPaddlePivotScratch()
+  /** Draws the bodies of all entities. */
+  private readonly batch = new EntityBatch(() => this.worldRenderer.scene)
+  private readonly view = new EntityView()
 
   get entitiesByName(): Record<string, SceneEntity[]> {
     const byName: Record<string, SceneEntity[]> = {}
@@ -472,6 +481,7 @@ export class Entities {
     if (!this.playerEntity) {
       // Create the player entity similar to how normal entities are created
       const group = new THREE.Group() as unknown as SceneEntity
+      restWhileHidden(group)
       group.originalEntity = { ...playerData, name: 'player' } as SceneEntity['originalEntity']
 
       const wrapper = new THREE.Group()
@@ -503,8 +513,14 @@ export class Entities {
     this.invalidateEntityLight(this.playerEntity)
   }
 
+  dispose() {
+    this.clear()
+    this.batch.dispose()
+  }
+
   clear() {
     this.worldRenderer.entityLightController?.clear()
+    this.batch.clear()
     for (const mesh of Object.values(this.entities)) {
       this.worldRenderer.sceneOrigin.removeAndUntrack(mesh)
       disposeObject(mesh)
@@ -567,7 +583,7 @@ export class Entities {
     const targets = entity ? [entity] : [...Object.values(this.entities), ...(this.playerEntity ? [this.playerEntity] : [])]
     for (const ent of targets) {
       if (attached) {
-        if (!this.worldRenderer.scene.children.includes(ent)) this.worldRenderer.scene.add(ent)
+        if (ent.parent !== this.worldRenderer.scene) this.worldRenderer.scene.add(ent)
       } else {
         this.worldRenderer.scene.remove(ent)
       }
@@ -593,6 +609,8 @@ export class Entities {
     const dt = Math.min(this.clock.getDelta(), 1 / 30)
     const botPos = this.worldRenderer.viewerChunkPosition
     const VISIBLE_DISTANCE = 10 * 10
+    // in VR the head looks around, this camera does not turn with it
+    this.view.update(this.worldRenderer.cameraGroupVr ? undefined : this.worldRenderer.camera)
 
     for (const [entityIdRaw, entity] of [...Object.entries(this.entities), ['player_entity', this.playerEntity] as [string, SceneEntity | null]]) {
       if (!entity) continue
@@ -650,12 +668,6 @@ export class Entities {
         applyNetworkHeadPitch(playerObject, entity.userData)
       }
 
-      entity.traverse(child => {
-        if (child instanceof Entity.EntityMesh) {
-          child.update(dt)
-        }
-      })
-
       if (!isPlayerEntity && botPos && entity.position) {
         // `entity.position` is a scene position (relative to the floating scene origin), the viewer position and the occlusion grid are in world coordinates:
         // with the origin away from (0, 0, 0) every entity was checked against the wrong section and was hidden (thrown pearls, arrows, mobs)
@@ -675,6 +687,7 @@ export class Entities {
         entity.visible = !!((distanceSquared < VISIBLE_DISTANCE || this.worldRenderer.shouldObjectVisible(entity)) && occlusionVisible)
 
         this.maybeRenderPlayerSkin(entityIdRaw)
+        if (entity.visible && !this.isInView(entity)) entity.visible = false
       }
 
       if (entity.userData.renderHints?.localVehicle) {
@@ -692,6 +705,16 @@ export class Entities {
     this.applyLocalThirdPersonPlayerRotation()
     this.updateBoatPaddleAnimations(dt)
     this.applyEntityLights()
+    this.batch.update()
+  }
+
+  private isInView({ position, originalEntity, children }: SceneEntity): boolean {
+    // these can be of any size, whatever the entity says
+    if (originalEntity['customModel'] || originalEntity.name?.endsWith('_display')) return true
+    const mesh = children.find(child => child.name === 'mesh')
+    const nameTag = mesh?.children.find(child => child.name === 'nametag')
+    const nameReach = nameTag ? (nameTag.scale.x * mesh!.scale.x) / 2 : 0
+    return this.view.sees(position, Math.max(originalEntity.height ?? 2, originalEntity.width ?? 2) + HELD_ITEM_REACH + nameReach)
   }
 
   private applyRemoteBoatPassengerRotations() {
@@ -800,11 +823,9 @@ export class Entities {
   private syncArmorPositions(entity: SceneEntity) {
     if (!entity.playerObject) return
 
-    // todo-low use property access for less loop iterations (small performance gain)
-    entity.traverse(armor => {
-      if (!armor.name.startsWith('geometry_armor_')) return
-
-      const { skin } = entity.playerObject!
+    const { skin } = entity.playerObject
+    for (const armor of entity.children) {
+      if (!armor.name.startsWith('geometry_armor_')) continue
 
       switch (armor.name) {
         case 'geometry_armor_head':
@@ -862,7 +883,7 @@ export class Entities {
           }
           break
       }
-    })
+    }
   }
 
   getPlayerObject(entityId: string | number) {
@@ -1247,6 +1268,7 @@ export class Entities {
       })
       this.onRemoveEntity(entity)
       this.worldRenderer.entityLightController?.unregister(e)
+      this.batch.remove(e)
       this.worldRenderer.sceneOrigin.removeAndUntrack(e)
       disposeObject(e)
       // todo dispose textures as well ?
@@ -1261,6 +1283,7 @@ export class Entities {
       this.beforeEntityAdded(entity)
 
       const group = new THREE.Group() as unknown as SceneEntity
+      restWhileHidden(group)
       group.originalEntity = entity
       if (
         entity.name === 'item' ||
@@ -1897,6 +1920,7 @@ export class Entities {
 
   onEntityMeshReady(mesh: THREE.Object3D) {
     this.worldRenderer.entityLightController?.invalidateFromDescendant(mesh)
+    this.batch.changedInside(mesh)
   }
 
   private entityLightSharedMaterials() {
@@ -1915,10 +1939,12 @@ export class Entities {
 
   private registerEntityLight(root: SceneEntity, entity: SceneEntity['originalEntity']) {
     this.worldRenderer.entityLightController?.register(root, this.entityLightMeta(entity), this.entityLightSharedMaterials())
+    this.batch.changed(root)
   }
 
   private invalidateEntityLight(root: THREE.Object3D) {
     this.worldRenderer.entityLightController?.invalidateMaterials(root)
+    this.batch.changed(root)
   }
 
   private applyEntityLights() {
@@ -1971,6 +1997,7 @@ export class Entities {
     // return any object from scene. raycast from camera
     const raycaster = new THREE.Raycaster()
     raycaster.setFromCamera(new THREE.Vector2(0, 0), this.worldRenderer.camera)
+    raycaster.layers.enable(BATCHED_LAYER)
     const intersects = raycaster.intersectObjects(this.worldRenderer.scene.children)
     return intersects[0]?.object
   }

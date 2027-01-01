@@ -2,6 +2,8 @@ import * as THREE from 'three'
 import { LineMaterial, LineSegmentsGeometry, Wireframe } from 'three-stdlib'
 import { PlayerObject } from 'skinview3d'
 import { configurePlayerSkinMaterials } from '../lib/playerSkinMaterials'
+import { BATCHED_LAYER, createPartsMaterial } from '../three/entity/batch/entityBatch'
+import { PartsMesh } from '../three/entity/batch/partsMesh'
 import { createEntityMaterial, createFixedNameTagMaterial, createNameTagSpriteMaterial } from '../three/entity/entityMaterials'
 
 /**
@@ -28,6 +30,7 @@ export class ShaderWarmup {
   private blockItemMesh: THREE.Mesh | undefined
   private readonly lineGeometry = new LineSegmentsGeometry().setPositions([0, 0, 0, 1, 1, 1])
   private readonly materials: THREE.Material[]
+  private readonly parts: PartsMesh[] = []
 
   constructor() {
     this.texture.needsUpdate = true
@@ -84,10 +87,30 @@ export class ShaderWarmup {
         this.group.add(object)
       }
     }
+    this.addBatchedEntities()
     // the block highlight outline (cursorBlock.ts): 96 ms frame on the iPhone when it compiled mid-game
     const lineMaterial = new LineMaterial({ color: 0x00_00_00, linewidth: 2 })
     this.materials.push(lineMaterial)
     this.group.add(new Wireframe(this.lineGeometry, lineMaterial))
+  }
+
+  /** What all entities are drawn with once their textures are loaded (entityBatch.ts). */
+  private addBatchedEntities() {
+    const player = new PlayerObject()
+    configurePlayerSkinMaterials(player)
+    const { layer1Material, layer1MaterialBiased, layer2Material, layer2MaterialBiased } = player.skin as unknown as Record<string, THREE.MeshLambertMaterial>
+    const { position, normal, uv } = this.geometry.attributes
+    const shape = { positions: position!.array, normals: normal!.array, uvs: uv!.array as Float32Array, indices: this.geometry.index!.array }
+    const mob = new THREE.MeshBasicMaterial({ map: this.texture, transparent: true, alphaTest: 0.1 })
+    for (const material of [createEntityMaterial(), mob, layer1Material!, layer1MaterialBiased!, layer2Material!, layer2MaterialBiased!]) {
+      const parts = new PartsMesh(createPartsMaterial(material, this.texture))
+      const part = new THREE.Mesh()
+      part.layers.set(BATCHED_LAYER)
+      this.group.add(part, parts.mesh)
+      parts.add(part, part, shape)
+      parts.update()
+      this.parts.push(parts)
+    }
   }
 
   /** Once per frame before rendering the scene: compiles when the scene state the variants depend on changed (and the first time). */
@@ -154,6 +177,7 @@ export class ShaderWarmup {
 
   dispose() {
     for (const material of this.materials) material.dispose()
+    for (const parts of this.parts) parts.dispose()
     this.geometry.dispose()
     this.skinnedGeometry.dispose()
     this.blockGeometry.dispose()
