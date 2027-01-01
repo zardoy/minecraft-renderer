@@ -3,6 +3,7 @@ import type { WorldRendererConfig } from '../graphicsBackend'
 import type { SoundSystem } from '../graphicsBackend/types'
 import type { CursorBlock } from './world/cursorBlock'
 import type { SceneOrigin } from './sceneOrigin'
+import { moveOnlyWhileHeard } from './browserSoundLock'
 import { ThreeJsSound } from './threeJsSound'
 import { isWebWorker } from '../lib/simpleUtils'
 import { loadThreeJsTextureFromUrlSync } from './threeJsUtils'
@@ -225,6 +226,7 @@ export class ThreeJsMedia {
       soundSystem.initAudioListener()
       if (!soundSystem.audioListener) throw new Error('Audio listener not initialized')
       positionalAudio = new THREE.PositionalAudio(soundSystem.audioListener)
+      moveOnlyWhileHeard(positionalAudio)
       positionalAudio.setRefDistance(6)
       positionalAudio.setVolume(volume)
       this.worldRenderer.sceneOrigin.addAndTrack(positionalAudio)

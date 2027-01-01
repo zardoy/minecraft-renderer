@@ -4,6 +4,8 @@ const mockSetVolume = vi.fn()
 const mockPlay = vi.fn()
 const loadAsyncDeferreds: Array<{ resolve: (buffer: unknown) => void }> = []
 
+const audioContext = vi.hoisted(() => ({ currentTime: 0, state: 'running' }))
+
 vi.mock('three', () => {
   class MockPositionalAudio {
     panner = {
@@ -16,6 +18,7 @@ vi.mock('three', () => {
       positionZ: { setValueAtTime: vi.fn() }
     }
 
+    context = audioContext
     position = { set: vi.fn() }
     matrixWorld = { decompose: vi.fn() }
     setBuffer = vi.fn()
@@ -29,7 +32,8 @@ vi.mock('three', () => {
   }
 
   class MockAudioListener {
-    context = { currentTime: 0 }
+    context = audioContext
+    updateMatrixWorld = vi.fn()
     removeFromParent = vi.fn()
   }
 
@@ -78,6 +82,24 @@ describe('ThreeJsSound', () => {
     mockSetVolume.mockClear()
     mockPlay.mockClear()
     loadAsyncDeferreds.length = 0
+    audioContext.state = 'running'
+  })
+
+  it('leaves out sounds while the browser keeps the sound off', async () => {
+    const worldRenderer = makeWorldRenderer()
+    const soundSystem = new ThreeJsSound(worldRenderer as any)
+    audioContext.state = 'suspended'
+    soundSystem.playSound({ x: 0, y: 0, z: 0 }, '/test.mp3')
+    loadAsyncDeferreds[0].resolve({})
+    await Promise.resolve()
+    expect(mockPlay).not.toHaveBeenCalled()
+    expect(worldRenderer.sceneOrigin.addAndTrack).not.toHaveBeenCalled()
+
+    audioContext.state = 'running'
+    soundSystem.playSound({ x: 0, y: 0, z: 0 }, '/test.mp3')
+    loadAsyncDeferreds[1].resolve({})
+    await Promise.resolve()
+    expect(mockPlay).toHaveBeenCalledOnce()
   })
 
   it('applies master volume 0 then unmute without NaN', async () => {
