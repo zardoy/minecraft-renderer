@@ -8,10 +8,14 @@ export interface FrameTimingEvent {
   duration?: number
 }
 
-/** Below this viewport width (phones in portrait) the stats strip is shorter: the top corner is shared with the game's own buttons. */
-const NARROW_VIEWPORT_PX = 520
+/** Below this page width (phones in portrait) the stats strip is shorter: the top corner is shared with the game's own buttons. */
+const NARROW_PAGE_PX = 520
+
+/** The client turns the whole page (`body`) on a phone held upright: then its layout width is the long side of the window. */
+const pageWidth = () => document.body?.clientWidth || window.innerWidth
+
 export const timelineSize = (denseMode: boolean) => {
-  if (typeof window !== 'undefined' && window.innerWidth < NARROW_VIEWPORT_PX) return { width: 96, height: 24 }
+  if (typeof window !== 'undefined' && pageWidth() < NARROW_PAGE_PX) return { width: 96, height: 24 }
   return { width: 128, height: denseMode ? 24 : 30 }
 }
 
