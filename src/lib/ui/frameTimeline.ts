@@ -15,6 +15,8 @@ const COL_W = 1
 const COMPACT_WIDTH_PX = 110
 const WORST_WINDOW_MS = 5000
 const VSYNC_RESAMPLE_FRAMES = 30
+/** No screen is slower than 60 Hz: when no frame is faster than this, the game is slow, not the screen. */
+const MAX_VSYNC_MS = 1000 / 60
 
 const GREEN = 'rgb(52, 211, 153)'
 const YELLOW = 'rgb(250, 204, 21)'
@@ -34,7 +36,7 @@ export class FrameTimeline {
   private count = 0
   private lastStart = 0
   private frameStart = 0
-  private vsyncMs = 16.67
+  private vsyncMs = MAX_VSYNC_MS
   private frameCount = 0
   private fpsSmoothed = 60
   /** [timestamp, dt] of frames above one dropped vsync, for the "worst in 5 s" readout. */
@@ -155,7 +157,7 @@ export class FrameTimeline {
     const p10 = sorted[Math.floor(sorted.length * 0.1)]!
     const onTime = sorted.filter(dt => dt <= p10 * 1.4)
     const estimate = onTime.length > 0 ? onTime[Math.floor(onTime.length / 2)]! : p10
-    this.vsyncMs = Math.min(50, Math.max(4, estimate))
+    this.vsyncMs = Math.min(MAX_VSYNC_MS, Math.max(4, estimate))
   }
 
   private color(dt: number) {

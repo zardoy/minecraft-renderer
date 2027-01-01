@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import type { WorldRendererThree } from '../webgl/worldRendererThree'
 import { SoundSystem } from '../graphicsBackend/types'
+import { moveOnlyWhileHeard, unlockOnGesture } from './browserSoundLock'
 import { applyVanillaLinearPanner, computePositionalAudioParams, DEFAULT_ATTENUATION_DISTANCE, setPannerPositionImmediate } from './positionalAudioAttenuation'
 
 const _pannerPosition = /*@__PURE__*/ new THREE.Vector3()
@@ -15,7 +16,7 @@ export type ThreeJsSoundHost = Pick<WorldRendererThree, 'camera' | 'cameraWorldP
 export class ThreeJsSound implements SoundSystem {
   audioListener: THREE.AudioListener | undefined
   private readonly activeSounds = new Set<THREE.PositionalAudio>()
-  private readonly audioContext: AudioContext | undefined
+  private stopUnlocking: (() => void) | undefined
   /** Normalized individual gain (clamped to [0, 1], excluding master volume). */
   private readonly soundVolumes = new Map<THREE.PositionalAudio, number>()
   baseVolume = 1
@@ -33,6 +34,8 @@ export class ThreeJsSound implements SoundSystem {
   initAudioListener() {
     if (this.audioListener) return
     this.audioListener = new THREE.AudioListener()
+    moveOnlyWhileHeard(this.audioListener)
+    this.stopUnlocking = unlockOnGesture(this.audioListener.context)
     this.worldRenderer.camera.add(this.audioListener)
   }
 
@@ -47,6 +50,7 @@ export class ThreeJsSound implements SoundSystem {
     this.initAudioListener()
 
     const sound = new THREE.PositionalAudio(this.audioListener!)
+    moveOnlyWhileHeard(sound)
     this.activeSounds.add(sound)
 
     const { individualGain, maxDistance } = computePositionalAudioParams(volume, attenuationDistance)
@@ -57,6 +61,12 @@ export class ThreeJsSound implements SoundSystem {
     void audioLoader.loadAsync(path).then(buffer => {
       if (Date.now() - start > timeout) {
         console.warn('Ignored playing sound', path, 'due to timeout:', timeout, 'ms <', Date.now() - start, 'ms')
+        this.activeSounds.delete(sound)
+        this.soundVolumes.delete(sound)
+        return
+      }
+      // the browser keeps the sound off: this one would wait in the scene and start with all the others at the first tap
+      if (sound.context.state !== 'running') {
         this.activeSounds.delete(sound)
         this.soundVolumes.delete(sound)
         return
@@ -105,6 +115,8 @@ export class ThreeJsSound implements SoundSystem {
 
   destroy() {
     this.stopAll()
+    this.stopUnlocking?.()
+    this.stopUnlocking = undefined
     if (this.audioListener) {
       this.audioListener.removeFromParent()
       this.audioListener = undefined
