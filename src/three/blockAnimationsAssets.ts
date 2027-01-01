@@ -16,3 +16,8 @@ export const loadBlockAnimationAssets = () => {
   assets.catch(() => (assets = undefined))
   return assets
 }
+
+/** The next load reads the file again: the picture kept from the last one can be empty after the browser's graphics process crashed. */
+export const forgetBlockAnimationAssets = () => {
+  assets = undefined
+}
