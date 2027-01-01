@@ -33,8 +33,8 @@ export class ShaderWarmup {
     this.texture.needsUpdate = true
     // the materials itemMesh.ts creates
     this.materials = [
-      new THREE.MeshStandardMaterial({ map: this.texture, transparent: true, alphaTest: 0.1 }),
-      new THREE.MeshStandardMaterial({ map: this.texture, transparent: true, alphaTest: 0.1, side: THREE.DoubleSide, forceSinglePass: true }),
+      new THREE.MeshLambertMaterial({ map: this.texture, transparent: true, alphaTest: 0.1 }),
+      new THREE.MeshLambertMaterial({ map: this.texture, transparent: true, alphaTest: 0.1, side: THREE.DoubleSide, forceSinglePass: true }),
       new THREE.MeshBasicMaterial({ color: 0x00_00_00 }),
       new THREE.MeshBasicMaterial({ map: this.texture, transparent: true, alphaTest: 0.1, side: THREE.DoubleSide, forceSinglePass: true })
     ]

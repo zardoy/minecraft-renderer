@@ -20,7 +20,8 @@ float applyLightmap(float L) {
     float curved = L / (4.0 - 3.0 * L);
     float shaped = mix(L, curved, u_lightCurve);
     shaped = mix(u_minBrightness, 1.0, shaped);
-    return clamp(pow(shaped, u_lightGamma), 0.0, 1.0);
+    // 1 is the default, and a power for every pixel takes a weak phone 2 ms per frame
+    return clamp(u_lightGamma == 1.0 ? shaped : pow(shaped, u_lightGamma), 0.0, 1.0);
 }
 `
 

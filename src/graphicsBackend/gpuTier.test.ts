@@ -36,10 +36,11 @@ describe('isWeakMobileGpu', () => {
 })
 
 describe('weakGpuDefaults', () => {
-  it('turns shadows, water effects and color grading off, shows less far land, uses one mesher worker and caps at 60 FPS only for weak GPUs', () => {
+  it('turns shadows, water effects, mipmaps and color grading off, shows less far land, uses one mesher worker and caps at 60 FPS only for weak GPUs', () => {
     expect(weakGpuDefaults(true)).toEqual({
       sunShadows: 'off',
       waterEffects: false,
+      mipmapLevels: 0,
       farLand: true,
       farLandDistance: 6,
       colorGrading: 'off',
@@ -49,6 +50,7 @@ describe('weakGpuDefaults', () => {
     expect(weakGpuDefaults(false)).toEqual({
       sunShadows: 'normal',
       waterEffects: true,
+      mipmapLevels: 4,
       farLand: true,
       farLandDistance: 32,
       colorGrading: 'warm',

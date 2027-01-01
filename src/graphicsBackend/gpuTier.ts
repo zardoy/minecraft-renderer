@@ -71,6 +71,8 @@ export function weakGpuDefaults(weak: boolean) {
   return {
     sunShadows: (weak ? 'off' : 'normal') as 'off' | 'normal' | 'soft',
     waterEffects: !weak,
+    /** WebGPU only, so off is how blocks look on WebGL. On a Mali-G52 they took 3 of the 23 ms of a frame at full resolution. */
+    mipmapLevels: weak ? 0 : 4,
     /**
      * Shorter on weak phones: every chunk packet of a server takes the main thread 3 to 4 ms. Walking on play.mcraft.fun with a Mali-G52 and
      * two real chunks: 6 chunks of land cost 2 FPS and no additional long frames, 12 chunks up to 10 FPS and a few frames over 50 ms.
